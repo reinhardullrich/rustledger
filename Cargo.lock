@@ -2965,6 +2965,7 @@ dependencies = [
  "agcli",
  "anyhow",
  "bigdecimal",
+ "blake3",
  "clap",
  "clap_complete",
  "clap_complete_nushell",
@@ -3002,6 +3003,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "shell-words",
+ "similar 3.2.1",
  "tempfile",
  "tokio",
  "toml",
@@ -3158,12 +3160,14 @@ dependencies = [
  "rust_decimal",
  "rustc-hash 2.1.4",
  "rustledger-core",
+ "rustledger-loader",
  "rustledger-ops",
  "rustledger-parser",
  "rustledger-plugin",
  "rustledger-plugin-types",
  "rustledger-proptest",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
@@ -3233,6 +3237,7 @@ dependencies = [
 name = "rustledger-ops"
 version = "0.25.0"
 dependencies = [
+ "bigdecimal",
  "blake3",
  "jiff",
  "proptest",
@@ -3244,6 +3249,7 @@ dependencies = [
  "rustledger-parser",
  "rustledger-plugin-types",
  "rustledger-proptest",
+ "serde",
  "unicode-normalization",
 ]
 

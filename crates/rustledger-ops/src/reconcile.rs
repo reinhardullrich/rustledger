@@ -4,8 +4,10 @@
 //! to check the closing total. Offsetting omissions cannot be detected. Generates
 //! balance assertion directives for the ledger.
 
+use bigdecimal::BigDecimal;
 use rust_decimal::Decimal;
-use rustledger_core::{Amount, Balance, Directive, MetaValue, Metadata, NaiveDate};
+use rustledger_core::to_bigdecimal;
+use rustledger_core::{Amount, Balance, Directive, MetaValue, Metadata, NaiveDate, Transaction};
 
 /// A balance point extracted from a bank statement.
 #[derive(Debug, Clone)]
@@ -52,23 +54,14 @@ pub fn reconcile(
     ending_balance: &StatementBalance,
     opening_balance: Option<Decimal>,
 ) -> Result<ReconciliationResult, &'static str> {
-    let mut total = rustledger_core::to_bigdecimal(opening_balance.unwrap_or_default());
-
-    for d in directives {
-        if let Directive::Transaction(txn) = d
-            && txn.date <= ending_balance.date
-        {
-            for posting in &txn.postings {
-                if posting.account.as_str() == ending_balance.account
-                    && let Some(units) = posting.amount()
-                    && units.currency.as_str() == ending_balance.currency
-                {
-                    total += rustledger_core::to_bigdecimal(units.number);
-                }
-            }
-        }
-    }
-
+    let total = to_bigdecimal(opening_balance.unwrap_or_default())
+        + account_total(
+            directives,
+            &ending_balance.account,
+            &ending_balance.currency,
+            |date| date <= ending_balance.date,
+            false,
+        );
     let total =
         rustledger_core::decimal_from_big_exact(&total).ok_or("statement total out of range")?;
     let difference = rustledger_core::checked_sub_exact(ending_balance.number, total)
@@ -83,6 +76,66 @@ pub fn reconcile(
         difference,
         balance_directive,
     })
+}
+
+/// Accumulate before narrowing. A very large movement and its reversal
+/// must leave every small posting between them intact.
+fn account_total<'a>(
+    directives: impl IntoIterator<Item = &'a Directive>,
+    account: &str,
+    currency: &str,
+    include: impl Fn(NaiveDate) -> bool,
+    descendants: bool,
+) -> BigDecimal {
+    directives
+        .into_iter()
+        .filter_map(|d| match d {
+            Directive::Transaction(txn) if include(txn.date) => {
+                Some(transaction_total(txn, account, currency, descendants))
+            }
+            _ => None,
+        })
+        .sum()
+}
+
+fn transaction_total(
+    txn: &Transaction,
+    account: &str,
+    currency: &str,
+    descendants: bool,
+) -> BigDecimal {
+    txn.postings
+        .iter()
+        .filter(|p| {
+            if descendants {
+                rustledger_core::is_subaccount_or_equal(p.account.as_str(), account)
+            } else {
+                p.account.as_str() == account
+            }
+        })
+        .filter_map(|p| p.amount())
+        .filter(|u| u.currency.as_str() == currency)
+        .map(|u| to_bigdecimal(u.number))
+        .sum()
+}
+
+/// A statement's account and all its sub-accounts, as for a balance assertion.
+pub(crate) fn account_tree_total<'a>(
+    directives: impl IntoIterator<Item = &'a Directive>,
+    account: &str,
+    currency: &str,
+    include: impl Fn(NaiveDate) -> bool,
+) -> BigDecimal {
+    account_total(directives, account, currency, include, true)
+}
+
+/// The movement of a statement account including its sub-accounts.
+pub(crate) fn transaction_tree_total(
+    txn: &Transaction,
+    account: &str,
+    currency: &str,
+) -> BigDecimal {
+    transaction_total(txn, account, currency, true)
 }
 
 /// Create a core balance-assertion [`Directive`] from a statement balance.
@@ -110,7 +163,7 @@ pub fn create_balance_directive(balance: &StatementBalance) -> Result<Directive,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustledger_core::{Posting, Transaction};
+    use rustledger_core::Posting;
 
     fn make_txn(date: &str, account: &str, amount: &str, currency: &str) -> Directive {
         let txn = Transaction::new(date.parse::<NaiveDate>().unwrap(), "Test")
@@ -246,5 +299,34 @@ mod tests {
         } else {
             panic!("Expected Balance directive");
         }
+    }
+
+    #[test]
+    fn test_transaction_tree_total_counts_sub_accounts_only() {
+        let txn = Transaction::new("2024-01-15".parse::<NaiveDate>().unwrap(), "Test")
+            .with_synthesized_posting(Posting::new(
+                "Assets:Broker",
+                Amount::new(Decimal::new(-40, 0), "USD"),
+            ))
+            .with_synthesized_posting(Posting::new(
+                "Assets:Broker:Cash",
+                Amount::new(Decimal::new(100, 0), "USD"),
+            ))
+            .with_synthesized_posting(Posting::new(
+                "Assets:BrokerOther",
+                Amount::new(Decimal::new(7, 0), "USD"),
+            ));
+        assert_eq!(
+            transaction_tree_total(&txn, "Assets:Broker", "USD"),
+            to_bigdecimal(Decimal::new(60, 0))
+        );
+        assert_eq!(
+            transaction_total(&txn, "Assets:Broker", "USD", false),
+            to_bigdecimal(Decimal::new(-40, 0))
+        );
+        assert_eq!(
+            transaction_tree_total(&txn, "Assets:Broker", "EUR"),
+            to_bigdecimal(Decimal::ZERO)
+        );
     }
 }

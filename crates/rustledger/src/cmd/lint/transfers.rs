@@ -21,7 +21,7 @@
 //!   worth seeing, but a pair whose other leg did not parse is missing, so
 //!   the report must not pass as complete.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use rust_decimal::Decimal;
 use rustledger_ops::transfer::{
@@ -31,9 +31,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::str::FromStr;
 
 use super::load::{load_clean, load_source, warn_load_errors};
 use crate::cmd::messages::Messages;
@@ -124,7 +124,7 @@ pub fn run_with_writer<W: std::io::Write>(
     err: &mut dyn std::io::Write,
 ) -> Result<ExitCode> {
     let messages = &mut Messages::new(err, warnings);
-    let tolerance = Decimal::from_str(&args.amount_tolerance)
+    let tolerance = Decimal::from_str_exact(&args.amount_tolerance)
         .with_context(|| format!("invalid --amount-tolerance: {}", args.amount_tolerance))?;
     let config = TransferConfig {
         date_window_days: args.date_window,
@@ -182,7 +182,7 @@ pub fn run_with_writer<W: std::io::Write>(
         .collect();
 
     if args.apply {
-        apply_links(&matches)?;
+        apply_links(&matches, &loaded, messages)?;
     }
 
     match args.format {
@@ -241,84 +241,91 @@ fn link_name_for(m: &TransferMatch) -> String {
 /// `^xfer-…` link to both the from-side and to-side transaction header
 /// lines. Multiple edits per file are batched into a single read/write
 /// cycle.
-fn apply_links(matches: &[TransferMatch]) -> Result<()> {
-    // Group edits by filename: `filename -> {lineno -> link_name}`.
-    // BTreeMap on the outer key for stable iteration order in tests.
-    let mut edits: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
+fn apply_links(
+    matches: &[TransferMatch],
+    loaded: &[(String, rustledger_loader::LoadResult)],
+    messages: &mut Messages<'_>,
+) -> Result<()> {
+    use crate::cmd::swap;
+    use rustledger_loader::source_edit::plan_links;
+    if matches.is_empty() {
+        return Ok(());
+    }
+
+    let mut links = BTreeMap::new();
     for m in matches {
         let name = link_name_for(m);
         for (file, line) in [
             (m.from_filename.as_deref(), m.from_lineno),
             (m.to_filename.as_deref(), m.to_lineno),
         ] {
-            let (Some(file), Some(line)) = (file, line) else {
-                continue;
-            };
-            edits
-                .entry(file.to_string())
-                .or_default()
-                .insert(line, name.clone());
+            let at = (
+                file.context("missing transfer file")?,
+                line.context("missing transfer line")?,
+            );
+            anyhow::ensure!(
+                links.insert(at, name.clone()).is_none(),
+                "multiple transfer legs at {}:{}",
+                at.0,
+                at.1
+            );
         }
     }
 
-    for (file, line_edits) in edits {
-        apply_file_edits(&file, &line_edits)?;
+    // Plan from the same source bytes that produced each match. The
+    // loader owns the directive spans, even across include boundaries.
+    let mut files = Vec::new();
+    let mut found = 0;
+    for (_, result) in loaded {
+        let mut targets = Vec::new();
+        for (index, d) in result.directives.iter().enumerate() {
+            let Some(file) = result.source_map.get(d.file_id as usize) else {
+                continue;
+            };
+            let (line, _) = file.line_col(d.span.start());
+            let path = file
+                .path
+                .to_str()
+                .context("transfer source path is not UTF-8")?;
+            if let Some(name) = links.get(&(path, u32::try_from(line)?)) {
+                targets.push((index, name.as_str()));
+            }
+        }
+        found += targets.len();
+        for file in plan_links(&result.directives, &result.source_map, &targets)? {
+            files.push((file.path, file.original.into_bytes(), file.edit.text));
+        }
+    }
+    anyhow::ensure!(
+        found == links.len(),
+        "a transfer source is missing or included more than once"
+    );
+    let base = files
+        .first()
+        .and_then(|(p, _, _)| p.parent())
+        .context("no transfer file to edit")?
+        .to_owned();
+    let applied = swap::replace_files(
+        files,
+        base,
+        "transfers",
+        "cannot reload linked transfers",
+        |phase| {
+            if matches!(phase, swap::Phase::Swapped) {
+                for (file, _) in loaded {
+                    load_clean(std::path::Path::new(file))?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if let Some(dir) = applied.backup_dir {
+        let _ = writeln!(messages, "Backup: {}", dir.display());
+    }
+    if let Some(undo) = applied.git_undo {
+        let _ = writeln!(messages, "{undo}");
     }
     Ok(())
-}
-
-fn apply_file_edits(path: &str, edits: &BTreeMap<u32, String>) -> Result<()> {
-    let original = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read {path} for --apply"))?;
-
-    // Split into lines preserving trailing newline state — we keep the
-    // original line terminators when writing back.
-    let mut lines: Vec<String> = original.split_inclusive('\n').map(String::from).collect();
-
-    for (&lineno, link_name) in edits {
-        let idx = lineno
-            .checked_sub(1)
-            .ok_or_else(|| anyhow!("invalid 0 lineno in {path}"))? as usize;
-        let Some(line) = lines.get_mut(idx) else {
-            return Err(anyhow!(
-                "line {lineno} out of range in {path} ({} total)",
-                lines.len()
-            ));
-        };
-        *line = insert_link_into_header(line, link_name);
-    }
-
-    let new = lines.concat();
-    if new != original {
-        std::fs::write(path, new).with_context(|| format!("failed to write {path}"))?;
-    }
-    Ok(())
-}
-
-/// Append ` ^link_name` to a transaction header line, preserving the
-/// original trailing newline. If the line already contains `^link_name`,
-/// the line is returned unchanged (defensive; the Phase 0 detector should
-/// already filter these out).
-fn insert_link_into_header(line: &str, link_name: &str) -> String {
-    let needle = format!("^{link_name}");
-    let (body, term) = split_terminator(line);
-    if body.split_whitespace().any(|tok| tok == needle) {
-        return line.to_string();
-    }
-    let trimmed = body.trim_end_matches([' ', '\t']);
-    format!("{trimmed} {needle}{term}")
-}
-
-/// Split a line into its body and its trailing newline (`\n`, `\r\n`, or
-/// none).
-fn split_terminator(line: &str) -> (&str, &str) {
-    if let Some(body) = line.strip_suffix("\r\n") {
-        (body, "\r\n")
-    } else if let Some(body) = line.strip_suffix('\n') {
-        (body, "\n")
-    } else {
-        (line, "")
-    }
 }
 
 // ─── Reporting ───────────────────────────────────────────────────────────
@@ -494,6 +501,13 @@ mod tests {
         assert_ne!(link_name_for(&m1), link_name_for(&m2));
     }
 
+    fn insert_link_into_header(line: &str, link: &str) -> String {
+        use rustledger_parser::header_edit::{LinkRequest, add_links};
+        add_links(line, &[LinkRequest { at: 0, link }])
+            .unwrap()
+            .text
+    }
+
     #[test]
     fn insert_link_appends_to_header_preserving_newline() {
         let line = "2024-01-15 * \"Transfer\"\n";
@@ -509,10 +523,10 @@ mod tests {
     }
 
     #[test]
-    fn insert_link_strips_trailing_whitespace_before_appending() {
+    fn insert_link_preserves_trailing_whitespace() {
         let line = "2024-01-15 * \"Transfer\"   \n";
         let out = insert_link_into_header(line, "xfer-20240115-abcdef");
-        assert_eq!(out, "2024-01-15 * \"Transfer\" ^xfer-20240115-abcdef\n");
+        assert_eq!(out, "2024-01-15 * \"Transfer\" ^xfer-20240115-abcdef   \n");
     }
 
     #[test]
@@ -551,7 +565,7 @@ mod tests {
             &checking,
             "2024-01-01 open Assets:Checking USD\n\
              \n\
-             2024-01-15 * \"Transfer to savings\"\n  \
+             2024-01-15 * \"Transfer to savings\"  ; keep this comment\n  \
              Assets:Checking  -500.00 USD\n  \
              Assets:Savings    500.00 USD\n",
         )?;
@@ -585,6 +599,10 @@ mod tests {
             after_savings.contains("^xfer-20240115-"),
             "savings file should have a link: {after_savings}"
         );
+
+        let header = after_checking.lines().nth(2).unwrap();
+        assert!(header.ends_with("  ; keep this comment"));
+        assert!(header.split(';').next().unwrap().contains("^xfer-"));
 
         // Second run: idempotent — files unchanged.
         let _ = run(&args)?;

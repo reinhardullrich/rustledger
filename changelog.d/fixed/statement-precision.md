@@ -1,0 +1,3 @@
+- **Keep statement and feed checks exact.** Reject amounts that would lose digits and preserve small postings when larger movements cancel.
+  - Report opening balance differences and refuse settlement over unbalanced transactions.
+  - Apply transfer links before inline comments and check all affected files together.

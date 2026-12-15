@@ -88,6 +88,11 @@ rledger lint transfers main.beancount --apply
 | `--apply` | Write `^xfer-YYYYMMDD-<hash>` links to the source files instead of only previewing them |
 | `-f, --format <text\|json>` | Output format (default: `text`); JSON is one object with a `matches` array and an `applied` flag |
 
+When applying transfer links, the parser places each link before any inline
+comment. The command stages all edits together, checks the original files
+for changes, and reloads the sources after writing. It reports either a
+backup directory or how to restore the originals from Git.
+
 The same matcher runs alongside validation as `rledger check --lint transfers`.
 
 ## cross-group

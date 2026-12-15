@@ -125,6 +125,7 @@ impl CsvImporter {
         }
 
         let mut directives = Vec::new();
+        let mut rows = Vec::new();
         let mut warnings = Vec::new();
         let mut row_num = csv_config.skip_rows;
         // Rows per id link, to catch a `transaction_id_column` whose values
@@ -175,6 +176,7 @@ impl CsvImporter {
                         ));
                     }
                     directives.push(directive);
+                    rows.push(Some(row_num));
                 }
                 Ok(None) => {
                     if record.iter().any(|field| !field.trim().is_empty()) {
@@ -207,6 +209,7 @@ impl CsvImporter {
         }
 
         let mut result = ImportResult::new(directives);
+        result.rows = rows;
         for warning in warnings {
             result = result.with_warning(warning);
         }
@@ -575,9 +578,11 @@ impl CsvImporter {
     /// (`extract`/`extract_string`) and enriched (`extract_string_enriched`)
     /// paths. Loads, in priority order: the config's exact mappings (substring,
     /// lowercased), its regex mappings, and the built-in merchant dictionary
-    /// (when `use_merchant_dict`). Previously the plain path used a bespoke
+    /// (when `use_merchant_dict`). The `SimpleFIN` path builds its rules here
+    /// too, from its entry's config. Previously the plain path used a bespoke
     /// matcher that silently skipped `regex_mappings`.
-    fn build_rules_engine(csv_config: &CsvConfig) -> rustledger_ops::categorize::RulesEngine {
+    #[must_use]
+    pub fn build_rules_engine(csv_config: &CsvConfig) -> rustledger_ops::categorize::RulesEngine {
         let mut engine = rustledger_ops::categorize::RulesEngine::new();
         engine.load_from_mappings(&csv_config.mappings);
         if !csv_config.regex_mappings.is_empty() {
