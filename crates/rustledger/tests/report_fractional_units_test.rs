@@ -93,20 +93,19 @@ fn test_report_holdings_keeps_fractional_units() {
     let csv = report(&path, "holdings", "csv");
     assert!(
         csv.lines()
-            .any(|l| l == "Assets:Broker,25.5,VTI,5200.00,USD"),
+            .any(|l| l == "Assets:Broker,25.5,VTI,5200.000,USD"),
         "{csv}"
     );
-    // A currency holding is unchanged: still at the display precision.
+    // An uncosted cash posting has no stated cost basis.
     assert!(
-        csv.lines()
-            .any(|l| l == "Assets:Cash,-5110.00,USD,-5110.00,USD"),
+        csv.lines().any(|l| l == "Assets:Cash,-5110.00,USD,,"),
         "{csv}"
     );
 
     let json = report(&path, "holdings", "json");
     assert!(
         json.contains(
-            r#"{"account": "Assets:Broker", "units": "25.5", "currency": "VTI", "cost_basis": "5200.00", "cost_currency": "USD"}"#
+            r#"{"account": "Assets:Broker", "units": "25.5", "currency": "VTI", "cost_basis": "5200.000", "cost_currency": "USD"}"#
         ),
         "{json}"
     );

@@ -1041,12 +1041,14 @@ const CACHE_MAGIC: &[u8; 8] = b"RLEDGER\0";
 ///     a file has a parse error and is never cached now. The layout is
 ///     unchanged. `rustledger-wasm` bumps its own version too.
 ///
+/// v96 rejects rounded nonzero input literals. The layout is unchanged.
+///
 /// Public so `rustledger-wasm` can pin its own cache version against this one.
 /// Both caches archive the same `Vec<Directive>`, so a parser change that
 /// alters PARSER OUTPUT has to bump both — and on #1942 only this one was
 /// bumped, which review caught rather than any test. See
 /// `loader_cache_version_is_pinned` in `rustledger-wasm/src/cache.rs`.
-pub const CACHE_VERSION: u32 = 95;
+pub const CACHE_VERSION: u32 = 96;
 
 /// Cache header stored at the start of cache files.
 #[derive(Debug, Clone)]
@@ -2419,7 +2421,8 @@ mod tests {
         // posting fields; a `CostNumber` holds none, so the arrays still hold.
         // v94 interns `Open::booking`; a `CostNumber` holds none, so the
         // arrays still hold.
-        const FIXTURE_VERSION: u32 = 95;
+        // v96 changes parser output only.
+        const FIXTURE_VERSION: u32 = 96;
         assert_eq!(
             CACHE_VERSION, FIXTURE_VERSION,
             "CACHE_VERSION advanced past the fixture version; regenerate \
@@ -2615,7 +2618,8 @@ mod tests {
         // posting fields; a `MetaValue` holds none, so the hash is unchanged.
         // v94 interns `Open::booking`; a `MetaValue` holds none, so the hash
         // is unchanged.
-        const FIXTURE_VERSION: u32 = 95;
+        // v96 changes parser output only.
+        const FIXTURE_VERSION: u32 = 96;
         const META_VALUE_LAYOUT_HASH: &str =
             "c8bc95189f883a016c0f484a370e1807357ddedc1e3d96b510434c0112250cca";
         assert_eq!(

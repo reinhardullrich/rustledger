@@ -69,9 +69,6 @@ const DAYS_PER_YEAR: f64 = 365.0;
 /// spin) and trivially satisfied for a sub-cent one (so it would accept any
 /// rate as a "root").
 const NPV_REL_TOLERANCE: f64 = 1e-9;
-/// Floor on the resolved absolute tolerance, so a near-zero gross magnitude
-/// can't drive it to 0.
-const NPV_ABS_FLOOR: f64 = 1e-12;
 /// Lower end of the root-search bracket: just above the `rate = -1` pole, so
 /// near-total-loss IRRs (down to ~-99.99999%) are still reachable.
 const RATE_LOWER_BOUND: f64 = -0.999_999_9;
@@ -140,52 +137,30 @@ pub fn xirr(flows: &[CashFlow]) -> Option<f64> {
         return None;
     }
 
-    // An IRR exists only if the flows change sign (money out AND money in).
-    let has_positive = flows
-        .iter()
-        .any(|f| f.amount.is_sign_positive() && !f.amount.is_zero());
-    let has_negative = flows.iter().any(|f| f.amount.is_sign_negative());
-    if !(has_positive && has_negative) {
-        return None;
-    }
-
-    let origin = flows.iter().map(|f| f.date).min()?;
-    // Degenerate: all flows on one day → NPV is rate-independent → no rate.
-    if flows.iter().all(|f| f.date == origin) {
-        return None;
-    }
-
-    // Degenerate: the flows on *every* date net to zero. Then NPV(r) =
-    // Σ Sₜ/(1+r)ᵗ with every date-net Sₜ = 0, i.e. NPV is *identically* zero at
-    // every rate — no rate is distinguished, so the IRR is undefined. This slips
-    // past the all-same-date guard when there are ≥2 dates (e.g. same-day
-    // deposit/withdrawal washes on two different days); without this check
-    // Newton's iteration-0 `|NPV| < tol` succeeds at the seed and returns 0.10, a
-    // fabricated return. Checked exactly in `Decimal` (the `(1+r)⁻ᵗ` for distinct
-    // t are linearly independent, so identically-zero NPV ⟺ every Sₜ = 0).
-    let mut net_by_date: std::collections::BTreeMap<NaiveDate, Decimal> =
-        std::collections::BTreeMap::new();
+    // A cancelling pair on the same day must affect neither the equation
+    // nor its convergence threshold. Net exactly before conversion to f64.
+    let mut net = std::collections::BTreeMap::new();
     for f in flows {
-        *net_by_date.entry(f.date).or_default() += f.amount;
+        let entry = net
+            .entry(f.date)
+            .or_insert_with(|| rustledger_core::to_bigdecimal(Decimal::ZERO));
+        *entry += rustledger_core::to_bigdecimal(f.amount);
     }
-    if net_by_date.values().all(rust_decimal::Decimal::is_zero) {
-        return None;
-    }
-
-    // Reduce to (years-from-first-flow, amount) pairs once. A `Decimal` that
-    // cannot be represented as `f64` propagates as `None` (no fabricated rate)
-    // rather than being silently zeroed, which would corrupt the result.
-    let series: Vec<(f64, f64)> = flows
-        .iter()
-        .map(|f| {
-            let days = f.date.since(origin).map_or(0, |span| span.get_days());
-            Some((f64::from(days) / DAYS_PER_YEAR, f.amount.to_f64()?))
+    net.retain(|_, amount| *amount != 0);
+    let origin = *net.keys().next()?;
+    let series = net
+        .into_iter()
+        .map(|(date, amount)| {
+            let days = date.since(origin).ok()?.get_days();
+            Some((f64::from(days) / DAYS_PER_YEAR, amount.to_f64()?))
         })
         .collect::<Option<Vec<_>>>()?;
-
-    // Relative tolerance scaled to the size of the flows (see NPV_REL_TOLERANCE).
+    if !series.iter().any(|&(_, a)| a > 0.0) || !series.iter().any(|&(_, a)| a < 0.0) {
+        return None;
+    }
+    // A nonzero Decimal is far above f64 underflow, even at scale 28.
     let gross: f64 = series.iter().map(|&(_, a)| a.abs()).sum();
-    let tol = (gross * NPV_REL_TOLERANCE).max(NPV_ABS_FLOOR);
+    let tol = gross * NPV_REL_TOLERANCE;
 
     // Both solvers self-verify: `newton` returns only a genuine root (its
     // stall branch re-checks NPV) or `None`; `brent` returns only a root proven
@@ -404,6 +379,21 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         naive_date(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn xirr_is_invariant_under_scaling_and_same_day_washes() {
+        let a = d(2023, 1, 1);
+        let b = d(2024, 1, 1);
+        for unit in [Decimal::ONE, Decimal::new(1, 14), Decimal::new(1, 28)] {
+            let flows = [
+                CashFlow::new(a, -unit),
+                CashFlow::new(a, Decimal::MAX),
+                CashFlow::new(a, -Decimal::MAX),
+                CashFlow::new(b, unit + unit),
+            ];
+            assert!(approx(xirr(&flows).expect("unique rate"), 1.0, 1e-7));
+        }
     }
 
     fn approx(a: f64, b: f64, eps: f64) -> bool {

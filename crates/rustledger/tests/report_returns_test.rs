@@ -1120,3 +1120,119 @@ fn by_group_json_escapes_control_chars_in_a_label() {
         "control char in a group label must be JSON-escaped: {out:?}"
     );
 }
+
+#[test]
+fn machine_reports_preserve_subcent_values_and_distinct_cost_currencies() {
+    let bin = common::rledger_binary();
+    let f = write_fixture(
+        r#"2020-01-01 open Assets:A
+2020-01-01 open Assets:Cash
+2023-01-01 * "buy"
+  Assets:A 0.001 ABC {10 EUR}
+  Assets:Cash -0.01 EUR
+2023-01-01 price ABC 10 EUR
+2024-01-01 price ABC 1 EUR
+"#,
+    );
+    for mode in ["json", "csv"] {
+        let out = run(
+            &bin,
+            &[
+                "report",
+                "-f",
+                mode,
+                f.path().to_str().unwrap(),
+                "returns",
+                "-i",
+                "Assets:A",
+                "-c",
+                "EUR",
+                "-e",
+                "2024-01-01",
+            ],
+        );
+        if mode == "csv" {
+            assert!(out.contains(",0.01,0,0.001,"), "{out}");
+        } else {
+            let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(value["current_value"], "0.001");
+            assert_eq!(value["invested"], "0.01");
+        }
+    }
+    let f = write_fixture(
+        r#"option "tolerance_multiplier" "0"
+2020-01-01 open Assets:A "FIFO"
+2020-01-01 open Assets:Cash
+2023-01-01 * "A"
+  Assets:A 1 ABC {10 EUR}
+  Assets:Cash -10 EUR
+2023-01-02 * "B"
+  Assets:A 1 ABC {20 USD}
+  Assets:Cash -20 USD
+2023-01-03 price ABC 25 EUR
+"#,
+    );
+    let out = run(
+        &bin,
+        &[
+            "report",
+            "-f",
+            "csv",
+            f.path().to_str().unwrap(),
+            "holdings",
+        ],
+    );
+    let rows: Vec<_> = out.lines().filter(|l| l.starts_with("Assets:A,")).collect();
+    assert_eq!(rows, ["Assets:A,1,ABC,10,EUR", "Assets:A,1,ABC,20,USD"]);
+}
+
+#[test]
+fn refuse_a_false_balance_before_query_or_report_output() {
+    let bin = common::rledger_binary();
+    for (postings, code) in [
+        (
+            "  Assets:A 10000000000000000000000000000 EUR\n  Assets:C 0.01 EUR\n  Assets:B -10000000000000000000000000000 EUR",
+            "E3001",
+        ),
+        (
+            "  Assets:A 0.000000000000000001 BTC @ 0.00000000001 EUR\n  Assets:B",
+            "cannot be computed",
+        ),
+        ("  Assets:A 100.00 EUR\n  Assets:B -99.99 EUR", "E3001"),
+    ] {
+        let f = write_fixture(&format!(
+            "option \"tolerance_multiplier\" \"0\"\n2020-01-01 open Assets:A\n2020-01-01 open Assets:B\n2020-01-01 open Assets:C\n2023-01-01 * \"test\"\n{postings}\n"
+        ));
+        let path = f.path().to_str().unwrap();
+        for args in [
+            vec!["report", path, "holdings"],
+            vec!["query", "--no-errors", path, "BALANCES"],
+            vec![
+                "report",
+                path,
+                "returns",
+                "-i",
+                "Assets:A",
+                "-c",
+                "EUR",
+                "-e",
+                "2023-01-02",
+            ],
+        ] {
+            for fast in ["0", "1"] {
+                let out = std::process::Command::new(&bin)
+                    .env("RLEDGER_FAST_PATHS", fast)
+                    .env("BEANCOUNT_DISABLE_LOAD_CACHE", "1")
+                    .args(&args)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert!(out.stdout.is_empty(), "{out:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains(code),
+                    "{out:?}"
+                );
+            }
+        }
+    }
+}

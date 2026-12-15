@@ -1,0 +1,5 @@
+- **Preserve accounting precision in booking, imports and reports.**
+  - Reject lossy decimal literals and prevent rounded residuals from passing validation. Keep exact lot totals in printed acquisitions when unit pricing loses value.
+  - Refuse reports on unbalanced transactions or failed balance assertions. Keep failed assertions queryable for diagnosis. Separate holdings by cost currency and preserve raw amounts in machine output.
+  - Keep future quotes out of historical rates. Net same-day flows before computing XIRR and flag ambiguous unpriced sales.
+  - Reject malformed CSV amounts, report skipped rows, encode distinct ids separately and require opposite signs and exact amounts for default transfer matches.

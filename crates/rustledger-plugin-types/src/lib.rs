@@ -1384,16 +1384,9 @@ pub const WASM_ID_LINK_PREFIX: &str = "wasm-";
 /// Render a source transaction id as a beancount link under `prefix`, or
 /// `None` if nothing usable survives.
 ///
-/// Links lex as `\^[a-zA-Z0-9-_/.]+`, and a source's id is an opaque string
-/// that need not respect that. Anything outside the set becomes `-`, so the
-/// emitted ledger re-parses. Leading and trailing whitespace is dropped, and
-/// an id with no letter or digit left (`...`, `__/__`) is `None`: a link
-/// every such transaction shares would be worse than none.
-///
-/// Two different ids collide after sanitizing when they differ only in
-/// characters that all map to `-` (`a b` and `a:b`). Dedup therefore treats
-/// an equal id link as identity only when the account, commodity and amount
-/// also agree, so a collision cannot drop a different transaction.
+/// Keep link-safe ids unchanged. Encode the entire trimmed id as hex when
+/// it contains another character or starts with the reserved escape prefix.
+/// Distinct usable ids then never collapse to the same link.
 ///
 /// This is the one sanitizer for every importer's id links: the built-in OFX
 /// and CSV importers reach it through `rustledger_ops::dedup::id_link`, and
@@ -1405,28 +1398,30 @@ pub const WASM_ID_LINK_PREFIX: &str = "wasm-";
 /// use rustledger_plugin_types::id_link;
 ///
 /// assert_eq!(id_link("csv-", " tx_00A1 ").as_deref(), Some("csv-tx_00A1"));
-/// assert_eq!(id_link("csv-", "a b:c").as_deref(), Some("csv-a-b-c"));
+/// assert_eq!(id_link("csv-", "a b:c").as_deref(), Some("csv-_hex_6120623A63"));
 /// assert_eq!(id_link("csv-", "  "), None);
 /// ```
 #[must_use]
 pub fn id_link(prefix: &str, raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    // `-` is not the only separator that survives: `.`, `_` and `/` are all
-    // in the link charset, so require a character that identifies something.
-    if !cleaned.chars().any(|c| c.is_ascii_alphanumeric()) {
+    use std::fmt::Write as _;
+    let raw = raw.trim();
+    if !raw.chars().any(char::is_alphanumeric) {
         return None;
     }
-    Some(format!("{prefix}{cleaned}"))
+    let mut link = prefix.to_owned();
+    if raw.starts_with("_hex_")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
+    {
+        link.push_str("_hex_");
+        for byte in raw.bytes() {
+            let _ = write!(link, "{byte:02X}");
+        }
+    } else {
+        link.push_str(raw);
+    }
+    Some(link)
 }
 
 /// The link a WASM importer adds to a transaction to give it the source's
@@ -1441,9 +1436,7 @@ pub fn id_link(prefix: &str, raw: &str) -> Option<String> {
 /// `a_2Fb`, `a_b` is `a_5Fb`). A sanitizing map that turned all of those into
 /// `-` would put `My Bank` and `my-bank` in one namespace, where one
 /// importer's id could match the other's and drop a different transaction.
-/// `raw` is sanitized as [`id_link`] does (ids that differ only in
-/// characters it maps to `-` can collide; dedup then still requires the same
-/// account, commodity and amount). `None` when the name is empty or the id
+/// `raw` is encoded by [`id_link`]. Returns `None` when the name is empty or the id
 /// has no letter or digit, in which case add no link: the transaction then
 /// dedups by date, amount and text.
 ///
@@ -1456,7 +1449,7 @@ pub fn id_link(prefix: &str, raw: &str) -> Option<String> {
 ///     wasm_id_link("MT940", " 2024/0001 ").as_deref(),
 ///     Some("wasm-MT940/2024/0001")
 /// );
-/// assert_eq!(wasm_id_link("My Bank", "a:b").as_deref(), Some("wasm-My_20Bank/a-b"));
+/// assert_eq!(wasm_id_link("My Bank", "a:b").as_deref(), Some("wasm-My_20Bank/_hex_613A62"));
 /// assert_ne!(wasm_id_link("My Bank", "1"), wasm_id_link("My-Bank", "1"));
 /// assert_eq!(wasm_id_link("MT940", "--"), None);
 /// assert_eq!(wasm_id_link("", "123"), None);

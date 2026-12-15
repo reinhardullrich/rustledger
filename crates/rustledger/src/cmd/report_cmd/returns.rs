@@ -544,6 +544,19 @@ pub(super) fn report_returns<W: Write>(
     }
 }
 
+// Grouped and single reports share the same wire representation.
+fn report_amount(
+    n: Decimal,
+    currency: &str,
+    ctx: &DisplayContext,
+    format: &OutputFormat,
+) -> String {
+    match format {
+        OutputFormat::Text => ctx.format_amount_number(n, currency),
+        OutputFormat::Json | OutputFormat::Csv => n.to_string(),
+    }
+}
+
 /// Format a rate as a 2-decimal percentage string, or `"n/a"` when undefined.
 /// A rate rounding to zero renders a clean `"0.00"` (not `"-0.00"`).
 ///
@@ -582,7 +595,7 @@ fn render_single<W: Write>(
     format: &OutputFormat,
     writer: &mut W,
 ) -> Result<()> {
-    let money = |n: Decimal| ctx.format_amount_number(n, currency);
+    let money = |n| report_amount(n, currency, ctx, format);
     match format {
         OutputFormat::Csv => {
             writeln!(
@@ -686,7 +699,7 @@ fn render_grouped<W: Write>(
     format: &OutputFormat,
     writer: &mut W,
 ) -> Result<()> {
-    let money = |n: Decimal| ctx.format_amount_number(n, currency);
+    let money = |n| report_amount(n, currency, ctx, format);
     let rows = groups.iter().chain(std::iter::once(total));
     match format {
         OutputFormat::Csv => {

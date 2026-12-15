@@ -199,6 +199,7 @@ JOURNAL 'Account:Name'
 and exits non-zero when:
 
 - a file did not parse, or could not be read or decrypted;
+- a transaction failed the balance check (`E3001`)
 - a transaction could not be booked (its lots did not resolve);
 - the last `option "booking_method"` has an invalid value (`E7002`, for
   example the lowercase `"fifo"`) and the ledger is booked with a method other
@@ -216,6 +217,13 @@ and exits non-zero when:
 Any other error, including another rejected option (which keeps its default),
 is reported beside the rows. Run [`rledger check`](check.md) to see them all.
 `--no-errors` does not change this.
+
+A failed balance assertion (`E2001`) remains available for diagnosis through
+`SELECT date, discrepancy FROM #balances`. Financial reports refuse it.
+
+`PRINT` preserves the acquisition total when a rounded unit cost would change
+the basis. It emits booked entries. Keep the original text files for options,
+plugins, comments, and includes.
 
 ## Output precision
 

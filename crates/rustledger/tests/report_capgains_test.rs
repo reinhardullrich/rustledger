@@ -893,3 +893,28 @@ fn test_capgains_unattributable_priceless_sale_is_counted_3358() {
         "the omission is reported: {stderr}"
     );
 }
+
+#[test]
+fn unpriced_sale_cannot_treat_a_separate_dividend_as_gain() {
+    let (_dir, path) = write_ledger(
+        r#"2020-01-01 open Assets:A "FIFO"
+2020-01-01 open Assets:Cash
+2020-01-01 open Income:Gain
+2020-01-01 open Income:Div
+2023-01-01 * "buy"
+  Assets:A 3 ABC {10 EUR}
+  Assets:Cash -30 EUR
+2023-01-02 * "sell and receive dividend"
+  Assets:A -1 ABC {}
+  Assets:Cash 20 EUR
+  Income:Gain -5 EUR
+  Income:Div -5 EUR
+"#,
+    );
+    let (out, stderr) = capgains(&path, &["--format", "csv"]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(
+        stderr.contains("1 sale(s) without a sale price omitted"),
+        "{stderr}"
+    );
+}

@@ -33,8 +33,7 @@ pub struct PriceEntry {
 ///   (user-written or plugin-inserted). Feeds the `#prices` BQL table
 ///   and `len()`. Never mirrored or deduplicated.
 /// - `lookup` — the conversion index every price lookup reads, built
-///   from the raw entries by a faithful port of beancount's
-///   `build_price_map` merge (see `rebuild_lookup`). Both
+///   in date order with the last observation on a date winning. Both
 ///   directions of every pair are materialized, so lookups pick the
 ///   most recent rate *regardless of which direction it was written
 ///   in* (issue #1759 — an older direct rate must not shadow a newer
@@ -44,17 +43,14 @@ pub struct PriceDatabase {
     /// Prices indexed by base currency.
     /// Each base currency maps to a list of price entries sorted by date.
     prices: HashMap<rustledger_core::Currency, Vec<PriceEntry>>,
-    /// Every raw entry in insertion (ledger) order. The lookup-index
-    /// build consumes this instead of `prices`: beancount's merge
-    /// tie-breaks depend on Python dict insertion order, which a hash
-    /// map cannot preserve.
+    /// Ledger order breaks ties between opposite directions on one date.
     raw_seq: Vec<RawPrice>,
     /// The conversion index: base → quote → date-sorted rates, one
-    /// rate per date, both directions of every pair present. Rebuilt
+    /// entry per observation, both directions of every pair present. Rebuilt
     /// by [`Self::sort_prices`].
     lookup: HashMap<
         rustledger_core::Currency,
-        HashMap<rustledger_core::Currency, Vec<(NaiveDate, Decimal)>>,
+        HashMap<rustledger_core::Currency, Vec<(NaiveDate, Option<Decimal>)>>,
     >,
 }
 
@@ -81,6 +77,13 @@ impl rustledger_returns::PriceOracle for PriceDbOracle<'_> {
     fn convert(&self, amount: &Amount, to_currency: &str, date: NaiveDate) -> Option<Amount> {
         self.0.convert(amount, to_currency, date)
     }
+}
+
+// A real zero price is observable. A nonzero value rounded to zero is
+// outside the usable range, just like a product above Decimal::MAX.
+fn price_product(a: Decimal, b: Decimal) -> Option<Decimal> {
+    a.checked_mul(b)
+        .filter(|value| !value.is_zero() || a.is_zero() || b.is_zero())
 }
 
 impl PriceDatabase {
@@ -134,103 +137,27 @@ impl PriceDatabase {
 
     /// Rebuild the conversion index from the raw entries.
     ///
-    /// A faithful port of Python beancount's `build_price_map` merge
-    /// (`beancount/core/prices.py`), whose observable semantics are
-    /// emergent from the build order and cannot be reproduced by
-    /// per-lookup rules (issue #1759):
-    ///
-    /// 1. Group raw entries per `(base, quote)` pair, preserving
-    ///    first-seen pair order and per-pair entry order (Python
-    ///    dicts are insertion-ordered; the tie-breaks below depend
-    ///    on it).
-    /// 2. When both directions of a pair exist, invert the one with
-    ///    fewer rates and merge it into the other ("swallow"). Zero
-    ///    rates are dropped on inversion (zero-cost postings, e.g.
-    ///    gifted options). On equal counts Python removes
-    ///    `(quote, base)`, keeping whichever direction is reached
-    ///    first in insertion order.
-    /// 3. Sort each pair's list by date (stable, so same-date order
-    ///    stays originals-then-inverted) and collapse to one rate per
-    ///    date keeping the LAST — Python's
-    ///    `sorted_uniquify(..., last=True)`.
-    /// 4. Materialize the inverse of every surviving pair, so the
-    ///    index is direction-blind at lookup time.
+    /// Record the observation and its inverse together. An explicit zero
+    /// makes the inverse unavailable until the next observation. Future
+    /// quotes cannot influence a tie or erase a historical write-down.
     fn rebuild_lookup(&mut self) {
-        type Pair = (rustledger_core::Currency, rustledger_core::Currency);
-
-        // Step 1: group per pair in insertion order.
-        let mut order: Vec<Pair> = Vec::new();
-        let mut index: HashMap<Pair, usize> = HashMap::default();
-        let mut lists: Vec<Option<Vec<(NaiveDate, Decimal)>>> = Vec::new();
+        self.lookup.clear();
         for raw in &self.raw_seq {
-            let key = (raw.base.clone(), raw.quote.clone());
-            let i = *index.entry(key.clone()).or_insert_with(|| {
-                order.push(key);
-                lists.push(Some(Vec::new()));
-                lists.len() - 1
-            });
-            if let Some(list) = &mut lists[i] {
-                list.push((raw.date, raw.rate));
+            let inverse = Decimal::ONE.checked_div(raw.rate).filter(|v| !v.is_zero());
+            for (base, quote, rate) in [
+                (&raw.base, &raw.quote, Some(raw.rate)),
+                (&raw.quote, &raw.base, inverse),
+            ] {
+                self.lookup
+                    .entry(base.clone())
+                    .or_default()
+                    .entry(quote.clone())
+                    .or_default()
+                    .push((raw.date, rate));
             }
         }
-
-        // Step 2: swallow the direction with fewer rates.
-        for i in 0..order.len() {
-            let inv_key = (order[i].1.clone(), order[i].0.clone());
-            let Some(&j) = index.get(&inv_key) else {
-                continue;
-            };
-            if lists[i].is_none() || lists[j].is_none() {
-                // Already swallowed when its inverse was visited —
-                // matches Python's second visit being a no-op.
-                continue;
-            }
-            let len_i = lists[i].as_ref().map_or(0, Vec::len);
-            let len_j = lists[j].as_ref().map_or(0, Vec::len);
-            let (keep, remove) = if len_i < len_j { (j, i) } else { (i, j) };
-            let removed = lists[remove].take().unwrap_or_default();
-            if let Some(target) = lists[keep].as_mut() {
-                target.extend(
-                    removed
-                        .iter()
-                        .filter(|(_, rate)| !rate.is_zero())
-                        .map(|&(d, rate)| (d, Decimal::ONE / rate)),
-                );
-            }
-        }
-
-        // Step 3: stable date sort + one rate per date (last wins).
-        let mut merged: Vec<(Pair, Vec<(NaiveDate, Decimal)>)> = Vec::new();
-        for (i, key) in order.into_iter().enumerate() {
-            let Some(mut list) = lists[i].take() else {
-                continue;
-            };
+        for list in self.lookup.values_mut().flat_map(|map| map.values_mut()) {
             list.sort_by_key(|entry| entry.0);
-            let mut deduped: Vec<(NaiveDate, Decimal)> = Vec::with_capacity(list.len());
-            for (d, rate) in list {
-                match deduped.last_mut() {
-                    Some(last) if last.0 == d => last.1 = rate,
-                    _ => deduped.push((d, rate)),
-                }
-            }
-            merged.push((key, deduped));
-        }
-
-        // Step 4: materialize all inverses. After step 2 at most one
-        // direction per pair survives, so these inserts cannot
-        // collide with a surviving forward list.
-        self.lookup = HashMap::default();
-        for ((base, quote), list) in merged {
-            let inverted: Vec<(NaiveDate, Decimal)> = list
-                .iter()
-                .filter(|(_, rate)| !rate.is_zero())
-                .map(|&(d, rate)| (d, Decimal::ONE / rate))
-                .collect();
-            self.lookup
-                .entry(quote.clone())
-                .or_default()
-                .insert(base.clone(), inverted);
-            self.lookup.entry(base).or_default().insert(quote, list);
         }
     }
 
@@ -268,25 +195,24 @@ impl PriceDatabase {
             return Some(Decimal::ONE);
         }
 
-        if let Some(rate) = self.lookup_rate_at(base, quote, date) {
-            return Some(rate);
+        if let Some((_, rate)) = self.observation_at(base, quote, date) {
+            return rate;
         }
-
-        // Try chained lookup (A→B→C where B is an intermediate currency)
         self.get_chained_price(base, quote, date)
     }
 
-    /// Most recent rate for the pair on or before `date`, from the
-    /// conversion index.
-    fn lookup_rate_at(&self, base: &str, quote: &str, date: NaiveDate) -> Option<Decimal> {
+    fn observation_at(
+        &self,
+        base: &str,
+        quote: &str,
+        date: NaiveDate,
+    ) -> Option<(NaiveDate, Option<Decimal>)> {
         let list = self.lookup.get(base)?.get(quote)?;
         let idx = list.partition_point(|entry| entry.0 <= date);
-        (idx > 0).then(|| list[idx - 1].1)
+        idx.checked_sub(1).map(|i| list[i])
     }
 
-    /// Most recent (date, rate) for the pair on or before `date`.
-    ///
-    /// Same lookup as [`Self::lookup_rate_at`], returning the date too. The
+    /// Same lookup as [`Self::get_price`], returning the date too. The
     /// chained path ranking needs it: how good a chain is depends on when its
     /// legs were quoted, not only on what they were quoted at.
     fn lookup_dated_at(
@@ -295,23 +221,14 @@ impl PriceDatabase {
         quote: &str,
         date: NaiveDate,
     ) -> Option<(NaiveDate, Decimal)> {
-        let list = self.lookup.get(base)?.get(quote)?;
-        let idx = list.partition_point(|entry| entry.0 <= date);
-        (idx > 0).then(|| list[idx - 1])
+        let (day, rate) = self.observation_at(base, quote, date)?;
+        Some((day, rate?))
     }
 
     /// Latest (date, rate) for the pair.
     fn lookup_dated_latest(&self, base: &str, quote: &str) -> Option<(NaiveDate, Decimal)> {
-        self.lookup.get(base)?.get(quote)?.last().copied()
-    }
-
-    /// Latest rate for the pair, from the conversion index.
-    fn lookup_rate_latest(&self, base: &str, quote: &str) -> Option<Decimal> {
-        self.lookup
-            .get(base)?
-            .get(quote)?
-            .last()
-            .map(|entry| entry.1)
+        let (day, rate) = self.lookup.get(base)?.get(quote)?.last().copied()?;
+        Some((day, rate?))
     }
 
     /// Try to find a price through an intermediate currency.
@@ -360,7 +277,7 @@ impl PriceDatabase {
         let mut intermediates: Vec<&rustledger_core::Currency> = inner.keys().collect();
         intermediates.sort_unstable_by_key(|c| c.as_str());
 
-        let mut best: Option<(std::cmp::Reverse<NaiveDate>, i64, &str, Decimal)> = None;
+        let mut best: Option<(std::cmp::Reverse<NaiveDate>, i64, &str, Option<Decimal>)> = None;
         for intermediate in intermediates {
             if intermediate.as_str() == quote {
                 continue; // Already tried direct
@@ -378,7 +295,7 @@ impl PriceDatabase {
                 std::cmp::Reverse(effective),
                 gap,
                 intermediate.as_str(),
-                rate1 * rate2,
+                price_product(rate1, rate2),
             );
             let better = best.as_ref().is_none_or(|current| {
                 (candidate.0, candidate.1, candidate.2) < (current.0, current.1, current.2)
@@ -387,7 +304,7 @@ impl PriceDatabase {
                 best = Some(candidate);
             }
         }
-        best.map(|(_, _, _, rate)| rate)
+        best.and_then(|(_, _, _, rate)| rate)
     }
 
     /// Get the latest price of a currency (most recent date).
@@ -400,8 +317,13 @@ impl PriceDatabase {
             return Some(Decimal::ONE);
         }
 
-        if let Some(rate) = self.lookup_rate_latest(base, quote) {
-            return Some(rate);
+        if let Some((_, rate)) = self
+            .lookup
+            .get(base)
+            .and_then(|quotes| quotes.get(quote))
+            .and_then(|series| series.last())
+        {
+            return *rate;
         }
 
         // Try chained lookup (A→B→C where B is an intermediate currency)
@@ -426,7 +348,7 @@ impl PriceDatabase {
         }
 
         self.get_price(&amount.currency, to_currency, date)
-            .and_then(|price| amount.number.checked_mul(price))
+            .and_then(|price| price_product(amount.number, price))
             .map(|n| Amount::new(n, to_currency))
     }
 
@@ -453,7 +375,7 @@ impl PriceDatabase {
         }
 
         self.get_latest_price(&amount.currency, to_currency)
-            .and_then(|price| amount.number.checked_mul(price))
+            .and_then(|price| price_product(amount.number, price))
             .map(|n| Amount::new(n, to_currency))
     }
 
@@ -1024,11 +946,52 @@ mod tests {
         assert_eq!(db.get_latest_price("USD", "GBP"), Some(dec!(0.7472)));
     }
 
-    /// The swallow rule: the direction with fewer rates is inverted
-    /// into the one with more, and date recency is decided on the
-    /// merged list.
     #[test]
-    fn test_swallow_smaller_direction_into_larger() {
+    fn future_prices_do_not_erase_a_zero_or_revive_its_inverse() {
+        let mut db = PriceDatabase::new();
+        let cutoff = date(2023, 1, 2);
+        db.add_price(&price(date(2023, 1, 1), "ABC", dec!(10), "EUR"));
+        db.add_price(&price(cutoff, "ABC", Decimal::ZERO, "EUR"));
+        db.sort_prices();
+        assert_eq!(db.get_latest_price("EUR", "ABC"), None);
+        for day in 1..=3 {
+            db.add_price(&price(date(2024, 1, day), "EUR", dec!(0.1), "ABC"));
+            db.sort_prices();
+            assert_eq!(db.get_price("ABC", "EUR", cutoff), Some(Decimal::ZERO));
+            assert_eq!(db.get_price("EUR", "ABC", cutoff), None);
+        }
+    }
+
+    #[test]
+    fn price_products_distinguish_zero_from_underflow_and_overflow() {
+        let day = date(2023, 1, 1);
+        for (a, b, expected) in [
+            (Decimal::new(1, 18), Decimal::new(1, 11), None),
+            (Decimal::MAX, dec!(2), None),
+            (dec!(1), Decimal::ZERO, Some(Decimal::ZERO)),
+            (
+                Decimal::new(1, 18),
+                Decimal::new(1, 10),
+                Some(Decimal::new(1, 28)),
+            ),
+        ] {
+            let mut db = PriceDatabase::new();
+            db.add_price(&price(day, "TOK", a, "USD"));
+            db.add_price(&price(day, "USD", b, "EUR"));
+            db.sort_prices();
+            let amount = Amount::new(a, "USD");
+            assert_eq!(db.get_price("TOK", "EUR", day), expected);
+            assert_eq!(db.get_latest_price("TOK", "EUR"), expected);
+            assert_eq!(db.convert(&amount, "EUR", day).map(|v| v.number), expected);
+            assert_eq!(
+                db.convert_latest(&amount, "EUR").map(|v| v.number),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn latest_quote_wins_even_in_the_less_frequent_direction() {
         let mut db = PriceDatabase::new();
         db.add_price(&price(date(2026, 7, 10), "USD", dec!(0.75), "GBP"));
         db.add_price(&price(date(2026, 7, 12), "USD", dec!(0.7472), "GBP"));
@@ -1050,11 +1013,7 @@ mod tests {
         );
     }
 
-    /// Same-date tie between a direct and an inverse rate: Python's
-    /// `sorted_uniquify(..., last=True)` keeps ONE rate per date, and
-    /// with equal counts the first-seen direction survives the
-    /// swallow, so its list is [direct, appended-inverted] and the
-    /// inverted rate wins the stable sort's last position.
+    /// The last quote of the day wins in both directions.
     #[test]
     fn test_same_date_direct_and_inverse_last_wins() {
         let mut db = PriceDatabase::new();

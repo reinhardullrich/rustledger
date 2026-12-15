@@ -817,7 +817,7 @@ fn load(
     // emitted by `load_result_cached`, so don't pre-log here - that
     // would double up on a miss and mislead on a cache hit.
     let options = LoadOptions {
-        validate: false, // Reports don't need validation
+        validate: true,
         // Only the capgains report reads `Ledger::capital_gains`; opt in so no other
         // report pays to retain the vector.
         collect_capital_gains: matches!(report, Report::Capgains { .. }),
@@ -862,6 +862,14 @@ fn load(
     crate::cmd::loadcache::bail_on_booking_errors(&ledger, file)?;
 
     for err in &ledger.errors {
+        if err.is_validation_finding() && err.code == "E2001" {
+            anyhow::bail!(
+                "{}: {}: {}. Inspect #balances for discrepancies.",
+                file.display(),
+                err.code,
+                err.message
+            );
+        }
         warnings.emit(Diagnostic {
             code: Some(err.code.clone()),
             ..Diagnostic::message(err.message.clone())

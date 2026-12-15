@@ -16,11 +16,9 @@ pub(super) fn report_holdings<W: Write>(
     format: &OutputFormat,
     writer: &mut W,
 ) -> Result<()> {
-    // Track holdings: account -> currency -> (units, cost_basis, cost_currency)
-    let mut holdings: BTreeMap<
-        rustledger_core::Account,
-        BTreeMap<String, (Decimal, Decimal, String)>,
-    > = BTreeMap::new();
+    // A unit can have lots denominated in several different currencies.
+    // None means no cost was supplied.
+    let mut holdings = BTreeMap::new();
 
     for directive in directives {
         if let Directive::Transaction(txn) = directive {
@@ -39,24 +37,45 @@ pub(super) fn report_holdings<W: Write>(
                 }
 
                 if let Some(amount) = posting.amount() {
-                    let account_holdings = holdings.entry(posting.account.clone()).or_default();
-
-                    let (cost_amount, cost_currency) = if let Some(cost_spec) = &posting.cost {
-                        if let Some(cost) = cost_spec.resolve(amount.number, txn.date) {
-                            (cost.number * amount.number, cost.currency.to_string())
-                        } else {
-                            (amount.number, amount.currency.to_string())
-                        }
+                    let basis = if posting
+                        .cost
+                        .as_ref()
+                        .is_some_and(|cost| cost.number.is_some() && cost.currency.is_some())
+                    {
+                        Some(rustledger_booking::posting_weight(posting).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Cannot determine exact cost for {} on {}",
+                                posting.account,
+                                txn.date
+                            )
+                        })?)
                     } else {
-                        (amount.number, amount.currency.to_string())
+                        None
                     };
-
-                    let entry = account_holdings
-                        .entry(amount.currency.to_string())
-                        .or_insert((Decimal::ZERO, Decimal::ZERO, cost_currency));
-
-                    entry.0 += amount.number;
-                    entry.1 += cost_amount;
+                    let key = (
+                        posting.account.clone(),
+                        amount.currency.clone(),
+                        basis.as_ref().map(|b| b.currency.clone()),
+                    );
+                    let entry = holdings
+                        .entry(key)
+                        .or_insert((Decimal::ZERO, Decimal::ZERO));
+                    entry.0 = rustledger_core::checked_add_exact(entry.0, amount.number)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Holdings quantity out of range for {}",
+                                posting.account
+                            )
+                        })?;
+                    if let Some(basis) = basis {
+                        entry.1 = rustledger_core::checked_add_exact(entry.1, basis.number)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Holdings cost out of range for {}",
+                                    posting.account
+                                )
+                            })?;
+                    }
                 }
             }
         }
@@ -71,23 +90,33 @@ pub(super) fn report_holdings<W: Write>(
     // display precision.
     let mut formats = NumberFormats::new(ctx);
     let mut rows: Vec<(String, String, String, String, String)> = Vec::new();
-    for (account, currencies) in &holdings {
-        for (currency, (units, cost_basis, cost_currency)) in currencies {
-            if *units == Decimal::ZERO {
-                continue;
-            }
-            let mut units_shown = String::new();
-            formats.push_units(*units, currency, &mut units_shown);
-            let mut cost_basis_shown = String::new();
-            formats.push(*cost_basis, cost_currency, &mut cost_basis_shown);
-            rows.push((
-                account.to_string(),
-                units_shown,
-                currency.clone(),
-                cost_basis_shown,
-                cost_currency.clone(),
-            ));
+    for ((account, currency, basis_currency), &(units, basis)) in &holdings {
+        if units.is_zero() {
+            continue;
         }
+        let mut units_shown = String::new();
+        let mut cost_basis_shown = String::new();
+        if matches!(format, OutputFormat::Json | OutputFormat::Csv) {
+            units_shown = units.to_string();
+            if basis_currency.is_some() {
+                cost_basis_shown = basis.to_string();
+            }
+        } else {
+            formats.push_units(units, currency.as_str(), &mut units_shown);
+            if let Some(ccy) = basis_currency {
+                formats.push(basis, ccy.as_str(), &mut cost_basis_shown);
+            }
+        }
+        rows.push((
+            account.to_string(),
+            units_shown,
+            currency.to_string(),
+            cost_basis_shown,
+            basis_currency
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        ));
     }
 
     match format {

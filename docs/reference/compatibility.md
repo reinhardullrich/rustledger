@@ -71,7 +71,7 @@ listed here. Each has an open issue: #3234 (harness masks).
 | P-7 | Cost merging `{*}` | F | `Cost merging is not supported yet` | supported | #2802, P8, §20 | `test_parse_accepts_cost_merging_unlike_beancount` | yes |
 | P-8 | Division by zero in an expression | F | the C parser crashes (exit 139) | `invalid arithmetic expression` | #2814, P9 | `tests/invalid_value_dates.rs` | yes |
 | P-9 | An expression that overflows (`kk: 79228162514264337593543950335 * 10`) | N | evaluates it | `invalid arithmetic expression` | #2814, P9 | `test_meta_value_reports_an_overflowing_expression` | yes |
-| P-10 | A number whose integer part needs more than 28 digits, or a non-zero number with so many decimal places it would round to zero (`0.00000000000000000000000000000001 USD`) | N | accepted, digits kept | `invalid number in amount`, value not loaded (other long fractions load rounded) | #3158, #3229, P10 | `test_parse_reports_a_number_beyond_precision_in_every_context` | yes |
+| P-10 | A number that cannot be represented exactly (`0.00000000000000000000000000000001 USD`) | N | accepted, digits kept | `invalid number in amount`, value not loaded | #3158, #3229, P10 | `test_parse_reports_a_number_beyond_precision_in_every_context` | yes |
 | P-11 | A BOM where an account starts | F | `Invalid account name` at load | one `P0026` per line | #3065, P11 | `test_bom_in_account_is_one_error_per_line` | yes |
 | P-12 | A metadata key repeated with the same short value | F | silent for some value kinds | every repeat reported | #2897, P12 | `test_parse_reports_a_repeat_with_an_identical_value_unlike_python` | yes |
 | P-13 | A capital letter as the last byte, no final newline | N | `Invalid token` | accepted in an otherwise clean file | #2802, P13 | `test_parse_reports_a_one_letter_currency_before_cr_but_not_at_eof` | yes |
@@ -1117,20 +1117,11 @@ on, or skips while recovering from one, its verdict on the line stands
 instead. See "Decimal Precision" in the project's `AGENTS.md`. Overlay
 `decimal-precision`.
 
-Decimal places past what fits are rounded when the number is read, as
-Python's own arithmetic rounds at 28 significant digits:
-`1.0000000000000000000000000000001 USD` loads as
-`1.000000000000000000000000000`, and a float repr such as
-`0.9990799999999999680966311643715016543865203857421875` as
-`0.9990799999999999680966311644`, where beancount keeps every digit. The one
-exception is a non-zero number that rounding would turn into zero:
-`0.00000000000000000000000000000001 USD` used to load as `0E-28`, a non-zero
-amount silently zero, where beancount reads `1E-32`. It is now the error above,
-at the number (issue #3229). Rounding cannot flip a sign (the number's sign is
-written apart from its digits, and a magnitude never rounds below zero), so
-zero is the only wrong value it can reach. This is not fixable locally: the
-value cannot be held, so rledger refuses it rather than load zero. Zeros past
-the 28th decimal place change nothing and are accepted.
+The local fork rejects any amount literal that would change value on
+conversion to the 96-bit decimal coefficient and scale 0 through 28.
+For example, `1.0000000000000000000000000000001 USD` produces an error.
+Extra trailing fractional zeros are accepted. Python Beancount keeps the
+digits of the original literal.
 
 ### P11. A BOM in an Account
 

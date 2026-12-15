@@ -889,7 +889,8 @@ use crate::types::{Error, LedgerOptions};
 /// v181: loader v95 (#3233): a capital letter at the very end of an input
 /// with no final newline is a parse error in an otherwise clean file, which
 /// an older entry replays without.
-pub const CACHE_VERSION: u32 = 181;
+/// v182 tracks loader v96. Rounded literals are no longer valid.
+pub const CACHE_VERSION: u32 = 182;
 
 /// The `rustledger-loader` cache version this one was last reconciled with.
 ///
@@ -921,7 +922,7 @@ pub const CACHE_VERSION: u32 = 181;
 /// than in the test module so a reader of this file meets the contract next
 /// to `CACHE_VERSION`, which is the thing they came to change.
 #[cfg(test)]
-const LOADER_CACHE_VERSION_PIN: u32 = 95;
+const LOADER_CACHE_VERSION_PIN: u32 = 96;
 
 /// Magic bytes for [`ParsedLedgerPayload`] cache blobs.
 pub const MAGIC_PARSED: &[u8; 8] = b"WLPARSED";

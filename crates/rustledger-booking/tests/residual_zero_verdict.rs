@@ -222,3 +222,23 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn exact_zero_requires_lossless_weights_and_addition() {
+    let cash = |n| Posting::new("Assets:Cash", Amount::new(n, "EUR"));
+    let large = dec!(10000000000000000000000000000);
+    let tiny = Posting::new("Assets:Token", Amount::new(Decimal::new(1, 18), "BTC")).with_price(
+        PriceAnnotation::unit(Amount::new(Decimal::new(1, 11), "EUR")),
+    );
+    for t in [
+        txn(vec![cash(large), cash(dec!(0.01)), cash(-large)]),
+        txn(vec![tiny, cash(Decimal::ZERO)]),
+    ] {
+        assert!(calculate_residual(&t).is_none());
+        assert!(
+            rustledger_booking::calculate_residual_precise(&t)
+                .values()
+                .any(|r| *r != 0)
+        );
+    }
+}

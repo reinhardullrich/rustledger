@@ -762,8 +762,9 @@ impl LedgerError {
     /// a decryption failure, an I/O error other than not-found), a booking
     /// failure ([`Self::is_booking_failure`]), or the refusal
     /// [`Ledger::query_refusal`] makes for a rejected `booking_method`. Every
-    /// other error, including the other load errors (an include of a missing
-    /// file, an include cycle, ...), a validation error and a plugin error, is
+    /// failed transaction balance also blocks figures.
+    /// Other errors, including the other load errors (an include of a missing
+    /// file, an include cycle, ...), other validation errors and plugin errors, are
     /// reported beside the rows.
     ///
     /// The rule for every file-based query surface (#2861); see
@@ -771,7 +772,10 @@ impl LedgerError {
     /// `bean-query`.
     #[must_use]
     pub const fn blocks_queries(&self) -> bool {
-        self.blocking_load || self.booking_failure || self.option_refusal
+        self.blocking_load
+            || self.booking_failure
+            || self.option_refusal
+            || (self.validation_finding && matches!(self.code.as_bytes(), b"E3001"))
     }
 
     /// Whether this is a load error ([`load_error_to_ledger_error`]): a file
@@ -3629,6 +3633,10 @@ mod validation_error_to_ledger_error_tests {
             "the context is not carried: {e:?}"
         );
         assert_eq!(e.code, "E2001");
+        assert!(
+            !e.blocks_queries(),
+            "failed assertions remain queryable via #balances"
+        );
         assert_eq!(e.phase, "validate");
         assert_eq!(e.severity, ErrorSeverity::Error);
         assert!(e.is_validation_finding());

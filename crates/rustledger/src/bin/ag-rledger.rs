@@ -2116,7 +2116,7 @@ fn build_lint_args(req: &Req<'_>) -> Result<rustledger::cmd::lint::Args, Command
             min_confidence: parse_flag(req, "min-confidence", None, 0.8)?,
             date_window: parse_flag(req, "date-window", None, 3)?,
             amount_tolerance: string_flag(req, "amount-tolerance", None)
-                .unwrap_or_else(|| "0.01".to_string()),
+                .unwrap_or_else(|| "0".to_string()),
             apply: bool_flag(req, "apply", None),
             format: match format {
                 "text" => transfers::OutputFormat::Text,

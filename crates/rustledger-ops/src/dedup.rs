@@ -161,7 +161,7 @@ fn id_namespace(link: &str) -> Option<&str> {
 /// use rustledger_ops::dedup::{CSV_ID_LINK_PREFIX, id_link};
 ///
 /// assert_eq!(id_link(CSV_ID_LINK_PREFIX, " tx_00A1 ").as_deref(), Some("csv-tx_00A1"));
-/// assert_eq!(id_link(CSV_ID_LINK_PREFIX, "a b:c").as_deref(), Some("csv-a-b-c"));
+/// assert_eq!(id_link(CSV_ID_LINK_PREFIX, "a b:c").as_deref(), Some("csv-_hex_6120623A63"));
 /// assert_eq!(id_link(CSV_ID_LINK_PREFIX, "  "), None);
 /// ```
 #[must_use]
@@ -251,8 +251,7 @@ pub struct ImportDuplicate {
 /// 1. **Id links.** A shared `^ofx-…` / `^csv-…` / `^wasm-<importer>/…` link
 ///    is a duplicate whatever
 ///    the date or text say, provided the account, commodity and amount agree
-///    (so two different ids that sanitize to the same link cannot drop a
-///    different transaction).
+///    (a changed amount must stay visible for review).
 /// 2. **Exact text.** Same date, commodity and amount, identical
 ///    (case-insensitive) payee + narration. When both are empty the match
 ///    rests on the money alone and is reported as
@@ -347,9 +346,7 @@ pub fn find_import_duplicates(
     order.sort_by(|&a, &b| ranks[a].cmp(&ranks[b]));
 
     // Pass 1: shared id links. The id decides whatever the date or text say,
-    // but the money must agree: a sanitized link can collide (`a b` and `a:b`
-    // both become `…-a-b`), and a collision must not drop a different
-    // transaction. A bank's id for one transaction does not change amount.
+    // but the money must agree. Older ledgers may have lossy id links.
     for &new_i in &order {
         let Some((key, in_scope)) = &new_keys[new_i] else {
             continue;
@@ -1518,16 +1515,15 @@ mod tests {
     #[test]
     fn id_link_sanitizes_and_rejects_empty_ids() {
         assert_eq!(id_link("csv-", " tx_00A1 "), Some("csv-tx_00A1".into()));
-        assert_eq!(id_link("csv-", "a b:c"), Some("csv-a-b-c".into()));
+        assert_eq!(id_link("csv-", "a b:c"), Some("csv-_hex_6120623A63".into()));
         assert_eq!(id_link("csv-", "  "), None);
         assert_eq!(id_link("csv-", "./_"), None);
     }
 
     #[test]
     fn an_id_collision_with_a_different_amount_is_not_a_duplicate() {
-        // `a b` and `a:b` both sanitize to `csv-a-b`. Equal links but different
-        // money: two transactions, kept — not a silent drop.
-        assert_eq!(id_link("csv-", "a b"), id_link("csv-", "a:b"));
+        assert_ne!(id_link("csv-", "a b"), id_link("csv-", "a:b"));
+        assert_ne!(id_link("csv-", "a b"), id_link("csv-", "_hex_612062"));
         let existing = txn("2024-01-15", "Coffee", BANK, "-4.00", "EUR", &["csv-a-b"]);
         let new = txn("2024-01-15", "Rent", BANK, "-900.00", "EUR", &["csv-a-b"]);
         assert!(import(&[new], std::slice::from_ref(&existing)).is_empty());

@@ -155,11 +155,7 @@ pub enum InterpolationError {
     /// balance check as if the user had typed it. A saturated value there is a
     /// fabricated figure presented as the user's own data.
     #[error(
-        "amounts in this transaction exceed the {} range, so the {currency} \
-         posting amount cannot be computed; split the transaction, or \
-         denominate it in larger units (thousands, millions) so the number \
-         is smaller",
-        "±7.9e28"
+        "the {currency} posting amount cannot be computed within decimal precision (28–29 significant digits, at most 28 decimal places, range ±7.9e28)"
     )]
     Unrepresentable {
         /// The currency group whose arithmetic left the range.
@@ -297,7 +293,7 @@ fn accumulate_residual(
     amount: Decimal,
 ) {
     let slot = residuals.slot(currency);
-    match slot.checked_add(amount) {
+    match rustledger_core::checked_add_exact(*slot, amount) {
         Some(v) => *slot = v,
         None => {
             unrepresentable.insert(currency.clone());
@@ -1838,7 +1834,10 @@ fn interpolate_inner(
                         let (curr, signed) = match price.kind {
                             rustledger_core::PriceKind::Unit => (
                                 price_amt.currency.clone(),
-                                if let Some(v) = amount.number.abs().checked_mul(price_amt.number) {
+                                if let Some(v) = rustledger_core::checked_mul_exact(
+                                    amount.number.abs(),
+                                    price_amt.number,
+                                ) {
                                     // `* signum` is exact: signum is -1, 0 or
                                     // 1, and `-Decimal::MIN == Decimal::MAX`
                                     // is representable, so only the price
@@ -1983,12 +1982,32 @@ fn interpolate_inner(
             || !weight_unknowns_by_currency.is_empty()
             || !unassigned_missing.is_empty())
     {
-        // Deterministic choice of currency for the message.
-        let mut names: Vec<&Currency> = unrepresentable.iter().collect();
-        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        return Err(InterpolationError::Unrepresentable {
-            currency: (*names.first().expect("non-empty")).clone(),
+        // An intermediate product or sum may need more digits than the
+        // final cash leg. Recompute before refusing, respecting the declared
+        // tolerance only when it permits rounding a nonzero amount.
+        let exact = crate::calculate_residual_precise(transaction);
+        unrepresentable.retain(|currency| {
+            let Some(sum) = exact.get(currency) else {
+                return true;
+            };
+            let Some(value) = rustledger_core::decimal_from_big_python_scale(sum, 0) else {
+                return true;
+            };
+            let difference = (sum - rustledger_core::to_bigdecimal(value)).abs();
+            if (value.is_zero() && *sum != 0)
+                || difference
+                    > rustledger_core::to_bigdecimal(tolerances.bound(currency).unwrap_or_default())
+            {
+                return true;
+            }
+            *residuals.slot(currency) = value;
+            false
         });
+        if let Some(currency) = unrepresentable.iter().min_by_key(|c| c.as_str()) {
+            return Err(InterpolationError::Unrepresentable {
+                currency: currency.clone(),
+            });
+        }
     }
     // Nothing was solved, so hand back no residual for those currencies rather
     // than the partial sum we stopped accumulating — a wrong number in a

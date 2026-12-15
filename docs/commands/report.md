@@ -51,6 +51,14 @@ could not be booked, and an invalid last `option "booking_method"` (`E7002`)
 whose ledger is booked with a method other than the one it asks for (a later
 valid value, or a rejected one that reads as the method kept, still answers).
 
+The command also checks the ledger for unbalanced transactions (`E3001`)
+and failed balance assertions (`E2001`) before it emits a report.
+Run [`rledger check`](check.md) to review all diagnostics.
+
+Holdings with different basis currencies have separate rows. A blank basis
+means the posting supplied no cost. CSV and JSON retain the raw decimal
+amounts for holdings and investment returns. Text uses display precision.
+
 ## Date Windows
 
 `balances`, `balsheet`, `income`, `journal`, `register` and `holdings` (and `budget`) take one shared set of window flags:
@@ -345,32 +353,15 @@ portfolio boundary, i.e. contributions in and withdrawals/dividends out — and 
 do **not** depend on cost basis or lot matching. Cost lots matter for *realized
 capital gains*, which these figures don't use.
 
-A practical consequence: an **imperfect or freshly-imported ledger still reports.**
-Brokerage imports routinely leave cost-basis gaps — an empty-cost `{}` sale with no
-matching lot, a sale of more units than the ledger records buying, or a holding
-whose opening purchase predates the import. `report returns` sums the *net* units
-(a net-short position simply values **negative** at market) and reports the return;
-it does not refuse. Validate the bookkeeping itself — unmatched lots, unbalanced
-transactions — separately with [`rledger check`](check.md) (the equivalent of
-`bean-check`). **`report returns` is a reporting tool, not a validator.**
+The command validates the book before calculating returns. A valid short
+position can have negative market value. An unmatched sale that failed
+booking stops the report. An unavailable closing price or a cash flow that
+cannot be converted also prevents valuation. A missing intermediate price
+can leave TWR unavailable even if XIRR is available.
 
-What this means in practice:
-
-- **Short / negative positions** value at market (negatively) and are reported, not
-  treated as errors.
-- **Losing portfolios** produce a real **negative** rate (e.g. `-42.10%`), never a
-  crash or a silent `n/a`.
-- Because returns ignore cost basis, they can **disagree with `report balances` /
-  `report holdings`** (which lot-match) on a ledger with **booking / lot errors**
-  (e.g. an over-sell that does not book cleanly) — the over-sell shows as a negative
-  net position here but is ignored there. That is a signal the ledger's bookkeeping
-  is broken; run [`rledger check`](check.md) to find and fix it.
-- **Only two things** actually stop a figure. First, a missing **price** for a
-  *held position at `--end`* or an *unconvertible boundary flow* — note a missing
-  price at an intermediate cash-flow date is **not** fatal (it degrades only TWR to
-  `n/a`, per the callout above). Second, a posting whose **units are elided** and
-  could not be interpolated — either a held quantity (unknown holding) or a boundary
-  cash leg (unknown flow). Both errors name exactly what is missing.
+A dated lookup uses the last observation on or before that date. On the same
+day the last observation wins across both directions. An explicit zero keeps
+its value and invalidates the reverse rate until a later quote arrives.
 
 #### Per-group breakdown
 
@@ -571,6 +562,9 @@ I closed in this window earn, annualized", not "what did this window earn".
   received opening the short and the cost basis is what you paid to cover (the
   mirror of a long sale, so a cover *below* the short price is a gain). Short-sale
   gains are always **short-term**.
+- When a sale has no price and several income postings, its gain is
+  ambiguous. The report counts it as omitted. Supply the actual sale price
+  to distinguish the proceeds from a dividend paid at the same time.
 - **Lot matching** uses the ledger's own booking method (`option "booking_method"`,
   per-account `open ... "METHOD"`), so results match `rledger check`. A sale the
   ledger cannot book unambiguously (e.g. a bare `{}` reduction spanning

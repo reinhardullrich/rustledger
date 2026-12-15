@@ -160,6 +160,21 @@ fn every_generated_lot_sold_down_realizes_exactly_its_total() {
         expected.insert(account, exact(Decimal::from(cost)));
     }
 
+    // One loss needs 30 digits after allocating 6 of the last 22 units.
+    // The full lots lost 986059 + 473670 - 27000 = 1432729 USD.
+    // The partial lot lost 19401.81818181818181818181818 USD.
+    // Require rejection of the single inferred amount, then book the
+    // same sale with the full lots' loss written separately.
+    let original = load_source(&source);
+    assert_eq!(original.errors.len(), 1, "{:?}", original.errors);
+    let error = &original.errors[0];
+    assert_eq!(error.code, "BOOK");
+    assert!(error.message.contains("sell 96"), "{error:?}");
+    assert!(error.message.contains("decimal precision"), "{error:?}");
+
+    let sale = source.find("2024-02-01 * \"sell 96\"").unwrap();
+    let gain = sale + source[sale..].find("  Income:G\n").unwrap();
+    source.insert_str(gain, "  Income:G  1432729 USD\n");
     let ledger = load_source(&source);
     assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
 

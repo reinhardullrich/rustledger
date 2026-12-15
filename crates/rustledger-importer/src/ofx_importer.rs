@@ -908,12 +908,15 @@ mod tests {
     /// anything else has to be replaced or the emitted ledger would not parse.
     #[test]
     fn fitid_characters_outside_the_link_charset_are_replaced() {
-        assert_eq!(fitid_link("a b:c"), Some("ofx-a-b-c".into()));
+        assert_eq!(fitid_link("a b:c"), Some("ofx-_hex_6120623A63".into()));
         assert_eq!(
             fitid_link("2024-01-15/001.x_y"),
             Some("ofx-2024-01-15/001.x_y".into())
         );
-        assert_eq!(fitid_link("ünïcode"), Some("ofx--n-code".into()));
+        assert_eq!(
+            fitid_link("ünïcode"),
+            Some("ofx-_hex_C3BC6EC3AF636F6465".into())
+        );
 
         // Whatever comes out must match the lexer's link rule.
         for raw in ["a b:c", "ünïcode", "x@y#z", "2024-01-15/001.x_y", "t1"] {

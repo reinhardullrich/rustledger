@@ -110,12 +110,15 @@ impl CsvImporter {
         let mut reader = Self::reader(content, csv_config);
 
         // Build column name to index map from headers
-        let header_map: HashMap<String, usize> = Self::read_header(&mut reader, csv_config)?
+        let mut header_map = HashMap::default();
+        for (i, h) in Self::read_header(&mut reader, csv_config)?
             .unwrap_or_default()
             .into_iter()
             .enumerate()
-            .map(|(i, h)| (h, i))
-            .collect();
+        {
+            anyhow::ensure!(!header_map.contains_key(&h), "duplicate CSV column {h:?}");
+            header_map.insert(h, i);
+        }
 
         if let Some(id_col) = &csv_config.transaction_id_column {
             Self::check_transaction_id_column(id_col, csv_config, &header_map)?;
@@ -173,7 +176,13 @@ impl CsvImporter {
                     }
                     directives.push(directive);
                 }
-                Ok(None) => {} // Skip empty rows
+                Ok(None) => {
+                    if record.iter().any(|field| !field.trim().is_empty()) {
+                        warnings.push(format!(
+                            "Row {row_num}: zero amount skipped by skip_zero_amounts"
+                        ));
+                    }
+                }
                 Err(e) => {
                     warnings.push(format!("Row {row_num}: {e}"));
                 }
@@ -301,7 +310,11 @@ impl CsvImporter {
             .with_context(|| "missing date column".to_string())?;
 
         if date_str.trim().is_empty() {
-            return Ok(None); // Skip empty rows
+            anyhow::ensure!(
+                record.iter().all(|field| field.trim().is_empty()),
+                "missing date on a nonempty row"
+            );
+            return Ok(None);
         }
 
         let date = jiff::fmt::strtime::parse(&csv_config.date_format, date_str.trim())
@@ -411,19 +424,12 @@ impl CsvImporter {
             txn = txn.with_payee(p);
         }
 
-        // Preserve a second date column (e.g. a value date alongside the
-        // booking date) as transaction metadata so the timestamp isn't dropped
-        // (#1623). A missing/unparseable secondary value is skipped silently
-        // rather than failing the row — it is supplementary, not the txn date.
-        if let Some(sd) = &csv_config.secondary_date
-            && let Ok(raw) = self.get_column(record, &sd.column, header_map)
-        {
-            let raw = raw.trim();
-            if !raw.is_empty()
-                && let Some(d) = jiff::fmt::strtime::parse(&sd.format, raw)
-                    .ok()
-                    .and_then(|tm| tm.to_date().ok())
-            {
+        if let Some(sd) = &csv_config.secondary_date {
+            let raw = self.get_column(record, &sd.column, header_map)?.trim();
+            if !raw.is_empty() {
+                let d = jiff::fmt::strtime::parse(&sd.format, raw)
+                    .and_then(|tm| tm.to_date())
+                    .context("invalid secondary date")?;
                 txn.meta
                     .insert(sd.meta_key.clone(), rustledger_core::MetaValue::Date(d));
             }
@@ -650,43 +656,25 @@ impl CsvImporter {
     ) -> Result<Decimal> {
         // If we have separate debit/credit columns
         if csv_config.debit_column.is_some() || csv_config.credit_column.is_some() {
-            let mut amount = Decimal::ZERO;
-            // Track whether ANY non-blank cell failed to parse. A blank cell
-            // is normal (banks leave one of debit/credit blank), but a non-
-            // blank cell that won't parse is a malformed row — surface it
-            // instead of silently importing 0 (which becomes a real 0.00
-            // transaction once `--include-zero-amounts` is set).
-            let mut any_parse_failure = false;
-
-            if let Some(debit_col) = &csv_config.debit_column
-                && let Ok(debit_str) = self.get_column(record, debit_col, header_map)
-                && !debit_str.trim().is_empty()
-            {
-                match amount_format.parse(debit_str) {
-                    Ok(val) => amount -= val, // Debits are negative
-                    Err(_) => any_parse_failure = true,
+            let read = |column: &Option<ColumnSpec>| -> Result<Decimal> {
+                let Some(col) = column else {
+                    return Ok(Decimal::ZERO);
+                };
+                let cell = self.get_column(record, col, header_map)?.trim();
+                if cell.is_empty() {
+                    return Ok(Decimal::ZERO);
                 }
-            }
-
-            if let Some(credit_col) = &csv_config.credit_column
-                && let Ok(credit_str) = self.get_column(record, credit_col, header_map)
-                && !credit_str.trim().is_empty()
-            {
-                match amount_format.parse(credit_str) {
-                    Ok(val) => amount += val, // Credits are positive
-                    Err(_) => any_parse_failure = true,
-                }
-            }
-
-            // Strict: any non-blank cell that fails to parse is a malformed
-            // row, regardless of what the other side produced. Returning a
-            // half-credit value would silently mask the error (e.g. typo'd
-            // debit "abc" + credit "100" would import as +100, dropping the
-            // true debit).
-            if any_parse_failure {
-                anyhow::bail!("Failed to parse debit/credit amount");
-            }
-
+                let value = amount_format
+                    .parse(cell)
+                    .context("Failed to parse debit/credit amount")?;
+                anyhow::ensure!(value >= Decimal::ZERO, "negative debit/credit magnitude");
+                Ok(value)
+            };
+            let amount = rustledger_core::checked_sub_exact(
+                read(&csv_config.credit_column)?,
+                read(&csv_config.debit_column)?,
+            )
+            .context("debit/credit difference cannot be represented exactly")?;
             return Ok(amount);
         }
 
@@ -811,6 +799,11 @@ mod tests {
         let Directive::Transaction(txn) = &result.directives[0] else {
             panic!("expected a transaction");
         };
+        let invalid = CsvImporter
+            .extract_string(&csv_content.replace("2024-01-17", "bad"), &config)
+            .unwrap();
+        assert!(invalid.directives.is_empty());
+        assert!(invalid.warnings[0].contains("secondary date"));
         assert_eq!(txn.date.to_string(), "2024-01-15");
         match txn.meta.get("value_date") {
             Some(rustledger_core::MetaValue::Date(d)) => assert_eq!(d.to_string(), "2024-01-17"),
@@ -882,7 +875,7 @@ mod tests {
             links,
             vec![
                 vec!["csv-tx_00A1".to_string()],
-                vec!["csv-a-b-c".to_string()],
+                vec!["csv-_hex_6120623A63".to_string()],
                 vec![]
             ]
         );
@@ -1075,11 +1068,18 @@ mod tests {
             result.warnings[0]
         );
 
-        // Both blank: no warning (skipped as zero by default).
+        let negative =
+            "Date,Description,Debit,Credit\n2024-01-15,Debit,−5,\n2024-01-16,Credit,,-3\n";
+        let result = CsvImporter.extract_string(negative, &config).unwrap();
+        assert!(result.directives.is_empty());
+        assert_eq!(result.warnings.len(), 2);
+
+        // Both blank count as a skipped zero, not a malformed number.
         let csv_blank = "Date,Description,Debit,Credit\n2024-01-15,Empty,,\n";
         let result = CsvImporter.extract_string(csv_blank, &config).unwrap();
         assert_eq!(result.directives, [] as [rustledger_core::Directive; 0]);
-        assert!(result.warnings.is_empty(), "blank cells must not warn");
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("zero amount skipped"));
     }
 
     #[test]
@@ -1550,9 +1550,14 @@ not-a-date,Coffee,-5.00
 ";
 
         let result = CsvImporter.extract_string(csv_content, &config).unwrap();
-        // Empty date row should be silently skipped
         assert_eq!(result.directives.len(), 1);
-        assert_eq!(result.warnings, [] as [std::string::String; 0]);
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("missing date"));
+        assert!(
+            CsvImporter
+                .extract_string("Date,Amount,Amount\n", &config)
+                .is_err()
+        );
     }
 
     #[test]

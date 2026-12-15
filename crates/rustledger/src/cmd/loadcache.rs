@@ -298,21 +298,21 @@ pub fn bail_on_booking_errors(ledger: &rustledger_loader::Ledger, file: &Path) -
             file.display(),
         );
     }
-    // Counting booking failures specifically. `ledger.errors` also carries
-    // validation diagnostics, which do NOT leave the stream unbooked and must
-    // not gate a report — `rledger check` is where those are read. Not by
-    // code: a lot-matching failure carries its E4xxx code (#2631), which a
-    // validator can raise too. Of the canonical query rule's blockers
-    // (`LedgerError::blocks_queries`, #2861), `bail_on_load_errors` has
-    // already refused the load-error half, so what is left is the booking
-    // failures; this message names only those.
-    debug_assert!(
-        ledger
-            .errors
-            .iter()
-            .all(|e| !e.blocks_queries() || e.is_booking_failure()),
-        "a blocking load error reached the booking gate; call bail_on_load_errors first"
-    );
+    if let Some(error) = ledger
+        .errors
+        .iter()
+        .find(|e| e.blocks_queries() && e.is_validation_finding())
+    {
+        let site = error.location.as_ref().map_or_else(
+            || file.display().to_string(),
+            |loc| format!("{}:{}:{}", loc.file.display(), loc.line, loc.column),
+        );
+        anyhow::bail!(
+            "{site}: {}: {}. Refusing to report an unbalanced transaction.",
+            error.code,
+            error.message
+        );
+    }
     let failures: Vec<&str> = ledger
         .errors
         .iter()

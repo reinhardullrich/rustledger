@@ -43,7 +43,7 @@ pub struct LocatedDirective<'a> {
 pub struct TransferConfig {
     /// Maximum number of days between matched transactions (default: 3).
     pub date_window_days: i64,
-    /// Amount tolerance for matching (default: 0.01).
+    /// Amount tolerance for matching (default: exact).
     pub amount_tolerance: Decimal,
 }
 
@@ -51,7 +51,7 @@ impl Default for TransferConfig {
     fn default() -> Self {
         Self {
             date_window_days: 3,
-            amount_tolerance: Decimal::new(1, 2), // 0.01
+            amount_tolerance: Decimal::ZERO,
         }
     }
 }
@@ -204,9 +204,12 @@ fn find_matches_between(
                 continue;
             }
 
-            // Must be opposite signs and similar absolute amounts
-            let sum = (amount1 + amount2).abs();
-            if sum > config.amount_tolerance {
+            if amount1.is_zero()
+                || amount2.is_zero()
+                || amount1.is_sign_negative() == amount2.is_sign_negative()
+                || rustledger_core::checked_add_exact(amount1, amount2)
+                    .is_none_or(|sum| sum.abs() > config.amount_tolerance)
+            {
                 continue;
             }
 
@@ -494,6 +497,28 @@ mod tests {
         ];
         let matches = find_in_groups(&groups, &TransferConfig::default());
         assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn reject_dust_and_mismatched_transfers() {
+        for (a, b) in [
+            ("0.002", "0.003"),
+            ("-0.002", "-0.003"),
+            ("0", "0"),
+            ("10", "-10.009"),
+        ] {
+            let groups = vec![
+                (
+                    "Assets:A".to_string(),
+                    vec![make_txn("2024-01-15", "Transfer", a, "BTC")],
+                ),
+                (
+                    "Assets:B".to_string(),
+                    vec![make_txn("2024-01-15", "Transfer", b, "BTC")],
+                ),
+            ];
+            assert!(find_in_groups(&groups, &TransferConfig::default()).is_empty());
+        }
     }
 
     #[test]

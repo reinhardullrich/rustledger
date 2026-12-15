@@ -26,9 +26,7 @@ const OPENS: &str = "2024-01-01 open Assets:A\n2024-01-01 open Assets:B\n";
 /// (#3229). beancount reads it as `1E-32`.
 const TINY: &str = "0.00000000000000000000000000000001";
 
-/// 32 significant digits, 31 of them decimal places: `rust_decimal` rounds
-/// it to `1.000000000000000000000000000`, not zero, so it loads rounded with
-/// no error (#3229).
+/// Rounds to a nonzero value if parsed lossily.
 const LONG_FRACTION: &str = "1.0000000000000000000000000000001";
 
 /// The one error `src` gives: at `n`, the P10 message for `what`.
@@ -238,16 +236,20 @@ fn test_parse_reports_beancounts_error_on_a_line_it_reports() {
     );
 }
 
-/// #3229 refuses only a non-zero number that would round to zero. 28
-/// decimal places fit exactly; zeros past the 28th change nothing (`1` with
-/// 30 zero places is `1`, and zero written with 30 places is zero); a number
-/// the general path reads (thousands separators) is held to the same rule as
-/// a plain one. A long fraction that stays non-zero loads rounded to fit, as
-/// before, with no error: `LONG_FRACTION`, a float repr
-/// (`beancount-boilerplate-cn`'s prices), and a 29-place number whose
-/// rounding keeps a digit.
 #[test]
-fn test_parse_accepts_a_fraction_that_fits_or_stays_non_zero() {
+fn reject_lossy_literals_even_when_the_rounded_value_is_nonzero() {
+    for n in [
+        LONG_FRACTION,
+        "0.9990799999999999680966311643715016543865203857421875",
+        "0.00000000000000000000000000015",
+    ] {
+        let src = format!("{OPENS}2024-01-02 * \"t\"\n  Assets:A  {n} USD\n  Assets:B\n");
+        assert!(!parse(&src).errors.is_empty(), "{n}");
+    }
+}
+
+#[test]
+fn test_parse_accepts_exact_fractions_including_trailing_zeros() {
     for (n, expected) in [
         (
             "0.0000000000000000000000000001",
@@ -255,15 +257,6 @@ fn test_parse_accepts_a_fraction_that_fits_or_stays_non_zero() {
         ),
         ("1.000000000000000000000000000000", "1"),
         ("0.000000000000000000000000000000", "0"),
-        (LONG_FRACTION, "1"),
-        (
-            "0.9990799999999999680966311643715016543865203857421875",
-            "0.9990799999999999680966311644",
-        ),
-        (
-            "0.00000000000000000000000000015",
-            "0.0000000000000000000000000002",
-        ),
         (
             "1,234,567,890.123456789012345678",
             "1234567890.123456789012345678",

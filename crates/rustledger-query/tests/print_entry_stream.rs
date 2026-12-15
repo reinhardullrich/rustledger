@@ -532,3 +532,35 @@ fn test_print_custom_string_escapes_read_back() {
     assert_eq!(custom_values(&reloaded), values);
     assert_eq!(print_ledger(&reloaded), printed);
 }
+
+#[test]
+fn print_total_cost_survives_three_partial_sales() {
+    let ledger = load(
+        r#"option "tolerance_multiplier" "0"
+2020-01-01 open Assets:A "FIFO"
+2020-01-01 open Assets:Cash
+2020-01-01 open Income:Gain
+2023-01-01 * "buy"
+  Assets:A 3 ABC {{100 EUR}}
+  Assets:Cash -100 EUR
+2023-01-02 * "sell"
+  Assets:A -1 ABC {} @ 40 EUR
+  Assets:Cash 40 EUR
+  Income:Gain
+2023-01-03 * "sell"
+  Assets:A -1 ABC {} @ 40 EUR
+  Assets:Cash 40 EUR
+  Income:Gain
+2023-01-04 * "sell"
+  Assets:A -1 ABC {} @ 40 EUR
+  Assets:Cash 40 EUR
+  Income:Gain
+"#,
+    );
+    assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
+    let printed = print_ledger(&ledger);
+    assert!(printed.contains("{{100 EUR,"), "{printed}");
+    let reloaded = load(&format!("option \"tolerance_multiplier\" \"0\"\n{printed}"));
+    assert!(reloaded.errors.is_empty(), "{:?}", reloaded.errors);
+    assert_eq!(print_ledger(&reloaded), printed);
+}

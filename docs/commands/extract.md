@@ -75,7 +75,7 @@ is always enough.
 | `--existing <FILE>`     | Existing ledger file for duplicate detection                                                                                                    |
 | `--suggest-categories`  | Use ML (Naive Bayes on the `--existing` ledger) to suggest accounts for transactions the rules engine didn't categorize. Requires `--existing`. |
 | `--balance <AMOUNT>`    | Append a balance assertion directive with the given amount (e.g., `1234.56`)                                                                    |
-| `--balance-date <DATE>` | Date for the balance assertion (defaults to today)                                                                                              |
+| `--balance-date <DATE>` | Inclusive statement close (defaults to today). The exact assertion runs on the next day.                                                                                              |
 
 ### WASM Importers
 
@@ -138,7 +138,7 @@ OFX statements carry two things beyond the transactions themselves, and both
 are used.
 
 **`FITID` becomes a link.** Every transaction gets `^ofx-<id>` from the bank's
-own transaction id, sanitized to the characters a link may contain:
+own transaction id, encoded for the link alphabet.
 
 ```beancount
 2024-01-15 * "COFFEE SHOP" ^ofx-202401150001
@@ -146,8 +146,19 @@ own transaction id, sanitized to the characters a link may contain:
   Expenses:Unknown
 ```
 
-A link rather than a tag because it is identity, not a category. It is stable
-across re-imports even if you rewrite the payee or narration.
+For CSV, OFX and WASM, a trimmed id with characters outside the link alphabet
+or starting with `_hex_` becomes `_hex_` followed by its UTF-8 bytes in hex.
+Earlier versions replaced unsupported characters with hyphens. Review those
+old links when reimporting, since the original id cannot be recovered from
+the hyphens and the new link may differ.
+
+Check row warnings before using a CSV import. A nonempty row without a date,
+an invalid value date, malformed digit grouping or a conflicting sign can
+leave a row out. The default parser accepts Unicode minus. Use nonnegative
+magnitudes in separate debit and credit columns. Use the single amount
+column for signed transactions. Zero amounts
+skipped under the default policy are listed. Use `--include-zero-amounts`
+to keep them.
 
 **`LEDGERBAL` becomes a balance assertion**, dated the day after the
 statement's `DTASOF`, because a beancount `balance` asserts the balance at the

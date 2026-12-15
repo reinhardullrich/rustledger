@@ -70,7 +70,7 @@ pub struct Args {
     pub date_window: i64,
 
     /// Amount tolerance for matching (in the transaction currency).
-    #[arg(long, default_value = "0.01")]
+    #[arg(long, default_value = "0")]
     pub amount_tolerance: String,
 
     /// Write `^xfer-YYYYMMDD-<hash>` links to source files instead of just

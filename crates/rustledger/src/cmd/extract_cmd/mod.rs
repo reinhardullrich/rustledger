@@ -282,7 +282,7 @@ pub struct Args {
     #[arg(long, value_name = "AMOUNT")]
     pub balance: Option<String>,
 
-    /// Date for the balance assertion (defaults to today)
+    /// Inclusive statement closing date (defaults to today). Assert on the next day.
     #[arg(long, value_name = "DATE")]
     pub balance_date: Option<String>,
 
@@ -2420,9 +2420,8 @@ fn run_with_ledgers<W: Write>(
     // Append balance assertion if --balance is specified
     let directives = if let Some(ref balance_amount) = args.balance {
         use rust_decimal::Decimal;
-        use std::str::FromStr;
 
-        let amount = Decimal::from_str(balance_amount)
+        let amount = Decimal::from_str_exact(balance_amount)
             .with_context(|| format!("Invalid balance amount: {balance_amount}"))?;
         let date_str = args
             .balance_date
@@ -2447,7 +2446,8 @@ fn run_with_ledgers<W: Write>(
         };
         // `create_balance_directive` returns a core `Directive` directly now — no
         // `DirectiveWrapper` round-trip through `wrapper_to_directive`.
-        let balance_directive = rustledger_ops::reconcile::create_balance_directive(&balance);
+        let balance_directive = rustledger_ops::reconcile::create_balance_directive(&balance)
+            .map_err(anyhow::Error::msg)?;
 
         let mut with_balance = directives;
         with_balance.push(balance_directive);
@@ -4352,13 +4352,13 @@ default_expense = "Expenses:Uncategorized"
 
         let from_entry = run(&[]);
         assert!(
-            from_entry.contains("balance Liabilities:Card 10 GBP"),
+            from_entry.contains("2025-02-02 balance Liabilities:Card 10 ~ 0 GBP"),
             "balance must use the entry's account and currency; got:\n{from_entry}"
         );
 
         let from_flags = run(&["--account", "Liabilities:FromFlag", "--currency", "EUR"]);
         assert!(
-            from_flags.contains("balance Liabilities:FromFlag 10 EUR"),
+            from_flags.contains("2025-02-02 balance Liabilities:FromFlag 10 ~ 0 EUR"),
             "balance must follow the flags that won; got:\n{from_flags}"
         );
     }
@@ -4458,13 +4458,13 @@ default_expense = "Expenses:Uncategorized"
 
         let unflagged = run(&[]);
         assert!(
-            unflagged.contains("balance Liabilities:Card 10 USD"),
+            unflagged.contains("2024-02-02 balance Liabilities:Card 10 ~ 0 USD"),
             "control: the entry's currency should apply without a flag; got:\n{unflagged}"
         );
 
         let flagged = run(&["--currency", "EUR"]);
         assert!(
-            flagged.contains("balance Liabilities:Card 10 EUR"),
+            flagged.contains("2024-02-02 balance Liabilities:Card 10 ~ 0 EUR"),
             "--currency must outrank the OFX entry's currency; got:\n{flagged}"
         );
     }

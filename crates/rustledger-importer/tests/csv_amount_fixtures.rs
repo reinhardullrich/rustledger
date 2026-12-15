@@ -30,13 +30,8 @@ fn realistic_bank_export_parses_every_amount_correctly() {
 
     let result = CsvImporter.extract_string(FIXTURE, &config).unwrap();
 
-    // The zero-amount row must parse cleanly (no warning). It's then dropped downstream
-    // by the importer's intentional zero-skip — covered by csv_importer's own tests.
-    assert!(
-        result.warnings.is_empty(),
-        "expected no parse warnings, got: {:?}",
-        result.warnings
-    );
+    assert_eq!(result.warnings.len(), 1);
+    assert!(result.warnings[0].contains("zero amount skipped"));
 
     let expected = [
         ("One cent interest", "0.01"),

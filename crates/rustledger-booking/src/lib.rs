@@ -779,10 +779,10 @@ impl WeightNum for Decimal {
         d
     }
     fn checked_mul(self, rhs: Self) -> Option<Self> {
-        Self::checked_mul(self, rhs)
+        rustledger_core::checked_mul_exact(self, rhs)
     }
     fn checked_add(self, rhs: Self) -> Option<Self> {
-        Self::checked_add(self, rhs)
+        rustledger_core::checked_add_exact(self, rhs)
     }
 }
 
@@ -1187,8 +1187,7 @@ fn residual_weight_into<D: WeightNum>(
 // clippy::implicit_hasher still fires for a concrete `FxBuildHasher` (it wants
 // the fn generic over `S: BuildHasher`); the explicit fast hasher is the point.
 #[allow(clippy::implicit_hasher)]
-/// Returns `None` when the residual arithmetic leaves `rust_decimal`'s ~7.9e28
-/// range. `None` means "unknown", NOT "balanced" — a caller must escalate to
+/// Returns `None` if any intermediate sum or product would overflow or round. `None` means "unknown", NOT "balanced" — a caller must escalate to
 /// [`calculate_residual_precise`], which cannot fail. Treating `None` as an
 /// empty map would certify an arbitrarily unbalanced transaction as clean.
 pub fn calculate_residual(transaction: &Transaction) -> Option<FxHashMap<Currency, Decimal>> {

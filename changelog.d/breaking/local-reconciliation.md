@@ -1,0 +1,3 @@
+- **Statement cutoffs and import identities have changed.**
+  - Interpret `--balance-date` as the inclusive statement closing date. The exact assertion runs on the following day. The Rust functions `reconcile` and `create_balance_directive` return `Result` for unrepresentable totals or dates. A missing opening balance cannot certify a match.
+  - Review older import links containing substituted hyphens before reimport. Special characters in source ids now use hex encoding.

@@ -1,7 +1,7 @@
 //! Balance reconciliation.
 //!
 //! Compares imported transactions against a known statement ending balance
-//! to verify that all transactions were captured correctly. Generates
+//! to check the closing total. Offsetting omissions cannot be detected. Generates
 //! balance assertion directives for the ledger.
 
 use rust_decimal::Decimal;
@@ -10,7 +10,7 @@ use rustledger_core::{Amount, Balance, Directive, MetaValue, Metadata, NaiveDate
 /// A balance point extracted from a bank statement.
 #[derive(Debug, Clone)]
 pub struct StatementBalance {
-    /// Date of the balance (usually end of statement period).
+    /// Inclusive closing date of the statement.
     pub date: NaiveDate,
     /// Account this balance applies to.
     pub account: String,
@@ -42,53 +42,69 @@ pub struct ReconciliationResult {
 /// balance assertion directive that can be appended to the ledger.
 ///
 /// `opening_balance` is the account balance before the imported transactions
-/// (if known). If `None`, only the transaction total is compared.
-#[must_use]
+/// (if known). With no opening, report the movement but never certify a match.
+/// Callers select the opening boundary. Later transactions are excluded.
+///
+/// # Errors
+/// Returns an error if an amount or the next assertion date cannot be represented.
 pub fn reconcile(
     directives: &[Directive],
     ending_balance: &StatementBalance,
     opening_balance: Option<Decimal>,
-) -> ReconciliationResult {
-    let mut total = opening_balance.unwrap_or(Decimal::ZERO);
+) -> Result<ReconciliationResult, &'static str> {
+    let mut total = rustledger_core::to_bigdecimal(opening_balance.unwrap_or_default());
 
     for d in directives {
-        if let Directive::Transaction(txn) = d {
+        if let Directive::Transaction(txn) = d
+            && txn.date <= ending_balance.date
+        {
             for posting in &txn.postings {
                 if posting.account.as_str() == ending_balance.account
                     && let Some(units) = posting.amount()
                     && units.currency.as_str() == ending_balance.currency
                 {
-                    total += units.number;
+                    total += rustledger_core::to_bigdecimal(units.number);
                 }
             }
         }
     }
 
-    let difference = ending_balance.number - total;
-    let matches = difference.abs() < Decimal::new(1, 2); // Within 0.01
+    let total =
+        rustledger_core::decimal_from_big_exact(&total).ok_or("statement total out of range")?;
+    let difference = rustledger_core::checked_sub_exact(ending_balance.number, total)
+        .ok_or("statement difference out of range")?;
+    let matches = opening_balance.is_some() && difference.is_zero();
+    let balance_directive = create_balance_directive(ending_balance)?;
 
-    let balance_directive = create_balance_directive(ending_balance);
-
-    ReconciliationResult {
+    Ok(ReconciliationResult {
         matches,
         expected: ending_balance.number,
         computed: total,
         difference,
         balance_directive,
-    }
+    })
 }
 
 /// Create a core balance-assertion [`Directive`] from a statement balance.
 ///
-/// Returns a [`Directive`] directly so the CLI can append it without a
-/// `DirectiveWrapper` round-trip (it previously built a wrapper here only to call
-/// `wrapper_to_directive` on it one line later).
-#[must_use]
-pub fn create_balance_directive(balance: &StatementBalance) -> Directive {
+/// Assertions run before the day's transactions. Test the close on the
+/// next morning with zero tolerance.
+///
+/// # Errors
+/// Returns an error when the closing date has no representable successor.
+pub fn create_balance_directive(balance: &StatementBalance) -> Result<Directive, &'static str> {
+    let date = balance
+        .date
+        .tomorrow()
+        .map_err(|_| "statement date has no next day")?;
     let amount = Amount::new(balance.number, balance.currency.as_str());
     let mut meta = Metadata::default();
     meta.insert("import-reconcile".to_string(), MetaValue::Bool(true));
-    Directive::Balance(Balance::new(balance.date, balance.account.as_str(), amount).with_meta(meta))
+    Ok(Directive::Balance(
+        Balance::new(date, balance.account.as_str(), amount)
+            .with_tolerance(Decimal::ZERO)
+            .with_meta(meta),
+    ))
 }
 
 #[cfg(test)]
@@ -119,7 +135,7 @@ mod tests {
             number: Decimal::new(102_000, 2), // 1020.00 (opening 1000 + 20 net)
             currency: "USD".to_string(),
         };
-        let result = reconcile(&directives, &balance, Some(Decimal::new(100_000, 2)));
+        let result = reconcile(&directives, &balance, Some(Decimal::new(100_000, 2))).unwrap();
         assert!(result.matches);
         assert_eq!(result.difference, Decimal::ZERO);
     }
@@ -134,7 +150,7 @@ mod tests {
             currency: "USD".to_string(),
         };
         // Opening 1000, spent 50, should be 950 but statement says 1000
-        let result = reconcile(&directives, &balance, Some(Decimal::new(100_000, 2)));
+        let result = reconcile(&directives, &balance, Some(Decimal::new(100_000, 2))).unwrap();
         assert!(!result.matches);
         assert_eq!(result.difference, Decimal::new(5000, 2)); // 50.00
     }
@@ -151,8 +167,9 @@ mod tests {
             number: Decimal::new(5000, 2), // 50.00
             currency: "USD".to_string(),
         };
-        let result = reconcile(&directives, &balance, None);
-        assert!(result.matches);
+        let result = reconcile(&directives, &balance, None).unwrap();
+        assert!(!result.matches);
+        assert!(result.difference.is_zero());
     }
 
     #[test]
@@ -167,8 +184,32 @@ mod tests {
             number: Decimal::new(-5000, 2), // -50.00
             currency: "USD".to_string(),
         };
-        let result = reconcile(&directives, &balance, None);
+        let result = reconcile(&directives, &balance, Some(Decimal::ZERO)).unwrap();
         assert!(result.matches);
+    }
+
+    #[test]
+    fn exact_cutoff_and_dust() {
+        let mut close = StatementBalance {
+            date: "2024-01-31".parse().unwrap(),
+            account: "Assets:A".into(),
+            number: Decimal::new(9, 3),
+            currency: "BTC".into(),
+        };
+        let rows = [make_txn("2024-02-01", "Assets:A", "0.009", "BTC")];
+        assert!(
+            !reconcile(&rows, &close, Some(Decimal::ZERO))
+                .unwrap()
+                .matches
+        );
+        close.date = "2024-02-01".parse().unwrap();
+        assert!(
+            reconcile(&rows, &close, Some(Decimal::ZERO))
+                .unwrap()
+                .matches
+        );
+        close.date = NaiveDate::MAX;
+        assert!(create_balance_directive(&close).is_err());
     }
 
     #[test]
@@ -179,9 +220,10 @@ mod tests {
             number: Decimal::new(100_000, 2),
             currency: "USD".to_string(),
         };
-        let directive = create_balance_directive(&balance);
+        let directive = create_balance_directive(&balance).unwrap();
         if let Directive::Balance(b) = &directive {
-            assert_eq!(b.date, "2024-01-31".parse::<NaiveDate>().unwrap());
+            assert_eq!(b.tolerance(), Some(Decimal::ZERO));
+            assert_eq!(b.date, "2024-02-01".parse::<NaiveDate>().unwrap());
             assert_eq!(b.account.as_str(), "Assets:Checking");
             assert_eq!(b.amount.number, Decimal::new(100_000, 2));
             assert_eq!(b.amount.currency.as_str(), "USD");
@@ -198,7 +240,7 @@ mod tests {
             number: Decimal::new(100_000, 2),
             currency: "USD".to_string(),
         };
-        let directive = create_balance_directive(&balance);
+        let directive = create_balance_directive(&balance).unwrap();
         if let Directive::Balance(b) = &directive {
             assert!(b.meta.contains_key("import-reconcile"));
         } else {

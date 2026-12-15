@@ -20,10 +20,10 @@
 //!   back in at cost on the other side somewhere in the transaction (another
 //!   account: a transfer between brokers; the same one: a re-lot), and the
 //!   transaction books no gain.
-//! - **Sale**: the units are not re-acquired. Its realized gain is what the
-//!   transaction's Income postings (classified by the ledger's own
-//!   [`AccountTypes`], their weights by the canonical
-//!   [`crate::posting_weight`]) record, negated; its proceeds are that gain
+//! - **Sale**: the units are not re-acquired. Its realized gain is what a single
+//!   Income posting (classified by the ledger's own
+//!   [`AccountTypes`], its weight by the canonical
+//!   [`crate::posting_weight`]) records, negated; its proceeds are that gain
 //!   plus the cost basis (the mirror for covering a short), shared among the
 //!   lots by units, as a per-unit `@` price would share them.
 //! - **Unclassified**: anything else that cannot be attributed without a
@@ -150,8 +150,8 @@ pub fn classify(
 struct IncomeWeights {
     /// Weight per currency, summed.
     by_currency: Vec<Amount>,
-    /// Whether the transaction has an Income posting at all.
-    any: bool,
+    /// Number of possible gain legs.
+    count: usize,
     /// Whether a weight was unknown or left `Decimal`'s range.
     unknown: bool,
 }
@@ -160,14 +160,14 @@ impl IncomeWeights {
     fn of(txn: &Transaction, account_types: &AccountTypes) -> Self {
         let mut out = Self {
             by_currency: Vec::new(),
-            any: false,
+            count: 0,
             unknown: false,
         };
         for posting in &txn.postings {
             if account_types.kind(posting.account.as_str()) != Some(AccountTypeKind::Income) {
                 continue;
             }
-            out.any = true;
+            out.count += 1;
             let Some(weight) = crate::posting_weight(posting) else {
                 out.unknown = true;
                 continue;
@@ -177,7 +177,7 @@ impl IncomeWeights {
                 .iter_mut()
                 .find(|a| a.currency == weight.currency)
             {
-                Some(sum) => match sum.number.checked_add(weight.number) {
+                Some(sum) => match rustledger_core::checked_add_exact(sum.number, weight.number) {
                     Some(n) => sum.number = n,
                     None => out.unknown = true,
                 },
@@ -193,9 +193,10 @@ impl IncomeWeights {
     }
 
     /// The realized gain in `currency`, when every Income weight is in it (or
-    /// zero) and there is at least one Income posting.
+    /// zero) and only one Income posting could explain it. Multiple credits
+    /// may include a dividend or other income unrelated to the sale.
     fn gain_in(&self, currency: &Currency) -> Option<Decimal> {
-        if !self.any || self.unknown {
+        if self.count != 1 || self.unknown {
             return None;
         }
         let mut gain = Decimal::ZERO;
