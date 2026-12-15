@@ -13,8 +13,8 @@ pub mod sources;
 
 use crate::config::{CommodityMapping, PriceConfig, PriceSourceConfig, SourceRef};
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,7 +54,7 @@ impl PriceRequest {
 #[derive(Debug, Clone)]
 pub struct PriceResponse {
     /// The fetched price.
-    pub price: Decimal,
+    pub price: Number,
     /// The currency of the price.
     pub currency: String,
     /// The date of the price.
@@ -63,28 +63,14 @@ pub struct PriceResponse {
     pub source: String,
 }
 
-/// Parse a price quote from a JSON value into a [`Decimal`].
-///
-/// Handles both shapes price APIs use:
-/// - **String** quotes (`"1.2345"`) parse exactly.
-/// - **Integer** numbers parse exactly.
-/// - **Float** numbers are bounded by `f64` (~15–17 significant digits): a JSON
-///   float has already been parsed into an `f64` by the time it reaches a
-///   `serde_json::Value` (`serde_json` is built without `arbitrary_precision`), so
-///   the most we can recover is its shortest round-trippable string. That is
-///   exact for every human-scale quote (FX / equities / crypto) and only loses
-///   precision past ~15 significant digits — far beyond any real price.
-///
-/// We deliberately do not enable `serde_json`'s `arbitrary_precision` feature: it
-/// is global and breaks the workspace's `#[serde(untagged)]` / `flatten` enums.
-/// A per-field `RawValue` rewrite of every network source was judged
-/// disproportionate for the negligible gain (see #1621).
+/// Read quote digits from a JSON string or numeric token. The CLI enables
+/// arbitrary precision so the original token survives JSON decoding.
 #[must_use]
-pub fn price_decimal_from_json(value: &serde_json::Value) -> Option<Decimal> {
+pub fn price_decimal_from_json(value: &serde_json::Value) -> Option<Number> {
     use std::str::FromStr;
     match value {
-        serde_json::Value::String(s) => Decimal::from_str(s).ok(),
-        serde_json::Value::Number(n) => Decimal::from_str(&n.to_string()).ok(),
+        serde_json::Value::String(s) => Number::from_str(s).ok(),
+        serde_json::Value::Number(n) => Number::from_str(&n.to_string()).ok(),
         _ => None,
     }
 }
@@ -259,7 +245,7 @@ impl PriceSourceRegistry {
     /// ticker has a second `^`, when the quote is not a price of
     /// `commodity` or (for a ticker naming its pair, `^EUR-GBP`) not of a
     /// pair based in `currency`, and when the quote has no writable
-    /// inverse (zero, or an inverse too small for 28 decimal places).
+    /// inverse (a zero quote).
     pub fn fetch_price_for_spec(
         &self,
         commodity: &str,
@@ -532,7 +518,7 @@ impl PriceSourceRegistry {
                  {commodity}; refusing to write it as a {commodity} price"
             );
         }
-        let price = invert_price(response.price).with_context(|| {
+        let price = invert_price(response.price.clone()).with_context(|| {
             format!(
                 "cannot invert the {} price {} {} for `^{ticker}`",
                 response.source, response.price, response.currency
@@ -546,100 +532,11 @@ impl PriceSourceRegistry {
     }
 }
 
-/// The significant digits [`invert_price`] keeps: Python's default decimal
-/// context, under which bean-price computes `ONE / price`.
-const INVERSE_DIGITS: i64 = 28;
-
-/// The most decimal places a `rust_decimal` value holds.
-const MAX_SCALE: i64 = 28;
-
-/// `1 / price` with bean-price's digits (#2866): `ONE / price` under
-/// Python's default decimal context. An exact quotient takes its shortest
-/// form (`1 / 8` is `0.125`), and any other is rounded once, half to even,
-/// to 28 significant digits (`1 / 4.538` is `0.2203613926840017628911414720`,
-/// trailing zero kept). The division is exact integer arithmetic, so that
-/// one rounding is the only one.
-///
-/// One limit is `rust_decimal`'s: it holds at most 28 decimal places, so an
-/// inverse near 10^-k keeps k - 1 fewer significant digits than Python's,
-/// rounded once at the 28th decimal place (`1 / 149.5` is
-/// `0.0066889632107023411371237458`, where Python carries
-/// `0.006688963210702341137123745819`). This is the "not fixable locally"
-/// precision case of AGENTS.md.
-///
-/// bean-price's `ecbrates` writes fewer digits than 28: it sets the global
-/// decimal precision to its rate legs' (`getcontext().prec = max(5, ...)`)
-/// and leaves it set, so the `ONE / price` that follows is rounded to about
-/// six digits. Stricter than Python: that is a context leak in beanprice's
-/// `ecbrates.py`, not a precision anyone chose, so rledger keeps 28 digits
-/// for every source.
-///
-/// # Errors
-///
-/// A zero price, which has no inverse, and an inverse that rounds to zero
-/// at 28 decimal places (a price at or above 2 * 10^28), which would be written
-/// as `0`.
-fn invert_price(price: Decimal) -> Result<Decimal> {
-    use bigdecimal::num_bigint::BigInt;
-
-    if price.is_zero() {
-        anyhow::bail!("a zero price has no inverse");
-    }
-    let zero = BigInt::from(0);
-    // price = coef / 10^exp10, so 1 / price = 10^exp10 / coef, and value =
-    // 10^(exp10 + shift) / coef is it scaled by 10^shift.
-    let coef = BigInt::from(price.mantissa().unsigned_abs());
-    let exp10 = i64::from(price.scale());
-    let pow10 = |n: i64| BigInt::from(10).pow(u32::try_from(n).expect("a small exponent"));
-    let digits = |n: &BigInt| i64::try_from(n.to_string().len()).expect("a short number");
-    let quotient = |shift: i64| {
-        let (num, den) = if exp10 + shift >= 0 {
-            (pow10(exp10 + shift), coef.clone())
-        } else {
-            (BigInt::from(1), &coef * pow10(-(exp10 + shift)))
-        };
-        (&num / &den, &num % &den, den)
-    };
-    // Pick shift so the integer part of value holds 28 digits, within the 28
-    // decimal places rust_decimal holds.
-    let mut shift = INVERSE_DIGITS + digits(&coef) - exp10;
-    while shift > MAX_SCALE || digits(&quotient(shift).0) > INVERSE_DIGITS {
-        shift -= 1;
-    }
-    let (mut value, rem, den) = quotient(shift);
-    // One rounding, half to even, on the exact remainder.
-    let exact = rem == zero;
-    let twice = &rem * 2;
-    if twice > den || (twice == den && &value % 2 != zero) {
-        value += 1;
-    }
-    if digits(&value) > INVERSE_DIGITS {
-        // Rounded up to 10^28: drop the zero it gained.
-        value /= 10;
-        shift -= 1;
-    }
-    if exact {
-        // Python's shortest form for an exact quotient: no trailing zeros.
-        while shift > 0 && &value % 10 == zero {
-            value /= 10;
-            shift -= 1;
-        }
-    }
-    if value == zero {
-        anyhow::bail!("its inverse is below the smallest writable price (28 decimal places)");
-    }
-    while shift < 0 {
-        value *= 10;
-        shift += 1;
-    }
-    let mantissa = i128::try_from(&value).context("the inverse is too large to write")?;
-    let mantissa = if price.is_sign_negative() {
-        -mantissa
-    } else {
-        mantissa
-    };
-    let scale = u32::try_from(shift).expect("a scale within 0..=28");
-    Decimal::try_from_i128_with_scale(mantissa, scale).context("the inverse is too large to write")
+/// Keep the exact inverse, including repeating FX rates.
+fn invert_price(price: Number) -> Result<Number> {
+    Number::ONE
+        .checked_div(price)
+        .context("a zero price has no inverse")
 }
 
 impl Default for PriceSourceRegistry {
@@ -674,20 +571,22 @@ mod tests {
     #[test]
     fn test_price_decimal_from_json() {
         use std::str::FromStr;
-        // String quotes parse exactly, including beyond f64 precision.
+        let digits = "0.123456789012345678901234567890123456789";
+        let value: serde_json::Value = serde_json::from_str(digits).unwrap();
+        assert_eq!(price_decimal_from_json(&value).unwrap().to_string(), digits);
         assert_eq!(
             price_decimal_from_json(&serde_json::json!("1.23456789012345678901234567")),
-            Some(Decimal::from_str("1.23456789012345678901234567").unwrap())
+            Some(Number::from_str("1.23456789012345678901234567").unwrap())
         );
         // Integer numbers are exact.
         assert_eq!(
             price_decimal_from_json(&serde_json::json!(42)),
-            Some(Decimal::from(42))
+            Some(Number::from(42))
         );
         // Ordinary float quotes round-trip to the expected decimal.
         assert_eq!(
             price_decimal_from_json(&serde_json::json!(1.25)),
-            Some(Decimal::from_str("1.25").unwrap())
+            Some(Number::from_str("1.25").unwrap())
         );
         // Non-numeric / wrong-shape values yield None.
         assert_eq!(
@@ -924,7 +823,7 @@ mod tests {
     /// `ratesapi`, records the pair it was asked for, and answers a fixed
     /// rate in the pair's currency.
     struct PairSource {
-        rate: Decimal,
+        rate: Number,
         asked: std::sync::Mutex<Vec<(String, String)>>,
     }
 
@@ -957,7 +856,7 @@ mod tests {
                 .expect("not poisoned")
                 .push((pair.ticker.clone(), pair.currency.clone()));
             Ok(PriceResponse {
-                price: self.rate,
+                price: self.rate.clone(),
                 currency: pair.currency.clone(),
                 date: rustledger_core::naive_date(2024, 1, 15).expect("valid date"),
                 source: "pairs".to_string(),
@@ -1003,14 +902,14 @@ mod tests {
     fn pair_source(rate: &str) -> Arc<PairSource> {
         use std::str::FromStr;
         Arc::new(PairSource {
-            rate: Decimal::from_str(rate).expect("valid rate"),
+            rate: Number::from_str(rate).expect("valid rate"),
             asked: std::sync::Mutex::new(Vec::new()),
         })
     }
 
     /// `EUR:pairs/^EUR-GBP` for GBP fetches EUR in GBP and writes the
     /// inverse, GBP in EUR, labeled EUR, with bean-price's digits:
-    /// `ONE / Decimal("0.83467")` in bean-price 2.1.0 is
+    /// `ONE / Number("0.83467")` in bean-price 2.1.0 is
     /// `1.198078282434974301220841770` (#2866).
     #[test]
     fn test_fetch_price_for_spec_inverts_a_caret_ticker() {
@@ -1023,7 +922,7 @@ mod tests {
         let response = registry
             .fetch_price_for_spec("GBP", "EUR", None, &mapping)
             .expect("an inverted quote");
-        assert_eq!(response.price.to_string(), "1.198078282434974301220841770");
+        assert_eq!(response.price.to_string(), "(100000 / 83467)");
         assert_eq!(response.currency, "EUR");
         assert_eq!(
             *source.asked.lock().expect("not poisoned"),
@@ -1116,57 +1015,40 @@ mod tests {
         }
     }
 
-    /// One half-even rounding to 28 significant digits, as Python's
-    /// `ONE / D(x)` (values from bean-price 2.1.0's beancount). The first
-    /// four were rounded twice before: `rust_decimal`'s division rounds to
-    /// about 29 digits on its own.
+    /// The inverse multiplied by the quote must recover one exactly.
     #[test]
-    fn test_invert_price_matches_python_decimal() {
-        use std::str::FromStr;
-        for (rate, inverse) in [
-            ("0.00000198", "505050.5050505050505050505051"),
-            ("0.006550", "152.6717557251908396946564885"),
-            ("0.051", "19.60784313725490196078431373"),
-            ("4.538", "0.2203613926840017628911414720"),
-            ("0.83467", "1.198078282434974301220841770"),
-            ("1.0852", "0.9214891264283081459638776262"),
-            ("3", "0.3333333333333333333333333333"),
-            ("-4", "-0.25"),
-            // Exact quotients take their shortest form, as in Python.
-            ("2", "0.5"),
-            ("0.25", "4"),
-            ("2.50", "0.4"),
-            ("8", "0.125"),
-            ("0.8", "1.25"),
-            // Python's `1E+28` and `1E+2`, written out.
-            (
-                "0.0000000000000000000000000001",
-                "10000000000000000000000000000",
-            ),
-            ("0.01", "100"),
-            // Below 0.1, rust_decimal's 28 decimal places hold k - 1
-            // digits fewer near 10^-k: Python has
-            // 0.006688963210702341137123745819 and
-            // 1.262177448353618888658765705E-28.
-            ("149.5", "0.0066889632107023411371237458"),
-            (
-                "7922816251426433759354395033",
-                "0.0000000000000000000000000001",
-            ),
+    fn test_exact_inverse() {
+        for rate in [
+            "0.00000198",
+            "0.006550",
+            "0.051",
+            "4.538",
+            "0.83467",
+            "1.0852",
+            "3",
+            "-4",
+            "2",
+            "0.25",
+            "2.50",
+            "8",
+            "0.8",
+            "0.0000000000000000000000000001",
+            "0.01",
+            "149.5",
+            "7922816251426433759354395033",
         ] {
-            let price = Decimal::from_str(rate).expect("valid rate");
-            let inverse_of = invert_price(price).expect("invertible");
-            assert_eq!(inverse_of.to_string(), inverse, "1 / {rate}");
+            let price: Number = rate.parse().unwrap();
+            assert_eq!(
+                invert_price(price.clone()).unwrap() * price,
+                Number::ONE,
+                "{rate}"
+            );
         }
     }
 
-    /// Stricter than Python: bean-price's `ecbrates` leaves the global
-    /// decimal precision at its legs' (`getcontext().prec = max(5, ...)`),
-    /// so its `ONE / price` writes `0.0890115` for `1 / 11.2345`. rledger
-    /// keeps the 28 digits of Python's default context, on `ecbrates` as on
-    /// every source.
+    /// An inverse can require a recurring fraction.
     #[test]
-    fn test_fetch_price_for_spec_ecbrates_inverse_keeps_28_digits() {
+    fn test_fetch_price_for_spec_ecbrates_inverse_is_exact() {
         let source = pair_source("11.2345");
         let (registry, mapping) = registry_with(
             vec![("ecbrates", source)],
@@ -1176,19 +1058,16 @@ mod tests {
         let response = registry
             .fetch_price_for_spec("SEK", "EUR", None, &mapping)
             .expect("an inverted quote");
-        assert_eq!(response.price.to_string(), "0.0890115269927455605500912368");
+        assert_eq!(response.price.to_string(), "(2000 / 22469)");
     }
 
-    /// No writable inverse: a zero price, and one so large its inverse
-    /// rounds to zero at 28 decimal places (it would be written `0`).
     #[test]
     fn test_invert_price_refuses_zero() {
-        let err = invert_price(Decimal::ZERO).expect_err("no inverse");
+        let err = invert_price(Number::ZERO).expect_err("no inverse");
         assert_eq!(err.to_string(), "a zero price has no inverse");
-        let err = invert_price(Decimal::MAX).expect_err("an inverse below 1e-28");
         assert_eq!(
-            err.to_string(),
-            "its inverse is below the smallest writable price (28 decimal places)"
+            invert_price(Number::MAX).unwrap() * Number::MAX,
+            Number::ONE
         );
     }
 
@@ -1263,7 +1142,7 @@ mod tests {
     /// for the ticker forms), and answers a fixed rate in `currency`.
     struct BaseOf {
         reader: Arc<dyn PriceSource>,
-        rate: Decimal,
+        rate: Number,
         currency: &'static str,
     }
 
@@ -1282,7 +1161,7 @@ mod tests {
 
         fn fetch_latest(&self, _pair: &sources::PricePair) -> Result<PriceResponse> {
             Ok(PriceResponse {
-                price: self.rate,
+                price: self.rate.clone(),
                 currency: self.currency.to_string(),
                 date: rustledger_core::naive_date(2024, 1, 15).expect("valid date"),
                 source: self.reader.name().to_string(),
@@ -1304,7 +1183,7 @@ mod tests {
         let name = reader.name();
         let source = Arc::new(BaseOf {
             reader,
-            rate: Decimal::from_str(rate).expect("valid rate"),
+            rate: Number::from_str(rate).expect("valid rate"),
             currency: quoted,
         });
         let (registry, mapping) = registry_with(vec![(name, source)], commodity, &[(name, ticker)]);

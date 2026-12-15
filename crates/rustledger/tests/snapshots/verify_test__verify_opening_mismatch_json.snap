@@ -89,7 +89,6 @@ expression: "account_json(\"Liabilities:Loan:Auto\", &[], 1)"
               "expected": "-8625.12",
               "actual": "-8625.12",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],
@@ -169,7 +168,6 @@ expression: "account_json(\"Liabilities:Loan:Auto\", &[], 1)"
               "expected": "-8224.64",
               "actual": "-8249.64",
               "difference": "-25.00",
-              "tolerance": "0.010",
               "holds": false
             }
           ],

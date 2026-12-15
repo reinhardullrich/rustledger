@@ -1,19 +1,4 @@
-//! A number with more significant digits than rledger's decimal type holds
-//! (about 28) is reported at the number, as rledger's own error, wherever it
-//! stands (P10 in `docs/reference/compatibility.md`). beancount 3.2.3 reads
-//! every input below with no syntax error: its decimals are arbitrary
-//! precision.
-//!
-//! It used to be reported in an amount and an `@` price only. In a cost spec
-//! (`{N USD}`, `{{N USD}}`) the number was dropped with no parse error, and
-//! booking then reported a failed interpolation; on a `price` or `balance`
-//! line the directive was dropped with a generic `unexpected input` over the
-//! line; in a balance tolerance, a metadata, `custom` or `pushmeta` value the
-//! number was dropped with no error at all.
-//!
-//! Each error carries [`NumberError::BeyondPrecision`], which is what the
-//! error oracle's `decimal-precision` overlay matches, never the wording.
-
+//! Exact numbers in all numeric grammar positions.
 use rustledger_core::Directive;
 use rustledger_parser::{NumberError, ParseErrorKind, parse};
 
@@ -29,37 +14,14 @@ const TINY: &str = "0.00000000000000000000000000000001";
 /// Rounds to a nonzero value if parsed lossily.
 const LONG_FRACTION: &str = "1.0000000000000000000000000000001";
 
-/// The one error `src` gives: at `n`, the P10 message for `what`.
-fn assert_one_error_at_the_number(label: &str, src: &str, n: &str, what: &str) {
-    let result = parse(src);
-    assert_eq!(result.errors.len(), 1, "{label}: {:?}", result.errors);
-    let e = &result.errors[0];
-    assert_eq!(
-        e.number_error,
-        Some(NumberError::BeyondPrecision),
-        "{label}: {e:?}"
-    );
-    assert_eq!(&src[e.span.start()..e.span.end()], n, "{label}: {e:?}");
-    assert_eq!(
-        e.kind,
-        ParseErrorKind::SyntaxError(format!(
-            "invalid number in {what} (likely exceeds 28-digit Decimal precision)"
-        )),
-        "{label}"
-    );
-}
-
-/// The integer half (`N`) was always reported; a fraction that rounds a
-/// non-zero number to zero (`TINY`) was not, so `1E-32 USD` loaded as zero
-/// (#3229). Both are reported now, the same way, in every context.
 #[test]
-fn test_parse_reports_a_number_beyond_precision_in_every_context() {
+fn test_parse_accepts_wide_numbers_in_every_context() {
     for n in [N, TINY] {
-        assert_every_context_reports(n);
+        assert_every_context_accepts(n);
     }
 }
 
-fn assert_every_context_reports(n: &str) {
+fn assert_every_context_accepts(n: &str) {
     let txn =
         |posting: &str| format!("{OPENS}2024-01-02 * \"t\"\n  Assets:A  {posting}\n  Assets:B\n");
     let cases: Vec<(&str, String, &str)> = vec![
@@ -159,15 +121,17 @@ fn assert_every_context_reports(n: &str) {
             "pushmeta value",
         ),
     ];
-    for (label, src, what) in &cases {
-        assert_one_error_at_the_number(label, src, n, what);
+    for (label, src, _) in &cases {
+        let result = parse(src);
+        assert!(result.errors.is_empty(), "{label}: {:?}", result.errors);
+        assert!(!result.directives.is_empty());
     }
 }
 
 /// The cost of a posting whose cost number is beyond precision is unknown,
 /// as before; the transaction is kept, and the error now says why.
 #[test]
-fn test_parse_keeps_a_cost_beyond_precision_unknown() {
+fn test_parse_keeps_a_wide_cost() {
     let src = format!("{OPENS}2024-01-02 * \"t\"\n  Assets:A  1 HOOL {{{N} USD}}\n  Assets:B\n");
     let result = parse(&src);
     let txn = result
@@ -179,7 +143,15 @@ fn test_parse_keeps_a_cost_beyond_precision_unknown() {
         })
         .expect("the transaction is kept");
     let cost = txn.postings[0].cost.as_ref().expect("a cost spec");
-    assert_eq!(cost.number, None, "{cost:?}");
+    assert_eq!(
+        cost.number
+            .as_ref()
+            .unwrap()
+            .per_unit()
+            .unwrap()
+            .to_string(),
+        N
+    );
 }
 
 /// 28 digits fit, so nothing is reported, wherever the number stands.
@@ -237,14 +209,19 @@ fn test_parse_reports_beancounts_error_on_a_line_it_reports() {
 }
 
 #[test]
-fn reject_lossy_literals_even_when_the_rounded_value_is_nonzero() {
+fn long_literals_retain_all_significant_digits() {
     for n in [
         LONG_FRACTION,
         "0.9990799999999999680966311643715016543865203857421875",
         "0.00000000000000000000000000015",
     ] {
         let src = format!("{OPENS}2024-01-02 * \"t\"\n  Assets:A  {n} USD\n  Assets:B\n");
-        assert!(!parse(&src).errors.is_empty(), "{n}");
+        let result = parse(&src);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let Directive::Transaction(tx) = &result.directives.last().unwrap().value else {
+            panic!("transaction")
+        };
+        assert_eq!(tx.postings[0].amount().unwrap().number.to_string(), n);
     }
 }
 
@@ -269,7 +246,7 @@ fn test_parse_accepts_exact_fractions_including_trailing_zeros() {
             .directives
             .iter()
             .find_map(|d| match &d.value {
-                Directive::Transaction(t) => t.postings[0].amount().map(|a| a.number),
+                Directive::Transaction(t) => t.postings[0].amount().map(|a| a.number.clone()),
                 _ => None,
             })
             .expect("the posting's amount");
@@ -290,19 +267,60 @@ fn test_parse_does_not_load_a_tiny_amount_as_zero() {
     let src =
         format!("{OPENS}2024-01-02 * \"t\"\n  Assets:A  {TINY} USD\n  Assets:B -{TINY} USD\n");
     let result = parse(&src);
-    assert_eq!(result.errors.len(), 2, "{:?}", result.errors);
-    for e in &result.errors {
-        assert_eq!(e.number_error, Some(NumberError::BeyondPrecision), "{e:?}");
-        assert_eq!(&src[e.span.start()..e.span.end()], TINY, "{e:?}");
-    }
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
     for d in &result.directives {
         if let Directive::Transaction(t) = &d.value {
             for p in &t.postings {
                 assert!(
-                    p.amount().is_none_or(|a| !a.number.is_zero()),
+                    p.amount()
+                        .is_some_and(|a| a.number.abs().to_string() == TINY),
                     "a zero amount was loaded: {p:?}"
                 );
             }
         }
+    }
+}
+
+#[test]
+fn arithmetic_must_not_erase_digits() {
+    for expr in [
+        "0.000000000000000001 * 0.00000000001",
+        "0.000000000000000001 * 0.00000000009",
+        "10000000000000000000000000000 + 0.01",
+        "10000000000000000000000000000 - 0.01",
+    ] {
+        for amount in [
+            format!("({expr}) USD"),
+            format!("1 ABC @ ({expr}) USD"),
+            format!("1 ABC {{({expr}) USD}}"),
+            format!("1 ABC {{1 # ({expr}) USD}}"),
+            format!("1 ABC {{({expr}) # 1 USD}}"),
+        ] {
+            let input =
+                format!("{OPENS}2024-01-02 * \"arithmetic\"\n  Assets:A  {amount}\n  Assets:B\n");
+            let result = parse(&input);
+            assert!(result.errors.is_empty(), "{amount}: {:?}", result.errors);
+            let Directive::Transaction(tx) = &result.directives.last().unwrap().value else {
+                panic!("transaction")
+            };
+            let p = &tx.postings[0];
+            assert!(p.amount().is_some());
+            if amount.contains('@') {
+                assert!(p.price.is_some());
+            }
+            if amount.contains('{') {
+                assert!(p.cost.as_ref().unwrap().number.is_some());
+            }
+        }
+    }
+    for expr in [
+        "0.000000000000000001 * 0.0000000001",
+        "0.000 * 1.10",
+        "0.10 + 0.20",
+        "0.30 - 0.10",
+    ] {
+        let input =
+            format!("{OPENS}2024-01-02 * \"exact\"\n  Assets:A  ({expr}) USD\n  Assets:B\n");
+        assert!(parse(&input).errors.is_empty(), "{expr}");
     }
 }

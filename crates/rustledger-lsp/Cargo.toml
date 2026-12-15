@@ -49,7 +49,6 @@ rustledger-booking.workspace = true
 rustledger-validate.workspace = true
 rustledger-plugin.workspace = true
 
-rust_decimal.workspace = true
 
 # Utilities
 tracing.workspace = true

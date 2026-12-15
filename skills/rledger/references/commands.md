@@ -192,8 +192,7 @@ included, unless a fail flag is given), 1 on a finding under a fail flag, and
 | `rledger lint linked-transit --link-prefix xfer- --account Assets:Transit FILE` | linked transfer legs that do not match; `--fail-on mismatch,missing` |
 | `rledger lint cross-group --group A=Assets:A,Income:A --group B=Assets:B FILE` | transactions spanning groups; `--fail-on-findings` |
 
-`lint transfers` also takes `--min-confidence`, `--date-window` and
-`--amount-tolerance`. Preview before `--apply`.
+`lint transfers` also takes `--min-confidence` and `--date-window`. Amounts must match exactly. Preview before `--apply`.
 
 ## add
 

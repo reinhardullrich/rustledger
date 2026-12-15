@@ -25,13 +25,13 @@
 //! plugin, TypeScript, and FFI client at once.
 #![cfg(not(target_arch = "wasm32"))]
 
-use rustledger_core::{BookedCost, CostNumber, Decimal};
+use rustledger_core::{BookedCost, CostNumber, Number};
 use rustledger_ffi_wasi::InputCostNumber;
 use rustledger_plugin_types::CostNumberData;
 use rustledger_wasm::types::CostNumberJson;
 
-fn dec(s: &str) -> Decimal {
-    Decimal::from_str_exact(s).unwrap()
+fn dec(s: &str) -> Number {
+    Number::from_str_exact(s).unwrap()
 }
 
 /// The canonical wire shapes. Values are chosen to also pin scale

@@ -9,7 +9,7 @@
 //! Both now take the posting's booked cost through the canonical weight rule.
 
 use rustledger_booking::BookingEngine;
-use rustledger_core::{BookingMethod, Decimal, Directive};
+use rustledger_core::{BookingMethod, Directive, Number};
 use rustledger_query::{Executor, Value, parse};
 
 /// Parse `source` and book it the way the loader does, so postings carry the
@@ -29,14 +29,14 @@ fn booked(source: &str) -> Vec<Directive> {
     directives
 }
 
-fn number(value: &Value) -> Decimal {
+fn number(value: &Value) -> Number {
     match value {
-        Value::Amount(a) => a.number,
+        Value::Amount(a) => a.number.clone(),
         // `sum()` of amounts is an inventory: its USD units.
         Value::Inventory(inv) => inv
             .positions()
             .filter(|p| p.units.currency.as_str() == "USD")
-            .map(|p| p.units.number)
+            .map(|p| p.units.number.clone())
             .sum(),
         other => panic!("expected an amount, got {other:?}"),
     }
@@ -133,7 +133,7 @@ fn an_emptied_account_costs_exactly_nothing() {
             &format!("SELECT sum(cost(position)) WHERE account = '{account}'"),
         );
         assert_eq!(rows.len(), 1, "{account}");
-        assert_eq!(number(&rows[0][0]), Decimal::ZERO, "{account}");
+        assert_eq!(number(&rows[0][0]), Number::ZERO, "{account}");
     }
 }
 
@@ -164,7 +164,7 @@ fn cost_of_the_sum_is_the_sum_of_the_costs() {
         &directives,
         "SELECT cost(sum(position)) WHERE account = 'Assets:T' AND date < 2024-02-01",
     );
-    assert_eq!(number(&held[0][0]), Decimal::from(500));
+    assert_eq!(number(&held[0][0]), Number::from(500));
 }
 
 /// `cost()` of an inventory is per currency (#2430): it summed every lot's
@@ -214,7 +214,7 @@ fn cost_of_another_row_expression_is_not_the_postings_cost() {
     );
     match &rows[0][0] {
         Value::Amount(a) => {
-            assert_eq!(a.number, Decimal::from(3));
+            assert_eq!(a.number, Number::from(3));
             assert_eq!(a.currency.as_str(), "X");
         }
         other => panic!("expected an amount, got {other:?}"),
@@ -237,7 +237,7 @@ fn balances_at_cost_values_a_held_total_cost_lot_at_its_total() {
 "#,
     );
     let rows = query(&directives, "BALANCES AT COST WHERE account = 'Assets:H'");
-    assert_eq!(number(&rows[0][1]), Decimal::from(500));
+    assert_eq!(number(&rows[0][1]), Number::from(500));
 }
 
 /// `JOURNAL ... AT COST`: each row's position is its posting's cost, and the
@@ -248,15 +248,15 @@ fn balances_at_cost_values_a_held_total_cost_lot_at_its_total() {
 fn journal_at_cost_is_exact_for_a_total_cost_lot() {
     let directives = booked(LEDGER);
     let rows = query(&directives, "JOURNAL 'Assets:T' AT COST");
-    let columns: Vec<(Decimal, Decimal)> = rows
+    let columns: Vec<(Number, Number)> = rows
         .iter()
         .map(|r| (number(&r[5]), number(&r[6])))
         .collect();
     assert_eq!(
         columns,
         vec![
-            (Decimal::from(500), Decimal::from(500)),
-            (Decimal::from(-500), Decimal::ZERO)
+            (Number::from(500), Number::from(500)),
+            (Number::from(-500), Number::ZERO)
         ]
     );
 }

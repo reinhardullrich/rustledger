@@ -10,7 +10,7 @@
 //! value it had, since later adds copy only the path they change.
 
 use proptest::prelude::*;
-use rustledger_core::{Amount, Cost, Decimal, Inventory, Position};
+use rustledger_core::{Amount, Cost, Inventory, Number, Position};
 use std::str::FromStr;
 
 #[derive(Debug, Clone)]
@@ -49,7 +49,7 @@ fn position(step: &Step) -> Option<Position> {
             label,
             commodity,
         } => {
-            let mut c = Cost::new(Decimal::from_str(COSTS[cost]).expect("cost"), "USD");
+            let mut c = Cost::new(Number::from_str(COSTS[cost]).expect("cost"), "USD");
             if let Some(day) = date {
                 c = c.with_date(rustledger_core::naive_date(2024, 1, day).expect("date"));
             }
@@ -57,11 +57,11 @@ fn position(step: &Step) -> Option<Position> {
                 c = c.with_label("a");
             }
             Some(Position::with_cost(
-                Amount::new(Decimal::from(units), ["X", "Y"][commodity]),
+                Amount::new(Number::from(units), ["X", "Y"][commodity]),
                 c,
             ))
         }
-        Step::Cash(n) => Some(Position::simple(Amount::new(Decimal::from(n), "USD"))),
+        Step::Cash(n) => Some(Position::simple(Amount::new(Number::from(n), "USD"))),
         Step::Rebuild | Step::Snapshot => None,
     }
 }
@@ -117,8 +117,8 @@ proptest! {
                 Step::Snapshot => snapshots.push((shared.clone(), lots(&owned))),
                 _ => {
                     let p = position(step).expect("an add");
-                    shared.add(p.clone()).expect("fits");
-                    owned.add(p).expect("fits");
+                    shared.add(p.clone());
+                    owned.add(p);
                 }
             }
             prop_assert_eq!(lots(&shared), lots(&owned), "after {:?}", step);

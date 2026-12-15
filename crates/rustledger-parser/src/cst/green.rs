@@ -256,7 +256,7 @@ fn simple_amount<'a, N: GreenView<'a>>(
     use crate::SyntaxKind as K;
     let mut sign_minus = false;
     let mut signs = 0usize;
-    let mut number: Option<rust_decimal::Decimal> = None;
+    let mut number: Option<rustledger_core::Number> = None;
     let mut number_seen = false;
     let mut currency: Option<Currency> = None;
     let mut complex = false;
@@ -278,7 +278,7 @@ fn simple_amount<'a, N: GreenView<'a>>(
             K::NUMBER if !number_seen => {
                 number_seen = true;
                 number = parse_decimal_token(t.gtext());
-                // An unparsable NUMBER (e.g. >28 digits) makes red emit a
+                // An unparsable NUMBER (e.g. an excessive input scale) makes red emit a
                 // diagnostic; bail to red so the error isn't dropped.
                 if number.is_none() {
                     complex = true;
@@ -301,18 +301,12 @@ fn simple_amount<'a, N: GreenView<'a>>(
     if complex {
         return None;
     }
-    // `negate_python`, not a bare `-n`: negating a zero must yield a POSITIVE
+    // With Number, negating a zero must yield a POSITIVE
     // zero, so a literal `-0.00` loads as `0.00` exactly as beancount parses
-    // it (`Decimal('0.00')`, unsigned). The red path applies the same rule in
+    // it (`Number('0.00')`, unsigned). The red path applies the same rule in
     // `convert_amount_to_incomplete`; the two MUST agree, and this is the one
     // postings actually take.
-    let number = number.map(|n| {
-        if sign_minus {
-            rustledger_core::negate_python(n)
-        } else {
-            n
-        }
-    });
+    let number = number.map(|n| if sign_minus { -n } else { n });
     match (number, currency) {
         (Some(n), Some(c)) => Some(IncompleteAmount::Complete(Amount::new(n, c))),
         (Some(n), None) => Some(IncompleteAmount::NumberOnly(n)),
@@ -327,11 +321,15 @@ fn simple_amount<'a, N: GreenView<'a>>(
 /// rules (#1700/#1704), and the positional `{*}` merge flag cannot drift
 /// between the walkers again. Red emits no diagnostic for unparsable cost
 /// numbers, so this needs no bail and always returns a `CostSpec`.
-fn convert_cost_spec<'a, N: GreenView<'a>>(node: N, strings: &mut ParseStrings) -> CostSpec {
-    cost_spec_from_tokens(
+fn convert_cost_spec<'a, N: GreenView<'a>>(
+    node: N,
+    strings: &mut ParseStrings,
+) -> Option<CostSpec> {
+    let (cost, failed) = cost_spec_from_tokens(
         node.gchildren().filter_map(NodeOrToken::into_token),
         |text| strings.currency(text),
-    )
+    );
+    (!failed).then_some(cost)
 }
 
 /// Convert a `PRICE_ANNOTATION` green node into a `PriceAnnotation`: `@@`→Total,
@@ -734,7 +732,7 @@ pub(super) fn convert_simple_posting<'a, N: GreenView<'a>>(
                     // `?` bails on an arithmetic/malformed amount (later increment).
                     units = Some(simple_amount(*n, strings)?);
                 }
-                K::COST_SPEC if cost.is_none() => cost = Some(convert_cost_spec(*n, strings)),
+                K::COST_SPEC if cost.is_none() => cost = Some(convert_cost_spec(*n, strings)?),
                 // `?` bails if the price amount is arithmetic/malformed.
                 K::PRICE_ANNOTATION if price.is_none() => {
                     price = Some(convert_price_annotation(*n, strings)?);
@@ -884,7 +882,7 @@ pub(super) fn convert_transaction<'a, N: GreenView<'a>>(
 /// Red converts both directives on the red tree (`convert_price`,
 /// `convert_balance`), with six walks of the node's red children each
 /// (`reject_tags_and_links`, the `~` check, `directive_arithmetic_value`,
-/// `directive_value_beyond_precision`, `malformed_directive_value`,
+/// `malformed_directive_value`,
 /// `node_has_minus_before_number`) plus the typed accessors, every walk
 /// allocating a `NodeData` per child it touches. On a ledger with one price
 /// per transaction that was a quarter of `rledger check`. On the plain shape
@@ -900,11 +898,11 @@ fn plain_value_directive<'a, N: GreenView<'a>>(
     node: N,
     keyword: crate::SyntaxKind,
     subject: crate::SyntaxKind,
-) -> Option<(NaiveDate, &'a str, rust_decimal::Decimal, &'a str)> {
+) -> Option<(NaiveDate, &'a str, rustledger_core::Number, &'a str)> {
     use crate::SyntaxKind as K;
     let mut date: Option<NaiveDate> = None;
     let mut subject_text: Option<&str> = None;
-    let mut number: Option<rust_decimal::Decimal> = None;
+    let mut number: Option<rustledger_core::Number> = None;
     let mut currency: Option<&str> = None;
     // Which token comes next: 0 date, 1 keyword, 2 subject, 3 number,
     // 4 currency, 5 the end of the line, 6 nothing more.
@@ -921,8 +919,6 @@ fn plain_value_directive<'a, N: GreenView<'a>>(
             (0, K::DATE) => date = Some(parse_date_token(text)?),
             (1, k) if k == keyword => {}
             (2, k) if k == subject => subject_text = Some(text),
-            // A number beyond `Decimal`'s precision does not parse: red
-            // reports it (`directive_value_beyond_precision`).
             (3, K::NUMBER) => number = Some(parse_decimal_token(text)?),
             (4, K::CURRENCY) => currency = Some(text),
             (5, K::NEWLINE) => {}
@@ -1315,18 +1311,6 @@ impl DescendantsWalker<'_> {
                 crate::ParseErrorKind::SyntaxError(message),
                 Span::new(range.start + bom, range.end + bom),
             ));
-        } else if let Some((_, _, start, end)) =
-            Self::child_tokens(node, self.offset).find(|(kind, text, _, _)| {
-                *kind == K::NUMBER && super::convert::number_beyond_precision(text)
-            })
-        {
-            // `cost_spec_from_tokens` has no value for it: the cost is unknown.
-            self.result
-                .cost_brace_errors
-                .push(super::convert::beyond_precision_error(
-                    "cost",
-                    Span::new(start, end),
-                ));
         }
     }
 
@@ -1616,28 +1600,14 @@ fn tl_value_expression_check(
         offset += len;
     }
     // In source order, as red's `value_expression_check` reports them.
-    let mut found = Vec::new();
-    let beyond = super::convert::values_beyond_precision(&toks);
     for range in super::convert::unevaluable_value_expressions(&toks) {
-        if beyond.iter().any(|i| range.contains(i)) {
-            continue;
-        }
         let start = spans[range.start].0 + bom_offset as usize;
         let end = spans[range.end - 1].1 + bom_offset as usize;
-        found.push(super::convert::unevaluable_value_error(
+        out.push(super::convert::unevaluable_value_error(
             what,
             Span::new(start, end),
         ));
     }
-    for i in beyond {
-        let (start, end) = spans[i];
-        found.push(super::convert::beyond_precision_error(
-            &format!("{what} value"),
-            Span::new(start + bom_offset as usize, end + bom_offset as usize),
-        ));
-    }
-    found.sort_by_key(|e| e.span.start());
-    out.extend(found);
 }
 
 /// The `unexpected input` diagnostic for one catch-all transaction-body line.
@@ -1983,6 +1953,7 @@ mod tests {
     #[test]
     fn test_convert_price_plain_shape_matches_red_and_bails_otherwise() {
         let green_cases = [
+            "2020-01-01 price CA 12345678901234567890123456789012345 USD\n",
             "2020-01-01 price CA 0.70 USD\n",
             "2020-01-01 price CA 0.70 USD",
             "2020-01-01   price\tHOOL  1,000.50   USD  \n",
@@ -2003,7 +1974,6 @@ mod tests {
             "2020-01-01 price CA 1\n",
             "2020-01-01 price CA USD\n",
             "2020-13-45 price CA 1 USD\n",
-            "2020-01-01 price CA 12345678901234567890123456789012345 USD\n",
         ];
         let price_node = |root: &crate::SyntaxNode| {
             root.children()
@@ -2034,6 +2004,7 @@ mod tests {
     #[test]
     fn test_convert_balance_plain_shape_matches_red_and_bails_otherwise() {
         let green_cases = [
+            "2020-01-01 balance Assets:Cash 12345678901234567890123456789012345 USD\n",
             "2020-01-01 balance Assets:Cash 10.00 USD\n",
             "2020-01-01 balance Assets:Cash 10.00 USD",
             "2020-01-01  balance\tAssets:Bank:Chk   1,000.50  USD \n",
@@ -2052,7 +2023,6 @@ mod tests {
             "2020-01-01 balance Assets:Cash 1\n",
             "2020-01-01 balance Assets:Cash USD\n",
             "2020-13-45 balance Assets:Cash 1 USD\n",
-            "2020-01-01 balance Assets:Cash 12345678901234567890123456789012345 USD\n",
         ];
         let balance_node = |root: &crate::SyntaxNode| {
             root.children()
@@ -2453,7 +2423,7 @@ mod tests {
             "2020-01-01 price CA USD\n",                    // no number
             "2020-01-01 price CA\n",
             "2020-13-45 price CA 1 USD\n", // invalid date
-            "2020-01-01 price CA 12345678901234567890123456789012345 USD\n", // beyond precision
+            "2020-01-01 price CA 12345678901234567890123456789012345 USD\n", // wide literal
             "2020-01-01 price CA 1 USD junk\n",
             // `green::convert_balance`: the plain shape and the bail shapes.
             "2020-01-01 balance Assets:A 1.00 USD\n2020-01-02 balance Assets:B 0 EUR",
@@ -2571,7 +2541,7 @@ mod negative_zero_tests {
             .directives
             .iter()
             .find_map(|s| match &s.value {
-                Directive::Transaction(t) => t.postings.first()?.amount().map(|a| a.number),
+                Directive::Transaction(t) => t.postings.first()?.amount().map(|a| a.number.clone()),
                 _ => None,
             })
             .expect("one posting");

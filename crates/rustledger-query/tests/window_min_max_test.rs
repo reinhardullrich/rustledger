@@ -42,7 +42,6 @@ fn cell(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
-        Value::Integer(i) => i.to_string(),
         Value::Date(d) => d.to_string(),
         Value::Amount(a) => a.to_string(),
         Value::Position(p) => p.to_string(),
@@ -395,7 +394,7 @@ fn positions_that_tie_in_the_sort_are_peers() {
 /// `GROUP BY` keys group by value, and the sort ties `Number(1.00)` with
 /// `Integer(1)` while `Value` equality does not. `coalesce(cost_number, 1)`
 /// mixes exactly those: the literal `1` where a posting has no cost, the
-/// lot's `Decimal` where it has one. `make_group_key`'s `N` / `I` tags split
+/// lot's `Number` where it has one. `make_group_key`'s `N` / `I` tags split
 /// the one logical group in two (the window `PARTITION BY` key has the same
 /// shape, and shares this function).
 #[test]

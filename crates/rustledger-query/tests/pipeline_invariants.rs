@@ -30,7 +30,7 @@
 //! order or parallel scheduling, not a per-run hashing seed.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, QueryResult, parse};
 
@@ -89,9 +89,12 @@ fn txn_strategy() -> impl Strategy<Value = Transaction> {
     (1u32..28, 0usize..ACCOUNTS.len(), amount_strategy(), 0u32..3)
         .prop_filter("non-zero amount", |(_, _, n, _)| *n != 0)
         .prop_map(|(day, acct, n, scale)| {
-            let amt = Decimal::new(n, scale);
+            let amt = Number::new(n, scale);
             Transaction::new(date(day), "t")
-                .with_synthesized_posting(Posting::new(ACCOUNTS[acct], Amount::new(amt, "USD")))
+                .with_synthesized_posting(Posting::new(
+                    ACCOUNTS[acct],
+                    Amount::new(amt.clone(), "USD"),
+                ))
                 .with_synthesized_posting(Posting::new("Assets:Bank", Amount::new(-amt, "USD")))
         })
 }
@@ -137,11 +140,11 @@ fn large_ledger(txn_count: usize) -> Vec<Directive> {
         // Rotate the leg account so GROUP BY has multiple non-trivial
         // buckets to populate (sequential path) and DISTINCT has >1 value.
         let acct = ACCOUNTS[i % ACCOUNTS.len()];
-        let amt = Decimal::new(i64::try_from(i).unwrap() + 1, 2);
+        let amt = Number::new(i64::try_from(i).unwrap() + 1, 2);
         let day = u32::try_from(i % 27).unwrap() + 1;
         ds.push(Directive::Transaction(
             Transaction::new(date(day), "t")
-                .with_synthesized_posting(Posting::new(acct, Amount::new(amt, "USD")))
+                .with_synthesized_posting(Posting::new(acct, Amount::new(amt.clone(), "USD")))
                 .with_synthesized_posting(Posting::new("Assets:Bank", Amount::new(-amt, "USD"))),
         ));
     }
@@ -290,7 +293,7 @@ proptest! {
         prop_assert!(!g.rows.is_empty(), "grouping must produce at least one group");
         prop_assert_eq!(t.rows.len(), 1, "an ungrouped SUM is a single row");
 
-        let sum_of_groups: Decimal = g
+        let sum_of_groups: Number = g
             .rows
             .iter()
             .map(|r| number_of(&r[1]))
@@ -306,7 +309,7 @@ proptest! {
         for group in &g.rows {
             let key = format!("{:?}", group[0]);
             let reported = number_of(&group[1]);
-            let expected: Decimal = r
+            let expected: Number = r
                 .rows
                 .iter()
                 .filter(|row| format!("{:?}", row[0]) == key)
@@ -367,20 +370,19 @@ proptest! {
     }
 }
 
-/// The `number:` field of a rendered `Value`, as a `Decimal`.
-/// The `Decimal` out of a numeric cell.
+/// The `number:` field of a rendered `Value`, as a `Number`.
+/// The `Number` out of a numeric cell.
 ///
 /// Matching the public `Value` variants rather than scraping `{:?}`. The
 /// scraping version parsed a decimal back out of the Debug rendering, which
 /// couples the test to a formatting impl that is free to change and had
 /// already grown a branch for two different shapes. `Amount` is accepted
 /// because `SUM(number)` over a single-currency ledger can come back as one.
-fn number_of(v: &rustledger_query::Value) -> Decimal {
+fn number_of(v: &rustledger_query::Value) -> Number {
     use rustledger_query::Value as V;
     match v {
-        V::Number(d) => *d,
-        V::Integer(i) => Decimal::from(*i),
-        V::Amount(a) => a.number,
+        V::Number(d) => d.clone(),
+        V::Amount(a) => a.number.clone(),
         other => panic!("expected a numeric cell, got {other:?}"),
     }
 }

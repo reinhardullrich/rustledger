@@ -47,11 +47,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Directive, MetaValue, NaiveDate, Transaction};
 
 use crate::reconcile::{account_tree_total, transaction_tree_total};
-use rustledger_core::{decimal_from_big_exact, to_bigdecimal};
 
 /// The default date tolerance, in days, between a statement line and the
 /// entry it matches.
@@ -381,7 +380,7 @@ pub struct StatementLine {
     /// The line's (posting) date.
     pub date: NaiveDate,
     /// Signed amount: positive is money (or units) into the account.
-    pub amount: Decimal,
+    pub amount: Number,
     /// The line's commodity: a currency, or a security counted in units.
     pub commodity: String,
     /// The bank's description.
@@ -399,9 +398,9 @@ pub struct CommodityBalance {
     /// The commodity: a currency, or a security counted in units.
     pub commodity: String,
     /// Balance at the start of the period.
-    pub opening: Decimal,
+    pub opening: Number,
     /// Balance at the end of the period.
-    pub closing: Decimal,
+    pub closing: Number,
 }
 
 /// Where a statement says it comes from: its source and its id for the
@@ -490,9 +489,6 @@ pub struct VerifyOptions {
     pub date_tolerance_days: u32,
     /// Verify only this account.
     pub account: Option<String>,
-    /// The ledger's `tolerance_multiplier` option, for the closing balance's
-    /// tolerance ([`rustledger_booking::balance_tolerance`]).
-    pub tolerance_multiplier: Decimal,
 }
 
 impl Default for VerifyOptions {
@@ -500,7 +496,6 @@ impl Default for VerifyOptions {
         Self {
             date_tolerance_days: DEFAULT_DATE_TOLERANCE_DAYS,
             account: None,
-            tolerance_multiplier: rustledger_booking::DEFAULT_TOLERANCE_MULTIPLIER,
         }
     }
 }
@@ -514,7 +509,7 @@ pub struct LineRef {
     /// The line's date.
     pub date: NaiveDate,
     /// The line's amount.
-    pub amount: Decimal,
+    pub amount: Number,
     /// The line's commodity.
     pub commodity: String,
     /// The line's description.
@@ -540,7 +535,7 @@ pub struct EntryRef {
     pub transacted: Option<NaiveDate>,
     /// Net amount (units, for a security) it posts to the statement's
     /// account in `commodity`.
-    pub amount: Decimal,
+    pub amount: Number,
     /// The commodity of `amount`.
     pub commodity: String,
     /// Payee and narration, as one description.
@@ -601,19 +596,16 @@ pub struct BalanceResult {
     /// The commodity checked (a currency, or a security in units).
     pub currency: String,
     /// The statement's opening balance.
-    pub statement_opening: Decimal,
+    pub statement_opening: Number,
     /// The ledger's balance at the start of the period.
-    pub ledger_opening: Decimal,
+    pub ledger_opening: Number,
     /// The statement's closing balance (expected).
-    pub expected: Decimal,
+    pub expected: Number,
     /// The ledger's balance at the end of the period (actual).
-    pub actual: Decimal,
+    pub actual: Number,
     /// `actual - expected`.
-    pub difference: Decimal,
-    /// The largest difference that still holds: the tolerance `rledger
-    /// check` gives the closing `balance` assertion.
-    pub tolerance: Decimal,
-    /// Whether the closing balance holds (`|difference| <= tolerance`).
+    pub difference: Number,
+    /// Whether the closing balance matches exactly.
     pub holds: bool,
 }
 
@@ -760,7 +752,7 @@ pub struct MissingClosing {
     /// [`STATEMENT_BALANCE_KEY`] metadata.
     pub link: String,
     /// The closing balance, when the statement's file was read.
-    pub amount: Option<Decimal>,
+    pub amount: Option<Number>,
     /// Its currency, when the statement's file was read.
     pub currency: Option<String>,
     /// A `balance` on that date and account exists but does not name the
@@ -822,9 +814,9 @@ pub enum ChainIssue {
         /// The statement before it.
         previous: String,
         /// The previous statement's closing balance.
-        expected: Decimal,
+        expected: Number,
         /// This statement's opening balance.
-        actual: Decimal,
+        actual: Number,
         /// Exact decimal text for `actual - expected`, even when the
         /// difference of two valid balances exceeds the storage range.
         difference: String,
@@ -975,12 +967,12 @@ fn closest_days(line: &[NaiveDate], entry: &[NaiveDate]) -> i64 {
 /// [`match_lines_dated`] with one date per line and per entry.
 #[must_use]
 pub fn match_lines(
-    lines: &[(NaiveDate, Decimal)],
-    entries: &[(NaiveDate, Decimal)],
+    lines: &[(NaiveDate, Number)],
+    entries: &[(NaiveDate, Number)],
     tolerance_days: u32,
 ) -> LineMatching {
-    let one = |keys: &[(NaiveDate, Decimal)]| -> Vec<(Vec<NaiveDate>, Decimal)> {
-        keys.iter().map(|(d, a)| (vec![*d], *a)).collect()
+    let one = |keys: &[(NaiveDate, Number)]| -> Vec<(Vec<NaiveDate>, Number)> {
+        keys.iter().map(|(d, a)| (vec![*d], a.clone())).collect()
     };
     match_lines_dated(&one(lines), &one(entries), tolerance_days)
 }
@@ -1020,8 +1012,8 @@ pub fn match_lines(
 /// number of identical lines is fine.
 #[must_use]
 pub fn match_lines_dated(
-    lines: &[(Vec<NaiveDate>, Decimal)],
-    entries: &[(Vec<NaiveDate>, Decimal)],
+    lines: &[(Vec<NaiveDate>, Number)],
+    entries: &[(Vec<NaiveDate>, Number)],
     tolerance_days: u32,
 ) -> LineMatching {
     // The canonical date-and-amount rule extract's near-date dedup uses too
@@ -1034,8 +1026,14 @@ pub fn match_lines_dated(
                 .iter()
                 .enumerate()
                 .filter_map(|(j, (ed, ea))| {
-                    crate::matching::date_amount_match(*la, ld, *ea, ed, tolerance_days)
-                        .map(|days| (j, days))
+                    crate::matching::date_amount_match(
+                        la.clone(),
+                        ld,
+                        ea.clone(),
+                        ed,
+                        tolerance_days,
+                    )
+                    .map(|days| (j, days))
                 })
                 .collect()
         })
@@ -1270,7 +1268,7 @@ fn resolve_group(
     group_entries: &[usize],
     edges: &[Vec<(usize, u32)>],
     local: &[usize],
-    (line_keys, entry_keys): (&[(Vec<NaiveDate>, Decimal)], &[(Vec<NaiveDate>, Decimal)]),
+    (line_keys, entry_keys): (&[(Vec<NaiveDate>, Number)], &[(Vec<NaiveDate>, Number)]),
     out: &mut LineMatching,
 ) {
     let (n_lines, n_entries) = (group_lines.len(), group_entries.len());
@@ -1421,7 +1419,7 @@ fn moves_in(txn: &Transaction, account: &str, commodity: &str) -> bool {
         return false;
     };
     let below = legs().any(|p| p.account.as_str() != account);
-    !(below && transaction_tree_total(txn, account, commodity) == 0)
+    !(below && transaction_tree_total(txn, account, commodity).is_zero())
 }
 
 /// Whether `txn` moves `account` (sub-accounts included) in any commodity
@@ -1434,7 +1432,7 @@ fn moves(txn: &Transaction, account: &str) -> bool {
         .any(|units| moves_in(txn, account, units.currency.as_str()))
 }
 
-fn entry_ref(index: usize, txn: &Transaction, amount: Decimal, commodity: &str) -> EntryRef {
+fn entry_ref(index: usize, txn: &Transaction, amount: Number, commodity: &str) -> EntryRef {
     let mut links: Vec<String> = txn.links().iter().map(|l| l.as_str().to_string()).collect();
     links.sort();
     EntryRef {
@@ -1457,7 +1455,7 @@ fn line_ref(i: usize, line: &StatementLine) -> LineRef {
     LineRef {
         line: i + 1,
         date: line.date,
-        amount: line.amount,
+        amount: line.amount.clone(),
         commodity: line.commodity.clone(),
         description: line.description.clone(),
         id: line.id.clone(),
@@ -1474,16 +1472,12 @@ fn names_statement(value: Option<&MetaValue>, link: &str) -> bool {
     }
 }
 
-/// The statement's closing `balance` assertion, as `(amount, currency,
-/// explicit tolerance)`, plus an issue and what to add when it is missing or
-/// does not name the statement.
-type Assertion = (Decimal, String, Option<Decimal>);
-
+/// The exact closing amount, any issue and a suggested missing assertion.
 fn closing_assertion(
     entries: &[&Directive],
     stmt: &StatementDoc,
     currency: Option<&str>,
-) -> (Option<Assertion>, Option<String>, Option<MissingClosing>) {
+) -> (Option<Number>, Option<String>, Option<MissingClosing>) {
     let Ok(day_after) = stmt.end.tomorrow() else {
         return (
             None,
@@ -1508,15 +1502,7 @@ fn closing_assertion(
         .iter()
         .find(|b| names_statement(b.meta.get(STATEMENT_BALANCE_KEY), &stmt.link))
     {
-        return (
-            Some((
-                b.amount.number,
-                b.amount.currency.as_str().to_string(),
-                b.tolerance(),
-            )),
-            None,
-            None,
-        );
+        return (Some(b.amount.number.clone()), None, None);
     }
     let issue = if candidates.is_empty() {
         format!(
@@ -1543,7 +1529,7 @@ fn closing_assertion(
 /// Every closing `balance` assertion naming the statement, in any
 /// commodity, as `(amount, commodity)`: the statement's closing balances
 /// when its file cannot be read.
-fn closing_assertions(entries: &[&Directive], stmt: &StatementDoc) -> Vec<(Decimal, String)> {
+fn closing_assertions(entries: &[&Directive], stmt: &StatementDoc) -> Vec<(Number, String)> {
     let Ok(day_after) = stmt.end.tomorrow() else {
         return Vec::new();
     };
@@ -1555,7 +1541,10 @@ fn closing_assertions(entries: &[&Directive], stmt: &StatementDoc) -> Vec<(Decim
                     && b.account.as_str() == stmt.account
                     && names_statement(b.meta.get(STATEMENT_BALANCE_KEY), &stmt.link) =>
             {
-                Some((b.amount.number, b.amount.currency.as_str().to_string()))
+                Some((
+                    b.amount.number.clone(),
+                    b.amount.currency.as_str().to_string(),
+                ))
             }
             _ => None,
         })
@@ -1618,11 +1607,8 @@ fn check_account_id(
 ///
 /// Each commodity of the statement is checked on its own (decision 21):
 /// its lines are matched against the period's entries in that commodity,
-/// and its closing balance holds as `rledger check` would hold its closing
-/// `balance` assertion: the account's balance, sub-accounts included,
-/// within [`rustledger_booking::balance_tolerance`] of the assertion's
-/// amount (its explicit `~ tolerance` when it has one; the statement's
-/// closing balance when there is no assertion). A security is checked by
+/// and the closing balance must equal the account balance including subaccounts.
+/// A security is checked by
 /// units, never by cost. A posting in a commodity the statement does not
 /// cover is reported in [`StatementReport::not_covered`].
 ///
@@ -1708,7 +1694,7 @@ pub fn verify_statement(
             "{outside} statement line(s) dated outside the period"
         ));
     }
-    if verify_amounts(
+    verify_amounts(
         &mut report,
         entries,
         balance_view,
@@ -1716,16 +1702,11 @@ pub fn verify_statement(
         stmt,
         evidence,
         options,
-    )
-    .is_none()
-    {
-        report.error = Some("a statement amount cannot be represented exactly".into());
-    }
+    );
     report
 }
 
-// Keep sums exact. Refuse settlement if any amount needed in the report
-// cannot be represented. Only a completed check can set would_settle.
+// Only a completed comparison of every commodity can set would_settle.
 fn verify_amounts(
     report: &mut StatementReport,
     entries: &[&Directive],
@@ -1734,7 +1715,7 @@ fn verify_amounts(
     stmt: &StatementDoc,
     evidence: &StatementEvidence,
     options: &VerifyOptions,
-) -> Option<()> {
+) {
     let account = stmt.account.as_str();
     let covered: BTreeSet<&str> = evidence
         .balances
@@ -1839,7 +1820,7 @@ fn verify_amounts(
             report.not_covered.push(entry_ref(
                 i,
                 txn,
-                decimal_from_big_exact(&transaction_tree_total(txn, account, commodity))?,
+                transaction_tree_total(txn, account, commodity),
                 commodity,
             ));
         }
@@ -1848,7 +1829,7 @@ fn verify_amounts(
     let balance_only = evidence.lines.is_empty();
     for balance in &evidence.balances {
         let commodity = balance.commodity.as_str();
-        let movement = to_bigdecimal(balance.closing) - to_bigdecimal(balance.opening);
+        let movement = balance.closing.clone() - balance.opening.clone();
         let lines: Vec<(usize, &StatementLine)> = evidence
             .lines
             .iter()
@@ -1856,8 +1837,8 @@ fn verify_amounts(
             .filter(|(_, l)| l.commodity == commodity)
             .collect();
         if !balance_only {
-            let lines_sum: bigdecimal::BigDecimal =
-                lines.iter().map(|(_, l)| to_bigdecimal(l.amount)).sum();
+            let lines_sum: rustledger_core::Number =
+                lines.iter().map(|(_, l)| l.amount.clone()).sum();
             if lines_sum != movement {
                 report.issues.push(format!(
                     "the statement's lines sum to {lines_sum} {commodity}, but its balances move by {movement} {commodity}"
@@ -1870,10 +1851,10 @@ fn verify_amounts(
         report
             .missing_closing
             .extend(missing.map(|m| MissingClosing {
-                amount: Some(balance.closing),
+                amount: Some(balance.closing.clone()),
                 ..m
             }));
-        if let Some((amount, _, _)) = &assertion
+        if let Some(amount) = &assertion
             && *amount != balance.closing
         {
             report.issues.push(format!(
@@ -1881,21 +1862,6 @@ fn verify_amounts(
                 balance.closing
             ));
         }
-        // The tolerance `rledger check` gives the closing assertion, from
-        // the one function its balance check calls, so the two cannot
-        // disagree.
-        let tolerance = match &assertion {
-            Some((amount, _, explicit)) => rustledger_booking::balance_tolerance(
-                *amount,
-                *explicit,
-                options.tolerance_multiplier,
-            ),
-            None => rustledger_booking::balance_tolerance(
-                balance.closing,
-                None,
-                options.tolerance_multiplier,
-            ),
-        };
 
         // The pool: the period's entries that move this account (sub-accounts
         // included) in this commodity (units for a security, never its cost).
@@ -1903,25 +1869,21 @@ fn verify_amounts(
             .iter()
             .filter(|(_, txn)| moves_in(txn, account, commodity))
             .map(|&(i, txn)| {
-                Some(entry_ref(
+                entry_ref(
                     i,
                     txn,
-                    decimal_from_big_exact(&transaction_tree_total(txn, account, commodity))?,
+                    transaction_tree_total(txn, account, commodity),
                     commodity,
-                ))
+                )
             })
-            .collect::<Option<_>>()?;
+            .collect();
 
         // Sub-accounts included, as a `balance` assertion counts them.
         let ledger_opening =
             account_tree_total(balance_view, account, commodity, |d| d < stmt.start);
         let actual = account_tree_total(balance_view, account, commodity, |d| d <= stmt.end);
-        let difference = decimal_from_big_exact(&(&actual - to_bigdecimal(balance.closing)))?;
-        let actual = decimal_from_big_exact(&actual)?;
-        let ledger_opening = decimal_from_big_exact(&ledger_opening)?;
-        if (to_bigdecimal(ledger_opening) - to_bigdecimal(balance.opening)).abs()
-            > to_bigdecimal(tolerance)
-        {
+        let difference = &actual - &balance.closing;
+        if ledger_opening != balance.opening {
             report.issues.push(format!(
                 "the ledger opens at {ledger_opening} {commodity}, the statement at {} {commodity}",
                 balance.opening
@@ -1929,21 +1891,19 @@ fn verify_amounts(
         }
         report.balances.push(BalanceResult {
             currency: commodity.to_string(),
-            statement_opening: balance.opening,
+            statement_opening: balance.opening.clone(),
             ledger_opening,
-            expected: balance.closing,
+            expected: balance.closing.clone(),
             actual,
-            difference,
-            tolerance,
-            holds: difference.abs() <= tolerance,
+            difference: difference.clone(),
+            holds: difference.is_zero(),
         });
 
         if balance_only {
             // Balance-only: the period's entries must move the opening
             // balance to the closing one.
-            let pool_sum: bigdecimal::BigDecimal =
-                pool.iter().map(|e| to_bigdecimal(e.amount)).sum();
-            if (&pool_sum - &movement).abs() > to_bigdecimal(tolerance) {
+            let pool_sum: rustledger_core::Number = pool.iter().map(|e| e.amount.clone()).sum();
+            if pool_sum != movement {
                 report.issues.push(format!(
                     "the period's entries move the balance by {pool_sum} {commodity}, the statement by {movement} {commodity}"
                 ));
@@ -1964,12 +1924,12 @@ fn verify_amounts(
         let line_keys: Vec<_> = lines
             .iter()
             .zip(&line_dates)
-            .map(|((_, l), d)| (d.clone(), l.amount))
+            .map(|((_, l), d)| (d.clone(), l.amount.clone()))
             .collect();
         let entry_keys: Vec<_> = pool
             .iter()
             .zip(&entry_dates)
-            .map(|(e, d)| (d.clone(), e.amount))
+            .map(|(e, d)| (d.clone(), e.amount.clone()))
             .collect();
         let m = match_lines_dated(&line_keys, &entry_keys, options.date_tolerance_days);
         // Signed days between the closest dates of a line and an entry.
@@ -1996,14 +1956,14 @@ fn verify_amounts(
             .iter()
             .filter(|(_, txn)| moves_in(txn, account, commodity))
             .map(|&(i, txn)| {
-                Some(entry_ref(
+                entry_ref(
                     i,
                     txn,
-                    decimal_from_big_exact(&transaction_tree_total(txn, account, commodity))?,
+                    transaction_tree_total(txn, account, commodity),
                     commodity,
-                ))
+                )
             })
-            .collect::<Option<_>>()?;
+            .collect();
         if !missing.is_empty() && !near_pool.is_empty() {
             let near_dates: Vec<Vec<NaiveDate>> = near_pool
                 .iter()
@@ -2012,7 +1972,7 @@ fn verify_amounts(
             let near_keys: Vec<_> = near_pool
                 .iter()
                 .zip(&near_dates)
-                .map(|(e, d)| (d.clone(), e.amount))
+                .map(|(e, d)| (d.clone(), e.amount.clone()))
                 .collect();
             let missing_keys: Vec<_> = missing.iter().map(|&l| line_keys[l].clone()).collect();
             let near = match_lines_dated(&missing_keys, &near_keys, options.date_tolerance_days);
@@ -2059,9 +2019,9 @@ fn verify_amounts(
             for &e in &m.extra {
                 let (ld, le) = (lines[l].1, &pool[e]);
                 if crate::matching::date_amount_match(
-                    ld.amount,
+                    ld.amount.clone(),
                     &line_dates[l],
-                    le.amount,
+                    le.amount.clone(),
                     &entry_dates[e],
                     reach,
                 )
@@ -2104,7 +2064,6 @@ fn verify_amounts(
         && report.issues.is_empty()
         && !report.balances.is_empty()
         && report.balances.iter().all(|b| b.holds);
-    Some(())
 }
 
 /// The settlement status counts of `account`'s entries. Entries dated
@@ -2153,8 +2112,8 @@ pub fn status_counts(
 #[must_use]
 pub fn chain_issues(
     statements: &[&StatementDoc],
-    openings: &[Vec<(Decimal, String)>],
-    closings: &[Vec<(Decimal, String)>],
+    openings: &[Vec<(Number, String)>],
+    closings: &[Vec<(Number, String)>],
 ) -> Vec<ChainIssue> {
     let mut issues = Vec::new();
     for (k, pair) in statements.windows(2).enumerate() {
@@ -2185,10 +2144,9 @@ pub fn chain_issues(
                     statement: next.link.clone(),
                     commodity: commodity.clone(),
                     previous: prev.link.clone(),
-                    expected: *expected,
-                    actual: *actual,
-                    difference: (to_bigdecimal(*actual) - to_bigdecimal(*expected))
-                        .to_plain_string(),
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                    difference: (actual.clone() - expected.clone()).to_plain_string(),
                 });
             }
         }
@@ -2310,22 +2268,22 @@ pub fn verify(
                 .and_then(|e| e.as_ref().ok())
                 .filter(|_| !matches!(statements[k].account_id, AccountIdCheck::Mismatch { .. }))
         };
-        let openings: Vec<Vec<(Decimal, String)>> = (0..stmt_ids.len())
+        let openings: Vec<Vec<(Number, String)>> = (0..stmt_ids.len())
             .map(|k| {
                 usable(k).map_or_else(Vec::new, |e| {
                     e.balances
                         .iter()
-                        .map(|b| (b.opening, b.commodity.clone()))
+                        .map(|b| (b.opening.clone(), b.commodity.clone()))
                         .collect()
                 })
             })
             .collect();
-        let closings: Vec<Vec<(Decimal, String)>> = (0..stmt_ids.len())
+        let closings: Vec<Vec<(Number, String)>> = (0..stmt_ids.len())
             .map(|k| match usable(k) {
                 Some(e) => e
                     .balances
                     .iter()
-                    .map(|b| (b.closing, b.commodity.clone()))
+                    .map(|b| (b.closing.clone(), b.commodity.clone()))
                     .collect(),
                 None => closing_assertions(entries, &index.statements[stmt_ids[k]]),
             })
@@ -2424,11 +2382,11 @@ mod tests {
         s.parse().unwrap()
     }
 
-    fn dec(s: &str) -> Decimal {
+    fn dec(s: &str) -> Number {
         s.parse().unwrap()
     }
 
-    fn key(d: &str, a: &str) -> (NaiveDate, Decimal) {
+    fn key(d: &str, a: &str) -> (NaiveDate, Number) {
         (date(d), dec(a))
     }
 
@@ -2860,13 +2818,12 @@ mod tests {
         ledger.remove(2);
         let report = run(&ledger, &ev);
         assert!(!report.would_settle);
-        assert!(report.error.unwrap().contains("exactly"));
+        assert!(report.error.is_none());
+        assert_eq!(report.balances[0].actual, dec(huge) + dec("0.01"));
     }
 
     #[test]
-    fn test_verify_statement_balance_uses_check_tolerance() {
-        // An FX entry with four decimals: 100.0049 against a 2-decimal
-        // statement of 100.00 holds, as `rledger check` holds the assertion.
+    fn verification_fails_for_a_subcent_difference() {
         let ledger = vec![
             txn("2026-11-03", "Liabilities:Card", "100.0049", &[]),
             statement_doc("2026-11-30", "2026-11-01", "stmt-11"),
@@ -2874,12 +2831,12 @@ mod tests {
         ];
         let r = run(&ledger, &evidence(&[], "0", "100.00"));
         let b = &r.balances[0];
-        assert_eq!(b.tolerance, dec("0.010"));
-        assert!(b.holds && r.would_settle, "{r:?}");
+        assert_eq!(b.difference, dec("0.0049"));
+        assert!(!b.holds && !r.would_settle, "{r:?}");
     }
 
     #[test]
-    fn test_verify_statement_balance_beyond_tolerance_fails() {
+    fn test_verify_statement_rejects_an_unequal_balance() {
         // 0.02 off a 2-decimal statement is past beancount's 0.01.
         let ledger = vec![
             txn("2026-11-03", "Liabilities:Card", "100.02", &[]),
@@ -2978,11 +2935,7 @@ mod tests {
         let r = run(&ledger, &ev);
         assert_eq!(r.matched.len(), 2);
         assert_eq!(r.balances.len(), 2);
-        assert_eq!(
-            r.balances[1].tolerance,
-            Decimal::ZERO,
-            "integer units match exactly"
-        );
+        assert!(r.balances[1].difference.is_zero());
         assert!(r.would_settle, "{r:?}");
 
         // One commodity failing fails the whole statement.
@@ -3327,7 +3280,7 @@ mod tests {
     }
 
     /// `n` consecutive days from 2026-11-01, one key of `amount` per day.
-    fn daily(n: i64, amount: &str) -> Vec<(NaiveDate, Decimal)> {
+    fn daily(n: i64, amount: &str) -> Vec<(NaiveDate, Number)> {
         (0..n)
             .map(|d| {
                 (
@@ -3363,7 +3316,7 @@ mod tests {
         let mut entries = lines.clone();
         // A second entry on day 15 (index 14): only that day's line and its
         // two entries are ambiguous.
-        entries.push(lines[14]);
+        entries.push(lines[14].clone());
         let m = match_lines(&lines, &entries, 3);
         assert_eq!(m.ambiguous, vec![(vec![14], vec![14, 30])]);
         assert_eq!(m.matched.len(), 29);
@@ -3400,7 +3353,7 @@ mod tests {
         // Banks often list newest first; entries are oldest first. Each line
         // still takes its same-day entry, not the first in file order.
         let entries = daily(6, "-2.90");
-        let lines: Vec<_> = entries.iter().rev().copied().collect();
+        let lines: Vec<_> = entries.iter().rev().cloned().collect();
         let m = match_lines(&lines, &entries, 3);
         assert_eq!(
             m.matched,

@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use rustledger_booking::{BookingEngine, BookingError};
 use rustledger_core::{
-    AccountTypes, Amount, BookingMethod, CostSpec, Decimal, Directive, IncompleteAmount, NaiveDate,
-    OrderedBalance, OverflowError, Position, Posting, Span, Spanned, Transaction,
+    AccountTypes, Amount, BookingMethod, CostSpec, Directive, IncompleteAmount, NaiveDate, Number,
+    OrderedBalance, Position, Posting, Span, Spanned, Transaction,
 };
 
 /// Ledger configuration for clamp's synthesized summaries (#1806).
@@ -73,9 +73,6 @@ impl Default for ClampAccounts {
 /// Why the history before the window cannot be summarized.
 #[derive(Debug, Clone)]
 pub enum ClampError {
-    /// A balance, its cost, or the earnings roll-up cannot be held in a
-    /// `Decimal` (#1863).
-    Overflow(OverflowError),
     /// A transaction before the window cannot be realized: the ledger does
     /// not book.
     Booking(BookingError),
@@ -84,19 +81,12 @@ pub enum ClampError {
 impl std::fmt::Display for ClampError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Overflow(e) => e.fmt(f),
             Self::Booking(e) => e.fmt(f),
         }
     }
 }
 
 impl std::error::Error for ClampError {}
-
-impl From<OverflowError> for ClampError {
-    fn from(e: OverflowError) -> Self {
-        Self::Overflow(e)
-    }
-}
 
 impl From<BookingError> for ClampError {
     fn from(e: BookingError) -> Self {
@@ -120,7 +110,7 @@ fn posting_position(units: &Amount, cost: Option<&CostSpec>, date: NaiveDate) ->
 /// A synthesized posting (used for summary/earnings transactions).
 fn synthetic_posting(
     account: &str,
-    number: Decimal,
+    number: Number,
     currency: &rustledger_core::Currency,
     cost: Option<CostSpec>,
 ) -> Spanned<Posting> {
@@ -178,21 +168,17 @@ pub fn is_opening_summary(txn: &Transaction) -> bool {
 /// lot's contra leg is its weight in the cost currency, so the transaction
 /// balances by weight (#1656) without booking a lot on `contra`, which failed
 /// once `contra` held the commodity without a cost (#3236).
-///
-/// # Errors
-///
-/// [`OverflowError`] when a lot's cost amount leaves the `Decimal` range.
 fn summary_transaction(
     account: &str,
     positions: &[Position],
     date: NaiveDate,
     contra: &str,
-) -> Result<Directive, OverflowError> {
-    let postings = rustledger_core::summary::opening_summary_postings(account, positions, contra)?
+) -> Directive {
+    let postings = rustledger_core::summary::opening_summary_postings(account, positions, contra)
         .into_iter()
         .map(|posting| Spanned::new(posting, Span::ZERO))
         .collect();
-    Ok(synthetic_transaction(date, postings))
+    synthetic_transaction(date, postings)
 }
 
 /// Close Income/Expenses P&L totals to the earnings account, balanced
@@ -212,13 +198,13 @@ fn earnings_transaction(
         let units = &position.units;
         postings.push(synthetic_posting(
             earnings,
-            units.number,
+            units.number.clone(),
             &units.currency,
             None,
         ));
         postings.push(synthetic_posting(
             contra,
-            -units.number,
+            -units.number.clone(),
             &units.currency,
             None,
         ));
@@ -255,15 +241,10 @@ fn earnings_transaction(
 /// three expense accounts and moves exactly zero to earnings. Here the
 /// exact total moves to earnings (`-9E-28 USD` on that ledger, the same
 /// grand total), and no income or expense account opens the window.
-///
-/// # Errors
-///
-/// [`OverflowError`] when a currency's exact total cannot be held in a
-/// `Decimal`.
 fn pnl_totals<'a>(
     balances: impl IntoIterator<Item = (&'a String, &'a OrderedBalance)>,
     types: &AccountTypes,
-) -> Result<Vec<Position>, OverflowError> {
+) -> Vec<Position> {
     let mut earnings = OrderedBalance::new();
     for (_, balance) in balances
         .into_iter()
@@ -283,13 +264,6 @@ fn pnl_totals<'a>(
 /// names (#1806); pass [`ClampAccounts::default`] for beancount defaults.
 ///
 /// # Errors
-///
-/// [`ClampError::Overflow`] when a pre-`begin` balance, a held lot's cost, or
-/// the earnings roll-up or the window's conversion residual cannot be held
-/// in a `Decimal`, so the summary cannot be computed (#1863). The earnings are summed exactly, so a
-/// total that leaves `rust_decimal`'s range part-way and comes back is not an
-/// error. Reported rather than clamped: the summary is emitted as a
-/// synthetic transaction that downstream consumers treat as real ledger data.
 ///
 /// [`ClampError::Booking`] when a transaction before `begin` cannot be
 /// realized by the booking engine.
@@ -326,6 +300,7 @@ pub fn clamp_indexed(
 ) -> Result<Vec<(Directive, Option<usize>)>, ClampError> {
     // Each account's pre-`begin` balance, as beancount's `Inventory` sums it
     // (see `OrderedBalance`), in account order.
+    let mut merged = std::collections::BTreeSet::new();
     let mut balances: BTreeMap<String, OrderedBalance> = BTreeMap::new();
     let mut latest_prices: HashMap<(String, String), (NaiveDate, Directive, usize)> =
         HashMap::new();
@@ -338,6 +313,9 @@ pub fn clamp_indexed(
                 Directive::Transaction(t) => {
                     for sp in &t.postings {
                         let p = &sp.value;
+                        if p.cost.as_ref().is_some_and(|cost| cost.merge) {
+                            merged.insert(p.account.as_str());
+                        }
                         if let Some(units) = p.units.as_ref().and_then(IncompleteAmount::as_amount)
                         {
                             let pos = posting_position(units, p.cost.as_deref(), t.date);
@@ -370,23 +348,15 @@ pub fn clamp_indexed(
     // it, so no summary is built then.
     let summary_date = rustledger_core::summary::summary_date(begin).unwrap_or(begin);
 
-    // The accounts that book AVERAGE open with the holding the booking
-    // engine realizes (`BookingEngine::replay_transactions_before`), as BQL's
-    // `OPEN ON` opens them (`open_summaries` in `rustledger-query`'s
-    // `summarize`, which realizes every account that way): beancount has no
-    // AVERAGE, and the plain sum below leaves each reduction booked at the
-    // pooled cost as a lot of its own beside the lots it reduced (#1985), so
-    // the summary would open the window with lots the account never held.
-    // Every other account opens with beancount's plain sum, which keeps its
-    // scale and order (#3222); for the methods beancount has, the two hold
-    // the same positions. The engine replays only when an AVERAGE account
-    // needs it.
+    // A plain sum cannot remove the lots consumed by an explicit merge.
     let methods = BookingEngine::for_ledger(accounts.booking_method, directives);
-    let is_average =
-        |account: &str| methods.account_method(&account.into()) == BookingMethod::Average;
+    let needs_replay = |account: &str| {
+        merged.contains(account)
+            || methods.account_method(&account.into()) == BookingMethod::Average
+    };
     let realized = if balances
         .keys()
-        .any(|account| accounts.types.is_balance_sheet(account) && is_average(account))
+        .any(|account| accounts.types.is_balance_sheet(account) && needs_replay(account))
     {
         let mut engine = BookingEngine::for_ledger(accounts.booking_method, directives);
         engine.replay_transactions_before(directives, begin)?;
@@ -403,11 +373,11 @@ pub fn clamp_indexed(
             continue;
         }
         let positions = match &realized {
-            Some(engine) if is_average(account) => engine
+            Some(engine) if needs_replay(account) => engine
                 .inventory(&account.as_str().into())
                 .map(|inventory| inventory.positions().cloned().collect())
                 .unwrap_or_default(),
-            _ => balance.positions()?,
+            _ => balance.positions(),
         };
         if positions.iter().all(|p| p.units.number.is_zero()) {
             continue;
@@ -418,13 +388,13 @@ pub fn clamp_indexed(
                 &positions,
                 summary_date,
                 &accounts.previous_balances,
-            )?,
+            ),
             None,
         ));
     }
 
     // Earnings: roll up Income/Expenses P&L.
-    let pnl = pnl_totals(&balances, &accounts.types)?;
+    let pnl = pnl_totals(&balances, &accounts.types);
     if let Some(earnings) = earnings_transaction(
         &pnl,
         summary_date,
@@ -485,7 +455,7 @@ pub fn clamp_indexed(
             date,
             &accounts.current_conversions,
             &accounts.conversion_currency,
-        )? {
+        ) {
             all.push((Directive::Transaction(txn), None));
         }
     }
@@ -513,6 +483,42 @@ mod tests {
     fn mentions(dir: &Directive, account: &str) -> bool {
         matches!(dir, Directive::Transaction(t)
             if t.postings.iter().any(|p| p.value.account.to_string() == account))
+    }
+
+    #[test]
+    fn explicit_merge_opens_with_only_the_lot_still_held() {
+        let input = dirs(
+            r#"2024-01-01 open Assets:Broker ABC "FIFO"
+2024-01-01 open Assets:Cash EUR
+2024-01-02 * "first"
+  Assets:Broker 3 ABC {10 EUR}
+  Assets:Cash -30 EUR
+2024-01-03 * "second"
+  Assets:Broker 2 ABC {20 EUR}
+  Assets:Cash -40 EUR
+2024-01-04 * "merge"
+  Assets:Broker -4 ABC {14 EUR, *}
+  Assets:Cash 56 EUR
+"#,
+        );
+        let out = clamp(
+            &input,
+            d(2024, 1, 5),
+            d(2025, 1, 1),
+            &ClampAccounts::default(),
+        )
+        .unwrap();
+        let held: Vec<_> = out
+            .iter()
+            .filter_map(|dir| match dir {
+                Directive::Transaction(txn) => Some(&txn.postings),
+                _ => None,
+            })
+            .flatten()
+            .filter(|p| p.account == "Assets:Broker")
+            .collect();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].amount().unwrap().number, Number::ONE);
     }
 
     /// #1806: on a ledger that renames its roots and its summary accounts,
@@ -545,7 +551,7 @@ mod tests {
             ..ClampAccounts::default()
         };
         let clamped = clamp(&directives, d(2024, 1, 1), d(2024, 12, 31), &accounts)
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
 
         // The renamed asset account IS carried forward (string-match on
         // "Assets" would have classified it as non-balance-sheet and
@@ -591,7 +597,7 @@ mod tests {
                    Assets:Bank  100.00 USD\n  \
                    Income:Salary  -100.00 USD\n";
         let clamped = clamp(&dirs(src), d(2024, 1, 1), d(2024, 12, 31), &accounts)
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         assert!(
             clamped
                 .iter()
@@ -624,7 +630,7 @@ mod tests {
             d(2024, 12, 31),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
         let summary = clamped
             .iter()
             .find(|dd| is_summary(dd) && mentions(dd, "Assets:Broker"))
@@ -641,12 +647,12 @@ mod tests {
             .value
             .cost
             .as_ref()
-            .and_then(|c| c.number)
+            .and_then(|c| c.number.clone())
             .expect("compound cost basis must survive clamping (was None pre-fix)");
         // resolve(): (10*5.00 + 10.00) / 10 = 6.00 per unit.
         assert_eq!(
             cost.per_unit(),
-            Some(rust_decimal::Decimal::new(600, 2)),
+            Some(rustledger_core::Number::new(600, 2)),
             "summarized per-unit must be 6.00, got {cost:?}",
         );
     }
@@ -663,7 +669,7 @@ mod tests {
             d(2024, 12, 31),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
 
         // The in-range transaction is a pass-through pointing back at its input
         // (index 1), so a caller can restore its real filename/lineno.
@@ -692,7 +698,7 @@ mod tests {
             d(2024, 12, 31),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
         let indexed: Vec<_> = out.into_iter().map(|(dir, _)| dir).collect();
         assert_eq!(
             plain, indexed,
@@ -712,7 +718,7 @@ mod tests {
             d(2024, 12, 31),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
 
         // No pre-begin entries survive: only the summaries, dated the day
         // before `begin`, precede it.
@@ -741,7 +747,7 @@ mod tests {
             d(2024, 12, 31),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
         assert!(
             out.iter()
                 .all(|dir| !matches!(dir, Directive::Transaction(t)
@@ -758,7 +764,7 @@ mod tests {
             d(2024, 12, 31),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
         assert!(
             out.iter()
                 .all(|dir| !matches!(dir, Directive::Commodity(_)))
@@ -774,7 +780,7 @@ mod tests {
             d(2024, 12, 31),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
         assert!(out.iter().any(|dir| matches!(dir, Directive::Open(_))));
     }
 
@@ -789,7 +795,7 @@ mod tests {
             d(2024, 12, 31),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
         assert!(
             out.iter()
                 .any(|dir| mentions(dir, "Equity:Earnings:Previous")),
@@ -819,7 +825,7 @@ mod tests {
             d(2015, 1, 1),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
 
         let opening = out
             .iter()
@@ -878,7 +884,7 @@ mod tests {
             d(2021, 1, 1),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
         let txns: Vec<(NaiveDate, String)> = out
             .iter()
             .filter_map(|dir| match dir {
@@ -922,7 +928,7 @@ mod tests {
             d(2021, 1, 1),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal");
+        .expect("fixture fits in Number");
         let day: Vec<String> = out
             .iter()
             .filter(|dir| dir.date() == d(2020, 9, 12))
@@ -965,7 +971,7 @@ mod tests {
             d(2021, 1, 1),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal")
+        .expect("fixture fits in Number")
         .iter()
         .filter_map(|dir| match dir {
             Directive::Transaction(t) if is_opening_summary(t) => Some(t),
@@ -996,7 +1002,7 @@ mod tests {
     }
 
     /// Two three-way splits whose per-account totals need more digits than
-    /// a `Decimal` holds (`Expenses:A` totals `312.966…663`, 30 digits).
+    /// a `Number` holds (`Expenses:A` totals `312.966…663`, 30 digits).
     /// The exact P&L is `-1.1E-26 USD`: each split leaves `-1E-27` and
     /// `-1E-26` unallocated.
     const SPLIT_LEDGER: &str = "2015-01-01 open Income:Pay\n\
@@ -1017,14 +1023,14 @@ mod tests {
           Expenses:C  300.10333333333333333333333333 USD\n";
 
     /// The `(account, number)` legs of the clamped earnings roll-up.
-    fn earnings_legs(input: &[Directive]) -> Vec<(String, Decimal)> {
+    fn earnings_legs(input: &[Directive]) -> Vec<(String, Number)> {
         clamp(
             input,
             d(2016, 1, 1),
             d(2017, 1, 1),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal")
+        .expect("fixture fits in Number")
         .iter()
         .filter_map(|dir| match dir {
             Directive::Transaction(t) if is_opening_summary(t) => Some(t),
@@ -1035,24 +1041,24 @@ mod tests {
             let units = p.value.units.as_ref().and_then(IncompleteAmount::as_amount);
             (
                 p.value.account.to_string(),
-                units.expect("synthesized legs carry units").number,
+                units.expect("synthesized legs carry units").number.clone(),
             )
         })
         .collect()
     }
 
     /// The earnings roll-up is the EXACT sum of the pre-window P&L: here
-    /// `-1.1E-26 USD`, where a `Decimal` fold over the per-account balances
+    /// `-1.1E-26 USD`, where a `Number` fold over the per-account balances
     /// gave `-2E-26` or `0` depending on the order it met the accounts.
     /// (beancount 3.2.3 moves `1E-25`: it rounds each account's balance in
     /// its 28-digit context before transferring it.)
     #[test]
     fn test_clamp_earnings_is_the_exact_pnl() {
-        let exact: Decimal = "-0.000000000000000000000000011".parse().unwrap();
+        let exact: Number = "-0.000000000000000000000000011".parse().unwrap();
         assert_eq!(
             earnings_legs(&dirs(SPLIT_LEDGER)),
             vec![
-                ("Equity:Earnings:Previous".to_string(), exact),
+                ("Equity:Earnings:Previous".to_string(), exact.clone()),
                 ("Equity:Opening-Balances".to_string(), -exact),
             ],
         );
@@ -1109,7 +1115,7 @@ mod tests {
     /// than rounded (#1863).
     #[test]
     fn test_clamp_earnings_escalates_past_overflow_and_refuses_it() {
-        // `Decimal::MAX` is 79228162514264337593543950335.
+        // `Number::MAX` is 79228162514264337593543950335.
         let max = "79228162514264337593543950335";
         // The fold leaves the range at its second term (`-MAX - 1`); the
         // exact total is `-1`.
@@ -1118,29 +1124,21 @@ mod tests {
              2015-01-02 * \"one\"\n  Income:B  -1 USD\n  Assets:Y  1 USD\n\
              2015-01-03 * \"back\"\n  Expenses:C  {max} USD\n  Assets:Z  -{max} USD\n"
         );
-        let earnings: Vec<(String, Decimal)> = earnings_legs(&dirs(&back))
+        let earnings: Vec<(String, Number)> = earnings_legs(&dirs(&back))
             .into_iter()
             .filter(|(account, _)| account == "Equity:Earnings:Previous")
             .collect();
         assert_eq!(
             earnings,
-            vec![("Equity:Earnings:Previous".to_string(), Decimal::from(-1))],
+            vec![("Equity:Earnings:Previous".to_string(), Number::from(-1))],
         );
 
         let huge = format!(
             "2015-01-01 * \"big\"\n  Income:A  -{max} USD\n  Assets:X  {max} USD\n\
              2015-01-02 * \"big\"\n  Income:B  -{max} USD\n  Assets:Y  {max} USD\n"
         );
-        assert!(
-            clamp(
-                &dirs(&huge),
-                d(2016, 1, 1),
-                d(2017, 1, 1),
-                &ClampAccounts::default()
-            )
-            .is_err(),
-            "a P&L of -2 * Decimal::MAX cannot be summarized",
-        );
+        let legs = earnings_legs(&dirs(&huge));
+        assert!(legs.contains(&("Equity:Earnings:Previous".to_string(), -Number::MAX * 2)));
     }
 
     /// Balances that return to zero, then move again: `1.005 USD` in and
@@ -1193,7 +1191,7 @@ mod tests {
             d(2026, 1, 1),
             &ClampAccounts::default(),
         )
-        .expect("fixture fits in Decimal")
+        .expect("fixture fits in Number")
         .iter()
         .filter_map(|dir| match dir {
             Directive::Transaction(t) if is_opening_summary(t) => Some(t),
@@ -1235,7 +1233,7 @@ mod tests {
                Assets:Broker  2 XYZ {5.25 USD}\n  \
                Income:Kind  -2 XYZ {5.25 USD}\n",
         );
-        let earnings: Vec<(String, Decimal)> = earnings_legs(&input)
+        let earnings: Vec<(String, Number)> = earnings_legs(&input)
             .into_iter()
             .filter(|(account, _)| account == "Equity:Earnings:Previous")
             .collect();
@@ -1269,7 +1267,7 @@ mod tests {
             ..ClampAccounts::default()
         };
         let out = clamp_indexed(&input, d(2020, 2, 1), d(2020, 4, 1), &accounts)
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         let (last, source) = out.last().expect("a clamped stream");
         assert_eq!(*source, None, "the conversions entry is synthesized");
         let Directive::Transaction(t) = last else {
@@ -1300,7 +1298,7 @@ mod tests {
 
         // A window without a conversion books none.
         let out = clamp_indexed(&input, d(2020, 1, 1), d(2020, 2, 1), &accounts)
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         assert!(
             !out.iter()
                 .any(|(dir, _)| matches!(dir, Directive::Transaction(t) if t.flag == 'C')),

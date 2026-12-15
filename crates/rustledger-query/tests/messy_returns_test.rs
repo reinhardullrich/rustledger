@@ -15,8 +15,8 @@
 //! negative returns ("complex rate of return", beangrow#4 / beangrow#16); our
 //! Newton+Brent `xirr` returns a real `Option<f64>`. Those cases are marked below.
 
-use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
+use rustledger_core::Number;
+use rustledger_core::dec;
 use rustledger_core::{
     Amount, CostNumber, CostSpec, Directive, NaiveDate, Posting, Price, Transaction, naive_date,
 };
@@ -27,14 +27,14 @@ fn d(y: i32, m: u32, day: u32) -> NaiveDate {
     naive_date(y, m, day).unwrap()
 }
 
-fn amt(n: Decimal, ccy: &str) -> Amount {
+fn amt(n: Number, ccy: &str) -> Amount {
     Amount::new(n, ccy)
 }
 
 /// A `{per_unit USD}` cost spec. It is not a price: the returns engine reads
 /// `price` directives only (#3393), so a test that needs the buy-date price
 /// lists the one `implicit_prices` would insert.
-fn cost(per_unit: Decimal) -> CostSpec {
+fn cost(per_unit: Number) -> CostSpec {
     CostSpec::empty()
         .with_number(CostNumber::PerUnit { value: per_unit })
         .with_currency("USD")

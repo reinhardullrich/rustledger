@@ -1,7 +1,7 @@
 //! Regression: `COUNT(column)` counts only non-NULL values (SQL semantics,
 //! matching beanquery), while `COUNT(*)` counts every row.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 
@@ -14,7 +14,7 @@ fn count(query_str: &str, directives: &[Directive]) -> i64 {
     let mut executor = Executor::new(directives);
     let result = executor.execute(&query).expect("query should execute");
     match result.rows.first().and_then(|row| row.first()) {
-        Some(Value::Integer(n)) => *n,
+        Some(Value::Number(n)) => n.to_i64().unwrap(),
         other => panic!("expected an integer count, got {other:?}"),
     }
 }
@@ -98,7 +98,11 @@ fn a_pure_aggregate_over_no_rows_still_returns_a_row() {
     // there.
     let counted = rows("SELECT count(*) FROM #postings WHERE account = 'Nope:Nope'");
     assert_eq!(counted.len(), 1, "a pure aggregate always yields one row");
-    assert_eq!(counted[0][0], Value::Integer(0), "COUNT(*) of nothing is 0");
+    assert_eq!(
+        counted[0][0],
+        Value::Number(0.into()),
+        "COUNT(*) of nothing is 0"
+    );
 
     let summed = rows("SELECT sum(number) FROM #postings WHERE account = 'Nope:Nope'");
     assert_eq!(summed.len(), 1);

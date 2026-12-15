@@ -25,8 +25,8 @@
 //! vacuous: a single flipped decision is reported.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
 use rustledger_booking::BookingEngine;
+use rustledger_core::Number;
 use rustledger_core::{
     Amount, BookingDecision, BookingMethod, CostNumber, CostSpec, Directive, Inventory, NaiveDate,
     Open, Posting, Transaction, naive_date,
@@ -94,13 +94,13 @@ fn method() -> impl Strategy<Value = BookingMethod> {
 fn usd(cost: u32) -> CostSpec {
     CostSpec::empty()
         .with_number(CostNumber::PerUnit {
-            value: Decimal::from(cost),
+            value: Number::from(cost),
         })
         .with_currency("USD")
 }
 
 fn posting(leg: &Leg) -> Posting {
-    let units = |n: i64| Amount::new(Decimal::from(n), "X");
+    let units = |n: i64| Amount::new(Number::from(n), "X");
     match *leg {
         Leg::Buy { units: n, cost } => Posting::new(STOCK, units(n.into())).with_cost(usd(cost)),
         Leg::SellAt { units: n, cost } => {
@@ -443,7 +443,7 @@ fn short_beside_longs_2958() -> Vec<Leg> {
 
 /// The stock account's units held long and short after booking `txns` on
 /// the #2958 seeds.
-fn sides_after(method: BookingMethod, txns: &[Vec<Leg>]) -> (Decimal, Decimal) {
+fn sides_after(method: BookingMethod, txns: &[Vec<Leg>]) -> (Number, Number) {
     let (opens, written) = ledger(None, &SEEDS_2958, txns);
     let (engine, _) = book(method, &opens, written);
     let inv = engine
@@ -452,8 +452,8 @@ fn sides_after(method: BookingMethod, txns: &[Vec<Leg>]) -> (Decimal, Decimal) {
     let side = |long: bool| {
         inv.positions()
             .filter(|p| p.cost.is_some() && p.units.number.is_sign_positive() == long)
-            .map(|p| p.units.number)
-            .sum::<Decimal>()
+            .map(|p| p.units.number.clone())
+            .sum::<Number>()
     };
     (side(true), side(false))
 }
@@ -503,7 +503,7 @@ fn an_average_sale_priced_like_a_short_beside_it_agrees_everywhere_2958() {
     // And the sale reduced the longs: 9 left, the one short untouched.
     assert_eq!(
         sides_after(BookingMethod::Average, &txns),
-        (Decimal::from(9), Decimal::from(-1))
+        (Number::from(9), Number::from(-1))
     );
 }
 
@@ -549,7 +549,7 @@ fn sales_beside_a_short_priced_at_the_pool_average_agree_everywhere_2958() {
         BookingMethod::Average,
         &[short_beside_longs_2958(), vec![any(1)]],
     );
-    assert_eq!(stated, (Decimal::from(9), Decimal::from(-1)));
+    assert_eq!(stated, (Number::from(9), Number::from(-1)));
     assert_eq!(stated, elided);
 }
 
@@ -596,6 +596,6 @@ fn an_average_cover_priced_like_a_long_beside_it_agrees_everywhere_2958() {
     // The buy covered the shorts: 9 short left, the one long untouched.
     assert_eq!(
         sides_after(BookingMethod::Average, &txns),
-        (Decimal::from(1), Decimal::from(-9))
+        (Number::from(1), Number::from(-9))
     );
 }

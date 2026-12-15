@@ -95,8 +95,7 @@ impl Executor<'_> {
 
     /// Whether two `ORDER BY` key lists tie in the sort's own ordering — the
     /// relation `RANK` gives and the running frame's peers are defined by.
-    /// `Value` equality is a different relation: `Number(1)` ties `Integer(1)`,
-    /// and positions that differ only in a cost date tie in the position
+    /// Positions that differ only in a cost date tie in the position
     /// order. Grouping peers with `!=` split one tied run into several ranks
     /// and shrank the running `MIN` / `MAX` frame at each split.
     fn order_values_tie(&self, a: &[Value], b: &[Value]) -> bool {
@@ -127,16 +126,16 @@ impl Executor<'_> {
 
         // Group posting indices by partition key, each partition in posting
         // order.
-        let mut partitions: HashMap<String, Vec<usize>> = HashMap::default();
+        let mut partitions: HashMap<Vec<Value>, Vec<usize>> = HashMap::default();
         for (idx, ctx) in postings.iter().enumerate() {
             let key = if let Some(partition_exprs) = &spec.partition_by {
                 let mut key_values = Vec::with_capacity(partition_exprs.len());
                 for expr in partition_exprs {
                     key_values.push(self.evaluate_expr(expr, ctx)?);
                 }
-                Self::make_group_key(&key_values)
+                key_values
             } else {
-                String::new()
+                Vec::new()
             };
             partitions.entry(key).or_default().push(idx);
         }
@@ -219,9 +218,9 @@ impl Executor<'_> {
                 for &idx in group {
                     position += 1;
                     column[idx] = match kind {
-                        WindowKind::RowNumber => Value::Integer(position as i64),
-                        WindowKind::Rank => Value::Integer(rank as i64),
-                        WindowKind::DenseRank => Value::Integer(dense_rank as i64),
+                        WindowKind::RowNumber => Value::Number(position.into()),
+                        WindowKind::Rank => Value::Number(rank.into()),
+                        WindowKind::DenseRank => Value::Number(dense_rank.into()),
                         WindowKind::Min | WindowKind::Max => running.clone().unwrap_or(Value::Null),
                     };
                 }

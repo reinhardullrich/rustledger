@@ -1,6 +1,6 @@
 //! Booking's balance verdict (`AppliedTransaction::residual_zero`, from
-//! `Rollback::residual_zero`) is the balance check's fast tier on the booked
-//! transaction: `calculate_residual` all zero. The late validator skips that
+//! `Rollback::residual_zero`) must agree with the exact sum on the booked
+//! transaction. The late validator skips that
 //! check when booking says so (`rustledger_booking::BookingRecord`), so a
 //! `true` here that the check would not give hides an E3001.
 //!
@@ -8,10 +8,10 @@
 //! transaction booking refuses is left exactly as written (#3196).
 
 use proptest::prelude::*;
-use rust_decimal_macros::dec;
 use rustledger_booking::{AppliedTransaction, BookingEngine, calculate_residual};
+use rustledger_core::dec;
 use rustledger_core::{
-    Amount, CostNumber, CostSpec, Decimal, IncompleteAmount, Posting, PriceAnnotation, PriceKind,
+    Amount, CostNumber, CostSpec, IncompleteAmount, Number, Posting, PriceAnnotation, PriceKind,
     Span, Spanned, Transaction,
 };
 
@@ -28,11 +28,11 @@ fn txn(postings: Vec<Posting>) -> Transaction {
         })
 }
 
-fn simple(account: &str, number: Decimal, currency: &str) -> Posting {
+fn simple(account: &str, number: Number, currency: &str) -> Posting {
     Posting::new(account, Amount::new(number, currency))
 }
 
-fn priced(number: Decimal, price: Decimal, kind: PriceKind) -> Posting {
+fn priced(number: Number, price: Number, kind: PriceKind) -> Posting {
     let mut posting = simple("Assets:Fx", number, "EUR");
     posting.price = Some(Box::new(match kind {
         PriceKind::Unit => PriceAnnotation::unit(Amount::new(price, "USD")),
@@ -41,7 +41,7 @@ fn priced(number: Decimal, price: Decimal, kind: PriceKind) -> Posting {
     posting
 }
 
-fn at_cost(number: Decimal, cost: Decimal) -> Posting {
+fn at_cost(number: Number, cost: Number) -> Posting {
     let mut posting = simple("Assets:Stock", number, "HOOL");
     posting.cost = Some(Box::new(CostSpec {
         number: Some(CostNumber::PerUnit { value: cost }),
@@ -60,7 +60,7 @@ fn book(mut t: Transaction) -> Option<(AppliedTransaction, Transaction)> {
 }
 
 fn check_says_zero(t: &Transaction) -> bool {
-    calculate_residual(t).is_some_and(|r| r.values().all(Decimal::is_zero))
+    calculate_residual(t).values().all(Number::is_zero)
 }
 
 #[test]
@@ -107,31 +107,31 @@ fn test_residual_zero_false_when_interpolation_writes_or_it_is_off() {
         .expect("books");
         assert!(!applied.residual_zero, "{booked:?}");
     }
-    // A sum out of `Decimal`'s range has no fast-tier answer.
+    // The sum promotes and cancels exactly.
     let (applied, _) = book(txn(vec![
-        simple("Assets:A", Decimal::MAX, "USD"),
-        simple("Assets:B", Decimal::MAX, "USD"),
-        simple("Assets:C", -Decimal::MAX, "USD"),
-        simple("Assets:D", -Decimal::MAX, "USD"),
+        simple("Assets:A", Number::MAX, "USD"),
+        simple("Assets:B", Number::MAX, "USD"),
+        simple("Assets:C", -Number::MAX, "USD"),
+        simple("Assets:D", -Number::MAX, "USD"),
     ]))
     .expect("books");
-    assert!(!applied.residual_zero);
+    assert!(applied.residual_zero);
 }
 
 /// Everyday amounts; full-width ones whose products round (a price times 19
 /// digits of units) or leave the range; zero, so a `@@ 0` price adds units
-/// with no weight; and amounts above half of `Decimal::MAX`, so two of them
+/// with no weight; and amounts above half of `Number::MAX`, so two of them
 /// on one account overflow its inventory in `apply` after interpolation
 /// succeeded — pruned a zero fill, appended a split — and the refusal must
 /// undo all of it (#3196).
-fn number() -> impl Strategy<Value = Decimal> {
+fn number() -> impl Strategy<Value = Number> {
     prop_oneof![
-        4 => (-10_000i64..10_000, 0u32..4).prop_map(|(m, s)| Decimal::new(m, s)),
-        4 => (any::<i64>(), 0u32..28).prop_map(|(m, s)| Decimal::new(m, s)),
-        1 => Just(Decimal::ZERO),
+        4 => (-10_000i64..10_000, 0u32..4).prop_map(|(m, s)| Number::new(m, s)),
+        4 => (any::<i64>(), 0u32..28).prop_map(|(m, s)| Number::new(m, s)),
+        1 => Just(Number::ZERO),
         2 => (any::<bool>(), 40_000_000_000_000_000_000_000_000_000i128..=79_228_162_514_264_337_593_543_950_335i128)
             .prop_map(|(neg, m)| {
-                let n = Decimal::from_i128_with_scale(m, 0);
+                let n = Number::from_i128_with_scale(m, 0);
                 if neg { -n } else { n }
             }),
     ]
@@ -227,18 +227,13 @@ proptest! {
 fn exact_zero_requires_lossless_weights_and_addition() {
     let cash = |n| Posting::new("Assets:Cash", Amount::new(n, "EUR"));
     let large = dec!(10000000000000000000000000000);
-    let tiny = Posting::new("Assets:Token", Amount::new(Decimal::new(1, 18), "BTC")).with_price(
-        PriceAnnotation::unit(Amount::new(Decimal::new(1, 11), "EUR")),
+    let tiny = Posting::new("Assets:Token", Amount::new(Number::new(1, 18), "BTC")).with_price(
+        PriceAnnotation::unit(Amount::new(Number::new(1, 11), "EUR")),
     );
     for t in [
-        txn(vec![cash(large), cash(dec!(0.01)), cash(-large)]),
-        txn(vec![tiny, cash(Decimal::ZERO)]),
+        txn(vec![cash(large.clone()), cash(dec!(0.01)), cash(-large)]),
+        txn(vec![tiny, cash(Number::ZERO)]),
     ] {
-        assert!(calculate_residual(&t).is_none());
-        assert!(
-            rustledger_booking::calculate_residual_precise(&t)
-                .values()
-                .any(|r| *r != 0)
-        );
+        assert!(calculate_residual(&t).values().any(|r| !r.is_zero()));
     }
 }

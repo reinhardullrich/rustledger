@@ -14,7 +14,7 @@
 //! separately on top of the public one-shot `book` helper added in #1362.)
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_validate::{ErrorCode, ValidationOptions, ValidationSession};
 
@@ -35,7 +35,7 @@ const ACCOUNTS: &[&str] = &[
 const CURRENCIES: &[&str] = &["USD", "EUR", "CAD"];
 
 fn amt(n: i64, scale: u32, ccy: usize) -> Amount {
-    Amount::new(Decimal::new(n, scale), CURRENCIES[ccy])
+    Amount::new(Number::new(n, scale), CURRENCIES[ccy])
 }
 
 /// A spread of transaction shapes so a variety of error codes — and the
@@ -77,7 +77,7 @@ fn txn() -> impl Strategy<Value = Transaction> {
         )
             .prop_map(|(day, a, b, c, n, s)| {
                 let x = amt(n, s, c);
-                let neg = Amount::new(-x.number, x.currency.clone());
+                let neg = Amount::new(-&x.number, x.currency.clone());
                 Transaction::new(date(day), "b")
                     .with_synthesized_posting(Posting::new(ACCOUNTS[a], x))
                     .with_synthesized_posting(Posting::new(ACCOUNTS[b], neg))
@@ -93,8 +93,8 @@ fn txn() -> impl Strategy<Value = Transaction> {
             0u32..3,
         )
             .prop_map(|(day, a, b, n1, s1, n2, s2)| {
-                let usd = Amount::new(Decimal::new(n1, s1), "USD");
-                let eur = Amount::new(Decimal::new(n2, s2), "EUR");
+                let usd = Amount::new(Number::new(n1, s1), "USD");
+                let eur = Amount::new(Number::new(n2, s2), "EUR");
                 Transaction::new(date(day), "m")
                     .with_synthesized_posting(Posting::new(ACCOUNTS[a], usd.clone()))
                     .with_synthesized_posting(Posting::new(

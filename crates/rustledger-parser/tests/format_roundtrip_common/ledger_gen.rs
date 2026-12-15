@@ -49,7 +49,7 @@ fn currency() -> impl Strategy<Value = &'static str> {
 fn number() -> impl Strategy<Value = String> {
     prop_oneof![
         4 => (-100_000i64..100_000, 0u32..4).prop_map(|(n, s)| {
-            rust_decimal::Decimal::new(n, s).to_string()
+            rustledger_core::Number::new(n, s).to_string()
         }),
         1 => Just("1,234.56".to_string()),
         1 => Just("-12,345,678.00".to_string()),
@@ -71,7 +71,7 @@ fn expr() -> impl Strategy<Value = String> {
     // below the 1e-28 floor (both parse errors).
     let small = || {
         (1u32..10_000, 0u32..3)
-            .prop_map(|(n, s)| rust_decimal::Decimal::new(n.into(), s).to_string())
+            .prop_map(|(n, s)| rustledger_core::Number::new(n.into(), s).to_string())
     };
     prop_oneof![
         5 => number(),

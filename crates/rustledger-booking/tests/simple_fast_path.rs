@@ -14,17 +14,17 @@
 //! not have.
 
 use proptest::prelude::*;
-use rust_decimal_macros::dec;
 use rustledger_booking::BookingEngine;
+use rustledger_core::dec;
 use rustledger_core::{
-    Amount, BookingMethod, CostNumber, CostSpec, Decimal, IncompleteAmount, Posting,
+    Amount, BookingMethod, CostNumber, CostSpec, IncompleteAmount, Number, Posting,
     PriceAnnotation, Span, Spanned, Transaction,
 };
 
 const ACCOUNTS: [&str; 3] = ["Assets:A", "Assets:B", "Assets:Stock"];
 const CURRENCIES: [&str; 3] = ["USD", "EUR", "HOOL"];
 
-fn number() -> impl Strategy<Value = Decimal> {
+fn number() -> impl Strategy<Value = Number> {
     prop_oneof![
         4 => prop::sample::select(vec![
             dec!(0),
@@ -39,15 +39,15 @@ fn number() -> impl Strategy<Value = Decimal> {
             dec!(10),
             dec!(-10.000),
         ]),
-        2 => (-2000_i64..2000, 0_u32..4).prop_map(|(m, s)| Decimal::new(m, s)),
+        2 => (-2000_i64..2000, 0_u32..4).prop_map(|(m, s)| Number::new(m, s)),
         // Past the engine's magnitude bound, at its ceiling, and either side.
         1 => prop::sample::select(vec![
             dec!(1000000000000000000000000000),
             dec!(-1000000000000000000000000000),
             dec!(70000000000000000000000000000),
             dec!(-70000000000000000000000000000),
-            Decimal::MAX,
-            Decimal::MIN,
+            Number::MAX,
+            Number::MIN,
         ]),
     ]
 }
@@ -105,7 +105,7 @@ fn general_posting() -> impl Strategy<Value = Posting> {
         (account(), number(), number()).prop_map(|(a, n, p)| {
             let mut posting = Posting::new(a, Amount::new(n, "EUR"));
             posting.price = Some(Box::new(PriceAnnotation {
-                amount: Some(IncompleteAmount::NumberOnly(p)),
+                amount: Some(IncompleteAmount::NumberOnly(p.clone())),
                 ..PriceAnnotation::unit(Amount::new(p, "USD"))
             }));
             posting
@@ -223,10 +223,10 @@ fn test_simple_fast_path_transfer_ledger() {
             let from = format!("Assets:{}", i % 7);
             let to = format!("Assets:{}", (i + 3) % 7);
             let c = CURRENCIES[usize::try_from(i % 3).expect("small")];
-            let n = Decimal::new(i + 1, u32::try_from(i % 3).expect("small"));
-            let first = Posting::new(from.as_str(), Amount::new(n, c));
+            let n = Number::new(i + 1, u32::try_from(i % 3).expect("small"));
+            let first = Posting::new(from.as_str(), Amount::new(n.clone(), c));
             let first = if i % 2 == 0 {
-                first.with_price(PriceAnnotation::total(Amount::new(n, "ZZZ")))
+                first.with_price(PriceAnnotation::total(Amount::new(n.clone(), "ZZZ")))
             } else {
                 first
             };

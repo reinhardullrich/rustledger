@@ -10,7 +10,7 @@
 //!   NULL; bean-query propagates NULL its own way and `first()` skips NULLs.
 
 use rustledger_booking::BookingEngine;
-use rustledger_core::{BookingMethod, Decimal, Directive};
+use rustledger_core::{BookingMethod, Directive, Number};
 use rustledger_query::{Executor, QueryError, QueryResult, Value, parse};
 
 /// Parse `source` and book it the way the loader does.
@@ -37,17 +37,17 @@ fn run(source: &str, query: &str) -> Result<QueryResult, QueryError> {
 }
 
 /// The USD in an amount, position or inventory cell; `None` for any other.
-fn usd(value: &Value) -> Option<Decimal> {
+fn usd(value: &Value) -> Option<Number> {
     match value {
-        Value::Amount(a) if a.currency.as_str() == "USD" => Some(a.number),
-        Value::Position(p) if p.units.currency.as_str() == "USD" => Some(p.units.number),
+        Value::Amount(a) if a.currency.as_str() == "USD" => Some(a.number.clone()),
+        Value::Position(p) if p.units.currency.as_str() == "USD" => Some(p.units.number.clone()),
         Value::Inventory(inv) => {
             let mut usd = None;
             for p in inv.positions() {
                 if p.units.currency.as_str() != "USD" {
                     return None;
                 }
-                *usd.get_or_insert(Decimal::ZERO) += p.units.number;
+                *usd.get_or_insert(Number::ZERO) += p.units.number.clone();
             }
             usd
         }
@@ -81,8 +81,8 @@ fn test_balances_at_value_converts_at_the_latest_price() {
             .unwrap_or_else(|| panic!("a row for {account}"))
             .clone()
     };
-    assert_eq!(usd(&row("Assets:Stock")[1]), Some(Decimal::from(480)));
-    assert_eq!(usd(&row("Assets:Bank")[1]), Some(Decimal::from(600)));
+    assert_eq!(usd(&row("Assets:Stock")[1]), Some(Number::from(480)));
+    assert_eq!(usd(&row("Assets:Bank")[1]), Some(Number::from(600)));
 }
 
 /// #2826: bean-query's JOURNAL is `value(position), value(balance)`: both
@@ -92,8 +92,8 @@ fn test_journal_at_value_converts_position_and_balance() {
     let result = run(PRICED, "JOURNAL 'Assets:Stock' AT value").expect("runs");
     assert_eq!(result.rows.len(), 1);
     let row = &result.rows[0];
-    assert_eq!(usd(&row[5]), Some(Decimal::from(480)), "position: {row:?}");
-    assert_eq!(usd(&row[6]), Some(Decimal::from(480)), "balance: {row:?}");
+    assert_eq!(usd(&row[5]), Some(Number::from(480)), "position: {row:?}");
+    assert_eq!(usd(&row[6]), Some(Number::from(480)), "balance: {row:?}");
 }
 
 /// #2826: an AT function that does not exist, or an aggregate, is an error,
@@ -214,13 +214,13 @@ fn test_first_skips_a_leading_null() {
 }
 
 /// The amounts in a cell, as `(number, currency)` pairs sorted by currency.
-fn amounts(value: &Value) -> Vec<(Decimal, String)> {
-    let mut out: Vec<(Decimal, String)> = match value {
-        Value::Amount(a) => vec![(a.number, a.currency.to_string())],
-        Value::Position(p) => vec![(p.units.number, p.units.currency.to_string())],
+fn amounts(value: &Value) -> Vec<(Number, String)> {
+    let mut out: Vec<(Number, String)> = match value {
+        Value::Amount(a) => vec![(a.number.clone(), a.currency.to_string())],
+        Value::Position(p) => vec![(p.units.number.clone(), p.units.currency.to_string())],
         Value::Inventory(inv) => inv
             .positions()
-            .map(|p| (p.units.number, p.units.currency.to_string()))
+            .map(|p| (p.units.number.clone(), p.units.currency.to_string()))
             .collect(),
         other => panic!("not an amount: {other:?}"),
     };
@@ -228,8 +228,8 @@ fn amounts(value: &Value) -> Vec<(Decimal, String)> {
     out
 }
 
-fn d(n: i64) -> Decimal {
-    Decimal::from(n)
+fn d(n: i64) -> Number {
+    Number::from(n)
 }
 
 /// An account holding lots at a USD cost, lots at an EUR cost and EUR cash:

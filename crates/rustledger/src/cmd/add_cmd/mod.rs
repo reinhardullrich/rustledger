@@ -51,7 +51,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal, Read as IoRead, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 #[cfg(test)]
-use {rust_decimal::Decimal, std::str::FromStr};
+use {rustledger_core::Number, std::str::FromStr};
 
 /// Add transactions to beancount files.
 #[derive(Parser, Debug)]
@@ -866,28 +866,28 @@ mod tests {
     #[test]
     fn test_parse_amount_with_space() {
         let amt = parse_amount("123.45 USD").unwrap();
-        assert_eq!(amt.number, Decimal::from_str("123.45").unwrap());
+        assert_eq!(amt.number, Number::from_str("123.45").unwrap());
         assert_eq!(amt.currency.as_str(), "USD");
     }
 
     #[test]
     fn test_parse_amount_no_space() {
         let amt = parse_amount("123.45USD").unwrap();
-        assert_eq!(amt.number, Decimal::from_str("123.45").unwrap());
+        assert_eq!(amt.number, Number::from_str("123.45").unwrap());
         assert_eq!(amt.currency.as_str(), "USD");
     }
 
     #[test]
     fn test_parse_amount_negative() {
         let amt = parse_amount("-50.00 EUR").unwrap();
-        assert_eq!(amt.number, Decimal::from_str("-50.00").unwrap());
+        assert_eq!(amt.number, Number::from_str("-50.00").unwrap());
         assert_eq!(amt.currency.as_str(), "EUR");
     }
 
     #[test]
     fn test_parse_amount_integer() {
         let amt = parse_amount("100 BTC").unwrap();
-        assert_eq!(amt.number, Decimal::from_str("100").unwrap());
+        assert_eq!(amt.number, Number::from_str("100").unwrap());
         assert_eq!(amt.currency.as_str(), "BTC");
     }
 
@@ -900,27 +900,27 @@ mod tests {
 
     #[test]
     fn test_calculate_balance_simple() {
-        let amounts = vec![Amount::new(Decimal::from_str("100.00").unwrap(), "USD")];
+        let amounts = vec![Amount::new(Number::from_str("100.00").unwrap(), "USD")];
         let balance = calculate_balance(&amounts).unwrap();
-        assert_eq!(balance.number, Decimal::from_str("-100.00").unwrap());
+        assert_eq!(balance.number, Number::from_str("-100.00").unwrap());
         assert_eq!(balance.currency.as_str(), "USD");
     }
 
     #[test]
     fn test_calculate_balance_multiple() {
         let amounts = vec![
-            Amount::new(Decimal::from_str("50.00").unwrap(), "USD"),
-            Amount::new(Decimal::from_str("25.00").unwrap(), "USD"),
+            Amount::new(Number::from_str("50.00").unwrap(), "USD"),
+            Amount::new(Number::from_str("25.00").unwrap(), "USD"),
         ];
         let balance = calculate_balance(&amounts).unwrap();
-        assert_eq!(balance.number, Decimal::from_str("-75.00").unwrap());
+        assert_eq!(balance.number, Number::from_str("-75.00").unwrap());
     }
 
     #[test]
     fn test_calculate_balance_mixed_currencies() {
         let amounts = vec![
-            Amount::new(Decimal::from_str("100.00").unwrap(), "USD"),
-            Amount::new(Decimal::from_str("50.00").unwrap(), "EUR"),
+            Amount::new(Number::from_str("100.00").unwrap(), "USD"),
+            Amount::new(Number::from_str("50.00").unwrap(), "EUR"),
         ];
         assert!(calculate_balance(&amounts).is_err());
     }
@@ -1012,7 +1012,7 @@ mod tests {
     fn test_parse_amount_stock_ticker() {
         // Test stock tickers with dots like BRK.B
         let amt = parse_amount("10 BRK.B").unwrap();
-        assert_eq!(amt.number, Decimal::from_str("10").unwrap());
+        assert_eq!(amt.number, Number::from_str("10").unwrap());
         assert_eq!(amt.currency.as_str(), "BRK.B");
     }
 
@@ -1020,7 +1020,7 @@ mod tests {
     fn test_parse_amount_futures_contract() {
         // Test futures contracts with / prefix
         let amt = parse_amount("5 /ESM24").unwrap();
-        assert_eq!(amt.number, Decimal::from_str("5").unwrap());
+        assert_eq!(amt.number, Number::from_str("5").unwrap());
         assert_eq!(amt.currency.as_str(), "/ESM24");
     }
 
@@ -1028,7 +1028,7 @@ mod tests {
     fn test_parse_amount_no_space_complex() {
         // Test no-space format with complex currency
         let amt = parse_amount("100.5BRK.B").unwrap();
-        assert_eq!(amt.number, Decimal::from_str("100.5").unwrap());
+        assert_eq!(amt.number, Number::from_str("100.5").unwrap());
         assert_eq!(amt.currency.as_str(), "BRK.B");
     }
 

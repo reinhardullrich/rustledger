@@ -6,8 +6,14 @@ the WASI-p1 → p2 migration ([#1384](https://github.com/rustledger/rustledger/i
 
 `wit/world.wit` is the single source of truth for the wire shape; `src/lib.rs`
 and `src/convert.rs` implement the `rustledger` world's exports. The contract
-is `rustledger:ledger@5.x`; the `package` line of `world.wit` gives the exact
-version, and its doc comments say what changed in each version. 5.0.0 added
+is `rustledger:ledger@7.x`; the `package` line of `world.wit` gives the exact
+version, and its doc comments say what changed in each version. In 6.0.0 all
+numeric query cells use `number(string)`, including counts and whole values.
+Budget rows and totals expose usage as an optional exact string. Regenerate
+host bindings and accept decimals and fractions such as `(1 / 3)` for numeric
+strings. The two annualized return estimates still use floating point.
+
+5.0.0 added
 the ledger's experimental `use_total_cost_lot_matching` option: it is reported
 in `ledger-options`, and every free `builder` / `format` function that takes
 directives back gains a `use-total-cost-lot-matching` parameter (pass the value

@@ -190,7 +190,7 @@ three plugins of its own. rledger implements them as built-in checks, and a
 | Module | rledger's check |
 |--------|-----------------|
 | `beancount.ops.pad` | Inserts each `pad`'s padding; reports an unused pad (`E2003`) and padding a lot held at cost (`E2005`) |
-| `beancount.ops.balance` | Compares each `balance` with its account (`E2001`, `E2002`) |
+| `beancount.ops.balance` | Compares each `balance` with its account (`E2001`) |
 | `beancount.ops.documents` | Discovers the files under `option "documents"`; reports a `document` whose file does not exist (`E8001`) |
 
 In beancount's default [`plugin_processing_mode`](options.md#plugin_processing_mode)
@@ -401,7 +401,9 @@ Options: None
 
 ### sellgains
 
-Cross-checks a sale's proceeds against its price. For a transaction whose postings at cost all have a price, the priced value of those postings must match the weight of the transaction's Assets, Liabilities, Equity and Expenses postings (Income, the gain, is left out), within twice the transaction's tolerance. This catches a typo in the proceeds when the gain is elided. The tolerance uses beancount's default tolerance options (`inferred_tolerance_default` and the other tolerance options are not passed to plugins), and, unlike beancount's, counts the precision of a posting booking interpolated.
+The priced value of a sale must equal its proceeds exactly. The check includes
+assets, liabilities, equity and expenses. Income is excluded. It runs when
+every posting at cost has a price.
 
 ```beancount
 plugin "beancount.plugins.sellgains"
@@ -476,17 +478,17 @@ Options: None
 
 ### check_average_cost
 
-For accounts opened with the `NONE` booking method, checks that each reducing posting's cost is within the tolerance of the account's average cost before it. The average is of what the account holds, each sale included at the cost it was booked at, as beancount keeps it. Reports beancount's error at the transaction.
+For an account with `NONE` booking, each reduction must use the exact average cost held before the sale.
 
 ```beancount
-plugin "beancount.plugins.check_average_cost" "0.01"
+plugin "beancount.plugins.check_average_cost"
 
 ; Buy 10 @ $100, then 10 @ $120 -> average = $110
 ; Selling at $100 cost:
 ; Error: Cost basis on reducing posting is too far from the average cost (100 vs. 110)
 ```
 
-Options: Tolerance as a Python float (default: `0.01` = 1%); anything else is an error.
+The plugin takes no tolerance argument.
 
 ### close_tree
 
@@ -550,9 +552,9 @@ An assignment is a transaction that reduces a short option position and also mov
 
 1. Stock units = 100 × contracts.
 2. The option leg is closed at cost (no gain realized on it). Closing it at `@ 0.00 USD` counts as realizing the premium, as in `sellgains`.
-3. Basis (put) or proceeds (call) match within half a cent per share, compared as totals across all lots. A put's stock leg needs a cost and a call's a price; when an assigned call opens a short stock position (no stock held in that account before), the short lot's cost is its proceeds.
+3. Basis (put) or proceeds (call) match exactly, compared as totals across all lots. A put's stock leg needs a cost and a call's a price; when an assigned call opens a short stock position (no stock held in that account before), the short lot's cost is its proceeds.
 
-Each rule runs when its own arithmetic fits in the supported decimal range (about ±7.9e28): the share count needs only contracts × 100, so it is still checked when strike × shares does not fit. When a rule cannot run for that reason, and no earlier rule failed, the assignment gets an error instead of passing: `AAPL261016P99999999 assignment not checked: amounts exceed the supported decimal range`.
+All products use exact arithmetic, including large assignments.
 
 Units count contracts: 1 unit is 1 contract, and the cost per unit is the premium × 100 (`-1 AAPL261016P00225000 {300.00 USD}` for a 3.00 premium). A ledger that records options in share units (`-100 … {3.00 USD}`) gets a share-count error from this plugin.
 
@@ -887,7 +889,7 @@ Options: a Python dict, as the Python `zerosum` plugin (`beancount_reds_plugins`
 
 - `'zerosum_accounts'`: `{account: (target_account, days)}`. Postings to `account` that sum to zero within `days` move to `target_account`; an empty (or `None`) target is derived from `account` with `'account_name_replace'`, or is `<account>-Matched` when there is none.
 - `'account_name_replace'`: `('from', 'to')`, the replacement that derives an empty target.
-- `'tolerance'`: the largest difference between two matching amounts (default `0.0099`).
+- The legacy `tolerance` field has no effect. Amounts must cancel exactly.
 
 A config that is not such a dict is a plugin error. The Python plugin's `flag_unmatched`, `match_metadata`, `match_metadata_name`, `link_transactions` and `link_prefix` are accepted and ignored.
 
@@ -926,6 +928,12 @@ See the [Custom Plugins Guide](../guides/custom-plugins.md) for a complete walkt
 For adding plugins to rustledger itself, see [Contributing Plugins](../development/contributing-plugins.md).
 
 ## Python Plugin Compatibility
+
+The Python bridge reads ledger numbers as `fractions.Fraction`. Use integers
+or fractions for calculations, for example `units.number * Fraction(1, 3)`.
+Mixing a `decimal.Decimal` with a fraction in arithmetic can raise `TypeError`.
+The bridge rejects floating-point amounts. It preserves the scale of unchanged
+decimal inputs and writes computed fractions as `(numerator / denominator)`.
 
 ::: warning Experimental Feature
 Python plugin support is experimental and significantly slower than native plugins (10-100x). Use native equivalents when available.

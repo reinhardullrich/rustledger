@@ -2,14 +2,14 @@
 
 use super::{NumberFormats, OutputFormat, csv_escape, json_escape, push_padded};
 use anyhow::Result;
-use rust_decimal::Decimal;
-use rustledger_core::{Directive, DisplayContext};
+use rustledger_core::DisplayContext;
+use rustledger_core::Number;
 use std::collections::BTreeMap;
 use std::io::Write;
 
 /// Generate a holdings report with cost basis.
 pub(super) fn report_holdings<W: Write>(
-    directives: &[Directive],
+    balances: &rustledger_booking::Balances,
     account_types: &rustledger_core::AccountTypes,
     account_filter: Option<&str>,
     ctx: &DisplayContext,
@@ -20,63 +20,25 @@ pub(super) fn report_holdings<W: Write>(
     // None means no cost was supplied.
     let mut holdings = BTreeMap::new();
 
-    for directive in directives {
-        if let Directive::Transaction(txn) = directive {
-            for posting in &txn.postings {
-                if let Some(filter) = account_filter
-                    && !posting.account.starts_with(filter)
-                {
-                    continue;
-                }
-
-                let account_str: &str = &posting.account;
-                // Configured Assets root, not a hardcoded prefix (L5).
-                if account_types.kind(account_str) != Some(rustledger_core::AccountTypeKind::Assets)
-                {
-                    continue;
-                }
-
-                if let Some(amount) = posting.amount() {
-                    let basis = if posting
-                        .cost
-                        .as_ref()
-                        .is_some_and(|cost| cost.number.is_some() && cost.currency.is_some())
-                    {
-                        Some(rustledger_booking::posting_weight(posting).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Cannot determine exact cost for {} on {}",
-                                posting.account,
-                                txn.date
-                            )
-                        })?)
-                    } else {
-                        None
-                    };
-                    let key = (
-                        posting.account.clone(),
-                        amount.currency.clone(),
-                        basis.as_ref().map(|b| b.currency.clone()),
-                    );
-                    let entry = holdings
-                        .entry(key)
-                        .or_insert((Decimal::ZERO, Decimal::ZERO));
-                    entry.0 = rustledger_core::checked_add_exact(entry.0, amount.number)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Holdings quantity out of range for {}",
-                                posting.account
-                            )
-                        })?;
-                    if let Some(basis) = basis {
-                        entry.1 = rustledger_core::checked_add_exact(entry.1, basis.number)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Holdings cost out of range for {}",
-                                    posting.account
-                                )
-                            })?;
-                    }
-                }
+    // Separate sides only after booking has removed closed lots.
+    for (account, inventory) in balances {
+        if account_filter.is_some_and(|filter| !account.starts_with(filter))
+            || account_types.kind(account) != Some(rustledger_core::AccountTypeKind::Assets)
+        {
+            continue;
+        }
+        for position in inventory.positions().filter(|p| !p.is_empty()) {
+            let units = &position.units;
+            let key = (
+                account,
+                &units.currency,
+                position.cost.as_ref().map(|cost| &cost.currency),
+                units.number.is_sign_negative(),
+            );
+            let entry = holdings.entry(key).or_insert((Number::ZERO, Number::ZERO));
+            entry.0 += &units.number;
+            if let Some(cost) = &position.cost {
+                entry.1 += cost.total_cost(units.number.clone()).number;
             }
         }
     }
@@ -90,21 +52,18 @@ pub(super) fn report_holdings<W: Write>(
     // display precision.
     let mut formats = NumberFormats::new(ctx);
     let mut rows: Vec<(String, String, String, String, String)> = Vec::new();
-    for ((account, currency, basis_currency), &(units, basis)) in &holdings {
-        if units.is_zero() {
-            continue;
-        }
+    for ((account, currency, basis_currency, _), (units, basis)) in &holdings {
         let mut units_shown = String::new();
         let mut cost_basis_shown = String::new();
         if matches!(format, OutputFormat::Json | OutputFormat::Csv) {
-            units_shown = units.to_string();
-            if basis_currency.is_some() {
-                cost_basis_shown = basis.to_string();
+            units_shown = format.amount(ctx, units, currency);
+            if let Some(ccy) = basis_currency {
+                cost_basis_shown = format.amount(ctx, basis, ccy);
             }
         } else {
-            formats.push_units(units, currency.as_str(), &mut units_shown);
+            formats.push_units(units.clone(), currency.as_str(), &mut units_shown);
             if let Some(ccy) = basis_currency {
-                formats.push(basis, ccy.as_str(), &mut cost_basis_shown);
+                formats.push(basis.clone(), ccy.as_str(), &mut cost_basis_shown);
             }
         }
         rows.push((

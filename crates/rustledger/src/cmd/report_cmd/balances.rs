@@ -34,7 +34,7 @@ pub(super) fn report_balances<W: Write>(
         if inventory.is_empty() {
             continue;
         }
-        for position in inventory.positions() {
+        for position in inventory.positions().filter(|p| !p.is_empty()) {
             rows.push((account, position));
         }
     }
@@ -45,7 +45,7 @@ pub(super) fn report_balances<W: Write>(
         position
             .cost
             .as_ref()
-            .map(|c| format_cost(c, ctx))
+            .map(|c| format_cost(c, ctx, format))
             .unwrap_or_default()
     };
     // The number of the row being written, and the line it is written into.
@@ -58,7 +58,7 @@ pub(super) fn report_balances<W: Write>(
             for (account, position) in &rows {
                 let currency = position.units.currency.as_str();
                 amount.clear();
-                formats.push_units(position.units.number, currency, &mut amount);
+                formats.push(position.units.number.clone(), currency, &mut amount);
                 // `csv_escape(amount)`: with `render_commas` the formatted
                 // number contains thousands separators (review catch).
                 writeln!(
@@ -76,7 +76,7 @@ pub(super) fn report_balances<W: Write>(
             for (i, (account, position)) in rows.iter().enumerate() {
                 let currency = position.units.currency.as_str();
                 amount.clear();
-                formats.push_units(position.units.number, currency, &mut amount);
+                rustledger_core::push_decimal(position.units.number.clone(), &mut amount);
                 let comma = if i < rows.len() - 1 { "," } else { "" };
                 writeln!(
                     writer,
@@ -107,7 +107,7 @@ pub(super) fn report_balances<W: Write>(
                 // its own.
                 let currency = position.units.currency.as_str();
                 line.push_str("  ");
-                formats.push_units_right(position.units.number, currency, 15, &mut line);
+                formats.push_units_right(position.units.number.clone(), currency, 15, &mut line);
                 line.push(' ');
                 line.push_str(currency);
                 if position.cost.is_some() {
@@ -132,7 +132,11 @@ pub(super) fn report_balances<W: Write>(
 /// AVERAGE pool's per-unit cost, 500/3, came out as
 /// `166.66666666666666666666666667 USD` where BQL renders the same pool as
 /// `167 USD` (#2543). The pool keeps its exact total; only the display rounds.
-fn format_cost(cost: &rustledger_core::Cost, ctx: &DisplayContext) -> String {
+pub(super) fn format_cost(
+    cost: &rustledger_core::Cost,
+    ctx: &DisplayContext,
+    format: &OutputFormat,
+) -> String {
     let date = cost.date.map(|d| format!(", {d}")).unwrap_or_default();
     let label = cost
         .label
@@ -141,7 +145,7 @@ fn format_cost(cost: &rustledger_core::Cost, ctx: &DisplayContext) -> String {
         .unwrap_or_default();
     format!(
         "{{ {} {}{date}{label}}}",
-        ctx.format_amount_number(cost.number, &cost.currency),
+        format.amount(ctx, &cost.number, &cost.currency),
         cost.currency
     )
 }

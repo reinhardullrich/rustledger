@@ -8,8 +8,8 @@
 //! Debug builds also assert, on every load here, that booking reads no
 //! skipped account and that every skipped `add` would have succeeded.
 
-use rust_decimal_macros::dec;
 use rustledger_booking::UnreadInventories;
+use rustledger_core::dec;
 use rustledger_core::{Account, Directive};
 use rustledger_loader::{Ledger, LoadOptions, load, load_raw};
 use std::io::Write;
@@ -26,7 +26,7 @@ fn write(source: &str) -> tempfile::NamedTempFile {
 
 /// The skip the loader's booking pass computes for `file`, and the ledger
 /// the loader makes of it.
-fn load_with_skip(file: &tempfile::NamedTempFile) -> (Option<UnreadInventories>, Ledger) {
+fn load_with_skip(file: &tempfile::NamedTempFile) -> (UnreadInventories, Ledger) {
     let raw = load_raw(file.path()).expect("load raw");
     let unread = UnreadInventories::of(raw.directives.iter().map(|d| &d.value));
     let options = LoadOptions {
@@ -74,7 +74,6 @@ fn test_unread_inventories_balance_pad_close_on_skipped_accounts() {
 "#,
     );
     let (unread, ledger) = load_with_skip(&file);
-    let unread = unread.expect("bounded");
     for account in [
         "Assets:Checking",
         "Assets:Savings",
@@ -127,7 +126,6 @@ fn test_unread_inventories_at_cost_accounts_are_kept() {
 "#,
     );
     let (unread, ledger) = load_with_skip(&file);
-    let unread = unread.expect("bounded");
     assert!(!skips(&unread, "Assets:Stock"));
     assert!(!skips(&unread, "Income:Gains"));
     assert!(skips(&unread, "Assets:Cash"));
@@ -174,7 +172,6 @@ plugin "beancount.plugins.check_closing"
 "#,
     );
     let (unread, ledger) = load_with_skip(&file);
-    let unread = unread.expect("bounded");
     for account in ["Assets:Bank", "Assets:Euro", "Expenses:Fees"] {
         assert!(skips(&unread, account), "{account} should be skipped");
     }
@@ -182,7 +179,7 @@ plugin "beancount.plugins.check_closing"
         .directives
         .iter()
         .filter_map(|d| match &d.value {
-            Directive::Price(p) => Some((p.currency.to_string(), p.amount.number)),
+            Directive::Price(p) => Some((p.currency.to_string(), p.amount.number.clone())),
             _ => None,
         })
         .collect();
@@ -194,11 +191,8 @@ plugin "beancount.plugins.check_closing"
     assert!(errors[0].1.contains("Expenses:Fees"), "{errors:?}");
 }
 
-/// A number large enough that an `add` on a skippable account could fail
-/// turns the skip off for the whole ledger, and the overflow is still
-/// refused as before.
 #[test]
-fn test_unread_inventories_off_for_numbers_near_the_ceiling() {
+fn test_unread_inventories_across_promotion() {
     let file = write(
         r#"2020-01-01 open Assets:A
 2020-01-01 open Assets:B
@@ -213,6 +207,6 @@ fn test_unread_inventories_off_for_numbers_near_the_ceiling() {
 "#,
     );
     let (unread, ledger) = load_with_skip(&file);
-    assert!(unread.is_none());
-    assert_eq!(ledger.booking_refused.len(), 1, "{:?}", codes(&ledger));
+    assert!(skips(&unread, "Assets:A"));
+    assert!(ledger.booking_refused.is_empty(), "{:?}", codes(&ledger));
 }

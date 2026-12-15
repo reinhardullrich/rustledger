@@ -4,7 +4,7 @@
 //! outside the importer's account.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Posting, Transaction};
 use rustledger_ops::dedup::{FuzzyDedupConfig, ImportDuplicate, find_import_duplicates};
 
@@ -52,7 +52,7 @@ fn txn(pos: usize, r: &Row) -> Transaction {
     let mut t = Transaction::new(date, text)
         .with_synthesized_posting(Posting::new(
             account,
-            Amount::new(Decimal::new(cents, 2), ccy),
+            Amount::new(Number::new(cents, 2), ccy),
         ))
         .with_synthesized_posting(Posting::auto("Expenses:Unknown"));
     if has_id {

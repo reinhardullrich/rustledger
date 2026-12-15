@@ -4,8 +4,8 @@
 //! label on the sale describes no lot, as on a `{*}` sale (#2398). Every
 //! public booking entry point must report it the same way.
 
-use rust_decimal_macros::dec;
 use rustledger_booking::{BookingEngine, BookingError};
+use rustledger_core::dec;
 use rustledger_core::{
     Amount, BookingError as CoreError, BookingMethod, CostNumber, CostSpec, Posting,
     PriceAnnotation, Transaction,

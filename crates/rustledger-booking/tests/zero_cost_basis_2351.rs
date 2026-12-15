@@ -1,20 +1,17 @@
 //! A small lot must not be booked at a zero cost basis (#2351).
 //!
-//! Both sites computed a cost from an intermediate product that `checked_mul`
-//! rounds to 28 decimal places without failing. For a small lot that product
-//! rounds to zero, and the cost it was headed for — perfectly representable —
-//! came out `0`: a zero cost basis on a real holding, so every later sale of it
-//! reads as pure gain. Expected values are Python's `decimal` at 60 digits.
+//! The old compact arithmetic rounded products below 28 decimal places
+//! to zero. Both the intermediate product and the final basis must survive.
 
 use rustledger_booking::BookingEngine;
 use rustledger_core::{
-    Amount, BookingMethod, Cost, CostNumber, CostSpec, Decimal, Inventory, Position, Posting,
+    Amount, BookingMethod, Cost, CostNumber, CostSpec, Inventory, Number, Position, Posting,
     Transaction,
 };
 use std::str::FromStr;
 
-fn dec(s: &str) -> Decimal {
-    Decimal::from_str(s).expect("literal parses")
+fn dec(s: &str) -> Number {
+    Number::from_str(s).expect("literal parses")
 }
 
 /// AVERAGE booking pooled `Σ units × cost / Σ units`. Each product here is
@@ -23,32 +20,33 @@ fn dec(s: &str) -> Decimal {
 #[test]
 fn average_cost_of_small_lots_is_not_zero() {
     let units = dec("0.00000000001");
-    assert!(
-        units
-            .checked_mul(dec("0.000000000000000001"))
-            .is_some_and(|p| p.is_zero()),
-        "premise: the product rounds to zero"
+    assert_eq!(
+        &units * dec("0.000000000000000001"),
+        dec("0.00000000000000000000000000001")
     );
     let mut inv = Inventory::new();
     inv.add(Position::with_cost(
-        Amount::new(units, "TKN"),
+        Amount::new(units.clone(), "TKN"),
         Cost::new(dec("0.000000000000000001"), "ETH"),
-    ))
-    .expect("first lot");
+    ));
     inv.add(Position::with_cost(
-        Amount::new(units, "TKN"),
+        Amount::new(units.clone(), "TKN"),
         Cost::new(dec("0.000000000000000003"), "ETH"),
-    ))
-    .expect("second lot");
+    ));
 
     let r = inv
         .reduce(
-            &Amount::new(-(units + units), "TKN"),
+            &Amount::new(-(units.clone() + units), "TKN"),
             None,
             BookingMethod::Average,
         )
         .expect("the pool reduces");
-    let avg = r.matched[0].cost.as_ref().expect("an averaged lot").number;
+    let avg = r.matched[0]
+        .cost
+        .as_ref()
+        .expect("an averaged lot")
+        .number
+        .clone();
     assert_eq!(avg, dec("0.000000000000000002"), "(1e-29 + 3e-29) / 2e-11");
 }
 
@@ -60,7 +58,7 @@ fn compound_per_unit_of_a_small_lot_is_not_zero() {
     let spec = CostSpec::empty()
         .with_number(CostNumber::Compound {
             per_unit: dec("0.000000000000000001"),
-            total: Decimal::ZERO,
+            total: Number::ZERO,
         })
         .with_currency("ETH");
     let txn = Transaction::new(
@@ -77,7 +75,7 @@ fn compound_per_unit_of_a_small_lot_is_not_zero() {
         .cost
         .as_ref()
         .expect("cost filled");
-    match cost.number {
+    match cost.number.clone() {
         Some(CostNumber::PerUnitFromTotal(booked_cost)) => {
             assert_eq!(
                 booked_cost.per_unit,
@@ -116,7 +114,7 @@ fn the_booker_and_resolve_agree_on_compound_per_unit() {
         let Some(CostNumber::PerUnitFromTotal(booked_cost)) = booked.transaction.postings[0]
             .cost
             .as_ref()
-            .and_then(|c| c.number)
+            .and_then(|c| c.number.clone())
         else {
             panic!("expected a booked cost for {units} {{{a} # {b}}}");
         };
@@ -148,30 +146,33 @@ fn a_mixed_sign_pool_keeps_each_side_at_its_own_cost() {
     let lots = || {
         let mut inv = Inventory::new();
         inv.add(Position::with_cost(
-            Amount::new(u1, "TKN"),
-            Cost::new(c1, "ETH"),
-        ))
-        .expect("long lot");
+            Amount::new(u1.clone(), "TKN"),
+            Cost::new(c1.clone(), "ETH"),
+        ));
         inv.add(Position::with_cost(
-            Amount::new(u2, "TKN"),
-            Cost::new(c2, "ETH"),
-        ))
-        .expect("negative lot");
+            Amount::new(u2.clone(), "TKN"),
+            Cost::new(c2.clone(), "ETH"),
+        ));
         inv
     };
-    let total = u1 + u2;
+    let total = u1.clone() + u2.clone();
 
     let mut merged = lots();
-    merged.merge_average().expect("merges");
-    let mut sides: Vec<(Decimal, Decimal)> = merged
+    merged.merge_average();
+    let mut sides: Vec<(Number, Number)> = merged
         .positions()
         .filter(|p| p.units.currency == "TKN")
-        .map(|p| (p.units.number, p.cost.as_ref().expect("costed").number))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().expect("costed").number.clone(),
+            )
+        })
         .collect();
     sides.sort();
     assert_eq!(
         sides,
-        vec![(u2, c2), (u1, c1)],
+        vec![(u2.clone(), c2.clone()), (u1.clone(), c1.clone())],
         "each side is its own pool, at its own cost (#2394)"
     );
 
@@ -180,7 +181,12 @@ fn a_mixed_sign_pool_keeps_each_side_at_its_own_cost() {
     let r = sold
         .reduce(&Amount::new(-total, "TKN"), None, BookingMethod::Average)
         .expect("the long side holds more than `total`");
-    let sold_at = r.matched[0].cost.as_ref().expect("a costed lot").number;
+    let sold_at = r.matched[0]
+        .cost
+        .as_ref()
+        .expect("a costed lot")
+        .number
+        .clone();
     assert_eq!(
         sold_at, c1,
         "a sale is priced from the long pool only (#2393)"

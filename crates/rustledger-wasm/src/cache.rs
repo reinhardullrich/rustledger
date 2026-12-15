@@ -797,7 +797,7 @@ use crate::types::{Error, LedgerOptions};
 /// beancount's recovery keeps quiet. A source with a parse error keeps one.
 /// v150: loader v82, unchanged; validation findings move: a transaction or a
 /// `balance` beancount's grammar discards gets no balance finding (E3001,
-/// E2001, E2002) beside its parse error. Every such source has a parse error,
+/// E2001) beside its parse error. Every such source has a parse error,
 /// which the loader's cache is never saved for.
 /// v151: loader v82, unchanged; parse errors move: a line where beancount
 /// reads a BOM into an account keeps rledger's one BOM diagnostic and no
@@ -890,7 +890,13 @@ use crate::types::{Error, LedgerOptions};
 /// with no final newline is a parse error in an otherwise clean file, which
 /// an older entry replays without.
 /// v182 tracks loader v96. Rounded literals are no longer valid.
-pub const CACHE_VERSION: u32 = 182;
+/// v183 tracks loader v97. Lossy expression arithmetic is rejected.
+/// Version 185 invalidates processed results with the old validation rules.
+/// Version 186 follows the unified metadata representation.
+/// v187: Balance boxes its amount and cached options carry explicit display scales.
+/// v188: Keep raw processing and report formatting for journal export.
+/// v189 preserves written fractional places across numeric compaction.
+pub const CACHE_VERSION: u32 = 189;
 
 /// The `rustledger-loader` cache version this one was last reconciled with.
 ///
@@ -922,7 +928,7 @@ pub const CACHE_VERSION: u32 = 182;
 /// than in the test module so a reader of this file meets the contract next
 /// to `CACHE_VERSION`, which is the thing they came to change.
 #[cfg(test)]
-const LOADER_CACHE_VERSION_PIN: u32 = 96;
+const LOADER_CACHE_VERSION_PIN: u32 = 103;
 
 /// Magic bytes for [`ParsedLedgerPayload`] cache blobs.
 pub const MAGIC_PARSED: &[u8; 8] = b"WLPARSED";
@@ -979,10 +985,6 @@ pub struct LedgerPayload {
     /// under `option "booking_method" "NONE"` would replay as STRICT and
     /// refuse `BALANCES` (#2386). A string for the same reason as above.
     pub booking_method: String,
-    /// The `tolerance_multiplier` option (`Decimal`'s `Display` form), which
-    /// the padding a query inserts measures a balance's tolerance with
-    /// (#2901). A string for the same reason as above.
-    pub tolerance_multiplier: String,
     /// Whether the ledger's `pad`s insert padding
     /// (`rustledger_booking::Padding::is_inserted`): not under
     /// `option "plugin_processing_mode" "raw"` unless the file declares
@@ -1050,9 +1052,8 @@ fn prepend_header(magic: [u8; 8], data: &[u8]) -> Vec<u8> {
 /// rkyv reads it in place (#2934).
 ///
 /// `rkyv::from_bytes` validates and reads the archive where it lies, so each
-/// archived value must sit at its own alignment in memory. `ArchivedMetaValue`
-/// needs 8 (its `Int(i64)` variant), and every `custom` directive and metadata
-/// entry archives one. The archive starts [`HEADER_SIZE`] (12) bytes into the
+/// archived value must sit at its own alignment in memory. Previously,
+/// numeric metadata required eight-byte alignment. The archive starts [`HEADER_SIZE`] (12) bytes into the
 /// blob, so even in a 16-aligned blob those values sat 4 bytes off and every
 /// such ledger failed with `unaligned pointer`. Nor is the blob itself aligned:
 /// wasm-bindgen copies a JS `Uint8Array` into wasm memory with alignment 1,
@@ -1209,7 +1210,7 @@ mod tests {
         // Moved for loader v94 (this file's v180): an `open`'s booking
         // method archives as a string-table index. (`Balance`'s boxed
         // tolerance archives as the same inline decimal, so it moves nothing.)
-        const DIRECTIVE_LAYOUT_HASH: u64 = 0x4634_1593_75db_7167;
+        const DIRECTIVE_LAYOUT_HASH: u64 = 0x9289_c210_3d54_3868;
 
         // One of every `Directive` variant, in declaration order.
         let src = "\
@@ -1334,7 +1335,7 @@ mod tests {
         //
         // Moved for loader v93 (this file's v179): the narrower `Span` and the
         // boxed rare fields, as in `directive_archived_form_is_pinned`.
-        const PROCESSED_LAYOUT_HASH: u64 = 0x4894_4e21_5df1_02dc;
+        const PROCESSED_LAYOUT_HASH: u64 = 0x3066_bd34_2b79_1142;
 
         let src = "\
 2024-01-01 open Assets:Bank USD\n\
@@ -1397,6 +1398,9 @@ mod tests {
         let payload = LedgerPayload {
             directives: Vec::new(),
             options: LedgerOptions {
+                display_precision: Vec::new(),
+                render_commas: false,
+                raw_plugins: None,
                 operating_currencies: vec!["USD".to_string()],
                 title: Some("Test".to_string()),
             },
@@ -1408,7 +1412,6 @@ mod tests {
                 "Expenses".to_string(),
             ],
             booking_method: "NONE".to_string(),
-            tolerance_multiplier: "0.25".to_string(),
             pads: false,
             directive_lines: Vec::new(),
             directive_file_ranks: Vec::new(),
@@ -1431,7 +1434,6 @@ mod tests {
         assert_eq!(restored.options.operating_currencies, ["USD"]);
         assert_eq!(restored.options.title.as_deref(), Some("Test"));
         assert_eq!(restored.booking_method, "NONE");
-        assert_eq!(restored.tolerance_multiplier, "0.25");
         assert!(!restored.pads, "a raw ledger's padding survives the cache");
         assert_eq!(
             restored.summary_account_names,
@@ -1520,7 +1522,6 @@ option "operating_currency" "USD"
             options: processed.options,
             account_type_names: Vec::new(),
             booking_method: "STRICT".to_string(),
-            tolerance_multiplier: "0.5".to_string(),
             pads: true,
             directive_lines: Vec::new(),
             directive_file_ranks: Vec::new(),
@@ -1554,7 +1555,6 @@ option "operating_currency" "USD"
             options: LedgerOptions::default(),
             account_type_names: Vec::new(),
             booking_method: "STRICT".to_string(),
-            tolerance_multiplier: "0.5".to_string(),
             pads: true,
             directive_lines: Vec::new(),
             directive_file_ranks: Vec::new(),
@@ -1584,7 +1584,6 @@ option "operating_currency" "USD"
             options: LedgerOptions::default(),
             account_type_names: Vec::new(),
             booking_method: "STRICT".to_string(),
-            tolerance_multiplier: "0.5".to_string(),
             pads: true,
             directive_lines: Vec::new(),
             directive_file_ranks: Vec::new(),
@@ -1632,7 +1631,6 @@ option "operating_currency" "USD"
             options: LedgerOptions::default(),
             account_type_names: Vec::new(),
             booking_method: "STRICT".to_string(),
-            tolerance_multiplier: "0.5".to_string(),
             pads: true,
             directive_lines: Vec::new(),
             directive_file_ranks: Vec::new(),

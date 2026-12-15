@@ -22,7 +22,7 @@
 //! each trace (used by the validator's self-test to prove TLC catches
 //! violations).
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, BookingMethod, Cost, Inventory, Position};
 
 /// Minimal deterministic PRNG (LCG, Numerical Recipes constants) — avoids a
@@ -78,7 +78,7 @@ fn main() {
          max_ops={max_ops} seed={seed} corrupt={corrupt}"
     );
 
-    let cost = Cost::new(Decimal::ONE, "USD")
+    let cost = Cost::new(Number::ONE, "USD")
         .with_date(rustledger_core::naive_date(2024, 1, 1).expect("valid date"));
 
     for t in 0..count {
@@ -94,17 +94,16 @@ fn main() {
             if rng.next(2) == 0 {
                 // Add — always enabled in the model.
                 inv.add(Position::with_cost(
-                    Amount::new(Decimal::from(amount), "AAPL"),
+                    Amount::new(Number::from(amount), "AAPL"),
                     cost.clone(),
-                ))
-                .expect("fixture fits in Decimal");
+                ));
                 total_added += amount;
             } else {
                 // Reduce — the model guard is `units <= inventory`; a failed
                 // implementation reduce corresponds to a disabled action and
                 // must be a stutter, so it is not recorded.
                 match inv.reduce(
-                    &Amount::new(Decimal::from(-amount), "AAPL"),
+                    &Amount::new(Number::from(-amount), "AAPL"),
                     None,
                     BookingMethod::Fifo,
                 ) {
@@ -113,10 +112,10 @@ fn main() {
                 }
             }
             op_count += 1;
-            let inventory: i64 = inv
-                .units("AAPL")
-                .try_into()
-                .expect("integer-valued inventory");
+            let units = inv.units("AAPL");
+            assert!(units.is_integer());
+            let inventory =
+                num_traits::ToPrimitive::to_i64(&units).expect("integer-valued inventory");
             states.push([inventory, total_added, total_reduced, op_count]);
         }
 

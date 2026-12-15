@@ -2,8 +2,9 @@
 //!
 //! Fills in missing posting amounts to balance transactions.
 
-use rust_decimal::Decimal;
-use rust_decimal::prelude::Signed;
+use super::ResidualSink;
+use rustledger_core::Number;
+
 use rustledger_core::{
     Amount, BookedCost, CostNumber, CostSpec, Currency, IncompleteAmount, Transaction,
 };
@@ -45,7 +46,7 @@ pub enum InterpolationError {
         /// The cost currency the negative value was solved in.
         currency: Currency,
         /// The (negative) solved per-unit value.
-        per_unit: Decimal,
+        per_unit: Number,
     },
     /// An empty `{}` cost spec names no currency and the transaction's
     /// other postings span more than one currency, so the cost currency
@@ -128,7 +129,7 @@ pub enum InterpolationError {
         /// The currency the price was solved in.
         currency: Currency,
         /// The (negative) solved price.
-        price: Decimal,
+        price: Number,
     },
 
     /// Cannot infer currency for a posting.
@@ -144,40 +145,14 @@ pub enum InterpolationError {
         /// The unbalanced currency.
         currency: Currency,
         /// The residual amount.
-        residual: Decimal,
+        residual: Number,
     },
 
-    /// The weight arithmetic left `rust_decimal`'s ~7.9e28 range, so the
-    /// amount to interpolate cannot be represented (#1863).
-    ///
-    /// This is reported rather than clamped because an interpolated amount is
-    /// WRITTEN INTO the posting and then flows to every report, BQL result and
-    /// balance check as if the user had typed it. A saturated value there is a
-    /// fabricated figure presented as the user's own data.
-    #[error(
-        "the {currency} posting amount cannot be computed within decimal precision (28–29 significant digits, at most 28 decimal places, range ±7.9e28)"
-    )]
+    /// The supplied values do not determine a valid posting.
+    #[error("the {currency} posting amount cannot be computed exactly")]
     Unrepresentable {
-        /// The currency group whose arithmetic left the range.
+        /// The affected currency.
         currency: Currency,
-    },
-
-    /// A cost solved from the balance spread over so many units that its
-    /// per-unit cost is below `1e-28`, the smallest positive `Decimal`, so it
-    /// would round to a zero nobody wrote (#2689). Not a range overflow:
-    /// every amount in the transaction fits; only the quotient is too small.
-    #[error(
-        "the per-unit cost of {total} {currency} over {units} units is below 1e-28, the \
-         smallest number a decimal holds, so the lot cannot record it; denominate the \
-         commodity in larger units (thousands, millions) so there are fewer of them"
-    )]
-    PerUnitCostUnderflow {
-        /// The cost currency.
-        currency: Currency,
-        /// The solved total cost.
-        total: Decimal,
-        /// The units, unsigned.
-        units: Decimal,
     },
 }
 
@@ -203,8 +178,7 @@ impl InterpolationError {
             | Self::NegativeInferredCost { .. }
             | Self::AmbiguousInferredCostCurrency { .. }
             | Self::DoesNotBalance { .. }
-            | Self::Unrepresentable { .. }
-            | Self::PerUnitCostUnderflow { .. } => None,
+            | Self::Unrepresentable { .. } => None,
         }
     }
 }
@@ -216,24 +190,10 @@ pub struct InterpolationResult {
     pub transaction: Transaction,
     /// Which posting indices were filled in.
     pub filled_indices: Vec<usize>,
-    /// Residuals after interpolation (should all be near zero).
-    pub residuals: HashMap<Currency, Decimal>,
+    /// Exact residuals by currency after interpolation.
+    pub residuals: HashMap<Currency, Number>,
 }
 
-/// Add `amount` into `currency`'s running residual.
-///
-/// On overflow the currency is recorded in `unrepresentable` and its running
-/// total is left untouched, rather than panicking (#1863) or aborting outright.
-///
-/// The distinction matters: a residual that cannot be represented is only
-/// FATAL when interpolation must actually solve an amount from it — that
-/// amount would be written into the posting as if the user had typed it. When
-/// there is nothing to solve (no elided posting AND no unresolved `{}` cost
-/// spec — see the gate after the posting loop), the balance validator
-/// recomputes the residual in `BigDecimal` and reports the exact imbalance,
-/// matching Python beancount, whose `decimal` context has no magnitude
-/// ceiling. Aborting here would replace that precise diagnostic with a vaguer
-/// one.
 /// Per-currency running totals for one transaction, in the order the
 /// currencies were first seen.
 ///
@@ -249,27 +209,28 @@ pub struct InterpolationResult {
 /// entries beats a hash of an interned string before the hash is computed,
 /// and it allocates nothing until there are more than two.
 #[derive(Debug, Default, Clone)]
-struct Residuals(smallvec::SmallVec<[(Currency, Decimal); 2]>);
+pub(super) struct Residuals(smallvec::SmallVec<[(Currency, Number); 2]>);
 
-impl Residuals {
+impl ResidualSink for Residuals {
     /// The running total for `currency`, inserted as zero if unseen.
-    fn slot(&mut self, currency: &Currency) -> &mut Decimal {
+    fn slot(&mut self, currency: &Currency) -> &mut Number {
         if let Some(i) = self.0.iter().position(|(c, _)| c == currency) {
             return &mut self.0[i].1;
         }
-        self.0.push((currency.clone(), Decimal::ZERO));
+        self.0.push((currency.clone(), Number::ZERO));
         &mut self.0.last_mut().expect("just pushed").1
     }
+}
 
-    fn get(&self, currency: &Currency) -> Option<Decimal> {
-        self.0.iter().find(|(c, _)| c == currency).map(|(_, v)| *v)
+impl Residuals {
+    fn get(&self, currency: &Currency) -> Option<Number> {
+        self.0
+            .iter()
+            .find(|(c, _)| c == currency)
+            .map(|(_, v)| v.clone())
     }
 
-    fn remove(&mut self, currency: &Currency) {
-        self.0.retain(|(c, _)| c != currency);
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&Currency, &Decimal)> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&Currency, &Number)> {
         self.0.iter().map(|(c, v)| (c, v))
     }
 
@@ -281,23 +242,8 @@ impl Residuals {
     /// hot path ([`interpolate_in_place_undoable_with`]) reads no residuals,
     /// and building the map it then dropped was 700 instructions a
     /// transaction (a `RandomState` hash map, `SipHash` and an allocation).
-    fn into_map(self) -> HashMap<Currency, Decimal> {
+    fn into_map(self) -> HashMap<Currency, Number> {
         self.0.into_iter().collect()
-    }
-}
-
-fn accumulate_residual(
-    residuals: &mut Residuals,
-    unrepresentable: &mut std::collections::HashSet<Currency>,
-    currency: &Currency,
-    amount: Decimal,
-) {
-    let slot = residuals.slot(currency);
-    match rustledger_core::checked_add_exact(*slot, amount) {
-        Some(v) => *slot = v,
-        None => {
-            unrepresentable.insert(currency.clone());
-        }
     }
 }
 
@@ -325,10 +271,6 @@ impl MissingByCurrency {
         self.0.push((currency, indices));
     }
 
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     fn keys(&self) -> impl Iterator<Item = &Currency> {
         self.0.iter().map(|(c, _)| c)
     }
@@ -342,193 +284,6 @@ impl MissingByCurrency {
 
     fn into_iter_pairs(self) -> impl Iterator<Item = (Currency, smallvec::SmallVec<[usize; 2]>)> {
         self.0.into_iter()
-    }
-}
-
-/// Beancount's `MAX_TOLERANCE_DIGITS`. A quantum carrying this many or more
-/// significant digits reads as machine-derived rather than user-specified,
-/// and beancount declines to quantize against it.
-const MAX_TOLERANCE_DIGITS: u32 = 5;
-
-/// Python `Decimal.normalize()` semantics, which `rust_decimal` only half
-/// implements: the significant digits with trailing zeros stripped, plus the
-/// power-of-ten exponent they were stripped into.
-///
-/// `rust_decimal` has no positive exponent, so `10000` normalizes to itself
-/// (mantissa `10000`, scale 0) where Python yields `1E+4` — one digit at
-/// exponent 4. Beancount's rule reads BOTH of those Python values: the digit
-/// count feeds `is_tolerance_user_specified` and the exponent is the rounding
-/// position, so each has to be recovered explicitly rather than taken from
-/// `mantissa()` / `scale()`.
-fn normalized_parts(quantum: Decimal) -> (u32, i64) {
-    let normalized = quantum.normalize();
-    let mut mantissa = normalized.mantissa().unsigned_abs();
-    if mantissa == 0 {
-        // Python: `Decimal(0).normalize()` is `0` — one digit, exponent 0.
-        return (1, 0);
-    }
-    // `i64::from(u32)` is infallible, so there is no fallback branch that
-    // could silently substitute a different exponent — and hence a different
-    // rounding position — if the conversion ever went wrong.
-    let mut exponent = -i64::from(normalized.scale());
-    while mantissa.is_multiple_of(10) {
-        mantissa /= 10;
-        exponent += 1;
-    }
-    (mantissa.ilog10() + 1, exponent)
-}
-
-/// Round `value` to the decimal position `10^exponent` — the operation
-/// Python's `Decimal.quantize` performs. Half-even, matching Python's default
-/// context (and `round_dp`'s default strategy).
-///
-/// Returns `None` only if the power of ten needed for a positive exponent
-/// leaves `rust_decimal`'s range, in which case the caller leaves the value
-/// unrounded rather than guessing.
-fn quantize_to_exponent(value: Decimal, exponent: i64) -> Option<Decimal> {
-    if exponent <= 0 {
-        let dp = u32::try_from(-exponent).ok()?;
-        // `rustledger_core::round_dp_python`, not a hand-rolled
-        // `round_dp` + `rescale`. Both differences from `round_dp` matter here
-        // and the canonical carries both:
-        //
-        //   * `round_dp` never pads UP, so a value coarser than the grid came
-        //     back unchanged — `(-100).round_dp(2)` is `-100`, not `-100.00`.
-        //     That is what left `option "inferred_tolerance_default"
-        //     "USD:0.01"` inert: it parsed, threaded, reached this function
-        //     and changed nothing.
-        //   * `round_dp` drops the SIGN when a small negative rounds to zero,
-        //     so a residual of `-0.004` on a 0.01 grid filled `0.00` where
-        //     Python fills `-0.00`. Quantized-to-zero fills are deliberately
-        //     kept (see the zero-residual prune below), so that is visible
-        //     output. Copilot's catch on #2052.
-        return Some(rustledger_core::round_dp_python(value, dp));
-    }
-    // Rounding to tens or coarser. Only reachable via a tolerance >= 0.5,
-    // which needs `infer_tolerance_from_cost` on a high-priced commodity or
-    // an explicit `inferred_tolerance_default`.
-    let mut power = Decimal::ONE;
-    for _ in 0..exponent {
-        power = power.checked_mul(Decimal::TEN)?;
-    }
-    value.checked_div(power)?.round_dp(0).checked_mul(power)
-}
-
-/// Solve an elided posting's number from a residual, quantizing it the way
-/// beancount's `interpolate.quantize_with_tolerance` does.
-///
-/// The rounding grid is the transaction's own balance tolerance for the
-/// currency, not the scale of the amounts written in it. That is what keeps
-/// the result self-consistent: `quantize` rounds to the EXPONENT of
-/// `tolerance * 2` (not to a multiple of it), and for any normalized decimal
-/// `d = D x 10^e` with integer `D >= 1` we have `10^e <= d`, so the worst-case
-/// rounding error is
-///
-/// ```text
-/// 1/2 x 10^exponent(2t)  <=  1/2 x 2t  =  t
-/// ```
-///
-/// — never more than the tolerance the balance validator already accepts.
-/// The bound holds for every `tolerance_multiplier`, which is why the literal
-/// `2` is copied from beancount rather than replaced with
-/// `1 / tolerance_multiplier`: the latter reconstructs the raw quantum `q`,
-/// whose half-ulp is `q/2` against a tolerance of only `q x multiplier`, and
-/// so breaks the bound for every multiplier below 0.5. Beancount's own
-/// `TODO(blais)` about the `2` is about where the multiplier is applied, not
-/// a defect in this direction.
-///
-/// Rounding by tolerance also replaces an older scale-based rule that tracked
-/// the maximum observed scale per currency. That rule diverged from beancount
-/// three ways, all fixed here: it took the FINEST scale where beancount takes
-/// the COARSEST quantum, it let a total-price annotation establish a currency's
-/// precision when beancount only looks at posting units, and it carried a
-/// carve-out (#274) that kept full precision whenever rounding would land on
-/// zero — which is exactly when beancount rounds, and exactly the residual in
-/// #2034.
-#[cfg(test)]
-fn round_interpolated(residual: Decimal, tolerance: Option<Decimal>) -> Decimal {
-    round_interpolated_bounded(residual, tolerance, tolerance)
-}
-
-/// `round_interpolated` (test-only) on the grid of `tolerance`, keeping the quantized
-/// amount only while it stays within `bound`, the tolerance the validator
-/// checks (see the guard at the end).
-fn round_interpolated_bounded(
-    residual: Decimal,
-    tolerance: Option<Decimal>,
-    bound: Option<Decimal>,
-) -> Decimal {
-    let interpolated = -residual;
-    // Beancount guards with a truthiness test (`if tolerance:`), so an absent
-    // tolerance AND a tolerance of exactly zero both skip quantization. The
-    // zero case is not theoretical — `option "inferred_tolerance_multiplier"
-    // "0"` produces one, and reading it as a rounding position would mean
-    // `round_dp(0)`, reviving the "0.049 becomes 0" failure of #274.
-    let Some(tolerance) = tolerance.filter(|t| !t.is_zero()) else {
-        return interpolated;
-    };
-    let Some(quantum) = tolerance.checked_mul(Decimal::TWO) else {
-        return interpolated;
-    };
-    let (digits, exponent) = normalized_parts(quantum);
-    if digits >= MAX_TOLERANCE_DIGITS {
-        return interpolated;
-    }
-    let Some(quantized) = quantize_to_exponent(interpolated, exponent) else {
-        return interpolated;
-    };
-    // The grid's tolerance is rounded to NEAREST (`interpolation_tolerances`);
-    // the validator checks one rounded DOWN (#2582). They differ only for a
-    // tolerance needing more digits than a `Decimal` holds, by at most a unit
-    // in the 28th place, and on such a grid the quantized amount can miss the
-    // floor by that unit: under multiplier 0.25 the cash solved to
-    // `-2.005…` and cents gave `-2.00`, a residual of `0.005` against
-    // `0.0049999…9` (E3001 on a number nobody wrote, #2582 review). Keep the
-    // quantized amount only within `bound`, the floored tolerance itself; else
-    // book the exact amount, which balances. Inferring "rounded" from a
-    // tolerance's scale was wrong both ways (#2582 review, round 4). Where
-    // the two are the same tolerance this never fires: half a unit of
-    // `2 x tolerance`'s last digit is at most the tolerance.
-    let bound = bound.unwrap_or(tolerance).abs();
-    match quantized.checked_sub(interpolated) {
-        Some(error) if error.abs() <= bound => quantized,
-        _ => interpolated,
-    }
-}
-
-/// The tolerances interpolation rounds with: the grid it quantizes to, and the
-/// bound a quantized amount must stay within (the tolerance the validator
-/// checks). A plain map is both; booking passes
-/// [`crate::InterpolationTolerances`], whose grid is rounded to nearest and
-/// whose bound is rounded down (#2582).
-pub trait ToleranceLookup {
-    /// The tolerance whose `2 x` last digit is the rounding grid.
-    fn grid(&self, currency: &Currency) -> Option<Decimal>;
-    /// The tolerance a quantized amount must stay within.
-    fn bound(&self, currency: &Currency) -> Option<Decimal>;
-}
-
-impl<S: std::hash::BuildHasher> ToleranceLookup
-    for std::collections::HashMap<Currency, Decimal, S>
-{
-    fn grid(&self, currency: &Currency) -> Option<Decimal> {
-        self.get(currency).copied()
-    }
-    fn bound(&self, currency: &Currency) -> Option<Decimal> {
-        self.get(currency).copied()
-    }
-}
-
-impl ToleranceLookup for crate::InterpolationTolerances {
-    fn grid(&self, currency: &Currency) -> Option<Decimal> {
-        self.grid
-            .as_ref()
-            .unwrap_or(&self.bound)
-            .get(currency)
-            .copied()
-    }
-    fn bound(&self, currency: &Currency) -> Option<Decimal> {
-        self.bound.get(currency).copied()
     }
 }
 
@@ -558,7 +313,7 @@ enum UnitsWeight {
         /// The currency the weight lands in, whose residual we solve from.
         currency: Currency,
         /// The non-zero per-unit factor.
-        multiplier: Decimal,
+        multiplier: Number,
     },
     /// The weight does not depend on the units number, so no number can be
     /// recovered from any residual. Carries the user-facing explanation.
@@ -596,7 +351,7 @@ fn units_weight(
     // Cost beats price, exactly as in `cost_weight`: a posting with both
     // annotations weighs at cost, so the price is not what we invert.
     if let Some(cost_spec) = posting.cost.as_deref() {
-        return match cost_spec.number {
+        return match cost_spec.number.clone() {
             Some(CostNumber::PerUnit { value }) if !value.is_zero() => {
                 match crate::cost_currency_of(posting, infer_currency) {
                     Some(currency) => UnitsWeight::Scaled {
@@ -647,7 +402,7 @@ fn units_weight(
             rustledger_core::PriceKind::Unit if !price_amt.number.is_zero() => {
                 UnitsWeight::Scaled {
                     currency: price_amt.currency.clone(),
-                    multiplier: price_amt.number,
+                    multiplier: price_amt.number.clone(),
                 }
             }
             rustledger_core::PriceKind::Unit => UnitsWeight::Undetermined {
@@ -850,11 +605,6 @@ fn currency_slots(posting: &rustledger_core::Posting) -> (Option<Slot<'_>>, Slot
 /// (`rustledger-lsp/src/handlers/inlay_hints.rs`) are the one consumer of the
 /// free function that sees unbooked input, and document that they show no
 /// hint in that case.
-///
-/// Tolerances must still be inferred from the transaction as WRITTEN, before
-/// this fills anything in: beancount's tolerance for the posting's precision
-/// lands under its MISSING currency, so it never loosens the currency the
-/// posting resolves to (see `BookingEngine::book_interpolate_apply`).
 ///
 /// # Errors
 ///
@@ -1315,56 +1065,15 @@ fn ambiguous_among(groups: &[(usize, UnknownGroup)]) -> Option<AmbiguousElision>
 /// // Assets:Cash now has -50.00 USD
 /// ```
 pub fn interpolate(transaction: &Transaction) -> Result<InterpolationResult, InterpolationError> {
-    let policy = crate::TolerancePolicy::default();
-    interpolate_with_tolerances(transaction, &policy.options())
+    let mut owned = transaction.clone();
+    let (filled_indices, residuals) = interpolate_in_place(&mut owned)?;
+    Ok(InterpolationResult {
+        transaction: owned,
+        filled_indices,
+        residuals,
+    })
 }
 
-/// [`interpolate`], with the ledger's own tolerance knobs.
-///
-/// The solved number is quantized against the transaction's balance tolerance
-/// (see `round_interpolated`), so a ledger that sets
-/// `tolerance_multiplier`, `infer_tolerance_from_cost` or
-/// `inferred_tolerance_default` must pass them here or interpolation and the
-/// balance validator will be reasoning about different tolerances.
-///
-/// Derives the tolerances from `transaction` itself. If the transaction has
-/// already been BOOKED, use [`interpolate_with_tolerance_map`] instead and
-/// derive them from the pre-booking form — see that function for why.
-///
-/// # Errors
-/// Same as [`interpolate`].
-pub fn interpolate_with_tolerances(
-    transaction: &Transaction,
-    tolerance_options: &crate::ToleranceOptions<'_>,
-) -> Result<InterpolationResult, InterpolationError> {
-    let tolerances = crate::interpolation_tolerances(transaction, tolerance_options);
-    interpolate_with_interpolation_tolerances(transaction, &tolerances)
-}
-
-/// [`interpolate`], quantizing against a tolerance map the caller supplies.
-///
-/// Exists because the tolerances must come from the transaction as the USER
-/// WROTE IT, which is not always the transaction being interpolated. Beancount
-/// computes them in `booking_full.book` from `entry.postings` — the parsed,
-/// pre-booking postings, where a `{}` cost spec is still empty — and only then
-/// books and interpolates.
-///
-/// Deriving them from the booked form instead is not a subtle difference. An
-/// empty `{}` resolves to the matched lot's per-unit cost, which is routinely a
-/// 26+ digit quotient (`total / units`). With `infer_tolerance_from_cost` on,
-/// that number multiplies into the tolerance, whose quantum then carries far
-/// more than 5 significant digits — so `is_tolerance_user_specified` rejects it
-/// and quantization is skipped entirely, leaking the full 26-digit residual
-/// into the ledger. On
-/// `testdata_source_healthequity_test_matching_journal.beancount` that is the
-/// difference between beancount's `-36.730 USD` (pre-booking tolerance 0.0955,
-/// quantum 0.191, 3dp) and `-36.73000000000000000000000000`.
-///
-/// The map is also never rebuilt from the partially-filled result, so a solved
-/// number can never feed the tolerance that rounds it.
-///
-/// # Errors
-/// Same as [`interpolate`].
 /// Restores the postings interpolation touched, so a failure leaves the
 /// transaction exactly as the author wrote it.
 ///
@@ -1404,23 +1113,9 @@ pub struct Rollback {
 }
 
 impl Rollback {
-    /// Whether interpolation left the transaction exactly as it was handed
-    /// in (it solved, wrote, appended and removed nothing) and found every
-    /// currency's residual to be exactly zero in `rust_decimal`, with none
-    /// out of its range.
-    ///
-    /// That is the fast tier of the balance check
-    /// ([`crate::calculate_residual`] all zero) on the transaction as it
-    /// now stands, found as a by-product: with nothing written,
-    /// interpolation's residual IS that sum, posting by posting in the same
-    /// order through the same weights (`cost_weight`, and the price product
-    /// `|units| × price × signum` or `total × signum` that
-    /// `price_weight_generic` computes), each added with the same
-    /// `checked_add` from zero. A transaction with a weight unknown to
-    /// interpolation (an elided amount, a bare price, a price number with no
-    /// currency, an empty `{}` with a known cost currency) is solved or
-    /// refused, so it is never `true` here; one whose cost currency cannot be
-    /// told contributes nothing to either sum.
+    /// True when interpolation made no changes and found an exact zero
+    /// in each currency. The sum then matches [`crate::calculate_residual`]
+    /// on the booked transaction. A changed transaction needs a fresh check.
     ///
     /// The late validator skips its own `calculate_residual` for such a
     /// transaction when booking hands it this verdict
@@ -1490,72 +1185,32 @@ impl Rollback {
 /// # Errors
 ///
 /// Propagates every [`InterpolationError`] the analysis can raise.
-pub fn interpolate_in_place<S: std::hash::BuildHasher>(
+pub fn interpolate_in_place(
     transaction: &mut Transaction,
-    tolerances: &std::collections::HashMap<Currency, Decimal, S>,
-) -> Result<(Vec<usize>, HashMap<Currency, Decimal>), InterpolationError> {
-    interpolate_capturing(transaction, tolerances)
+) -> Result<(Vec<usize>, HashMap<Currency, Number>), InterpolationError> {
+    interpolate_capturing(transaction)
         .map(|((filled, residuals), _)| (filled, residuals.into_map()))
 }
 
-/// [`interpolate_in_place`] with booking's grid and bound (#2582), handing
-/// back the [`Rollback`] so a caller that does more fallible work afterwards —
-/// `apply`, in `book_interpolate_apply` — can put the transaction back if its
-/// own step fails.
+/// Keep the undo record so a failed booking can restore the original postings.
 pub fn interpolate_in_place_undoable_with(
     transaction: &mut Transaction,
-    tolerances: &crate::InterpolationTolerances,
 ) -> Result<Rollback, InterpolationError> {
-    interpolate_capturing(transaction, tolerances).map(|(_, rollback)| rollback)
-}
-
-/// [`interpolate_with_tolerance_map`] with booking's grid and bound (#2582).
-pub fn interpolate_with_interpolation_tolerances(
-    transaction: &Transaction,
-    tolerances: &crate::InterpolationTolerances,
-) -> Result<InterpolationResult, InterpolationError> {
-    let mut owned = transaction.clone();
-    let (filled_indices, residuals) =
-        interpolate_capturing(&mut owned, tolerances).map(|(found, _)| found)?;
-    Ok(InterpolationResult {
-        transaction: owned,
-        filled_indices,
-        residuals: residuals.into_map(),
-    })
+    interpolate_capturing(transaction).map(|(_, rollback)| rollback)
 }
 
 /// Runs the analysis, restoring `transaction` if it fails.
 fn interpolate_capturing(
     transaction: &mut Transaction,
-    tolerances: &impl ToleranceLookup,
 ) -> Result<((Vec<usize>, Residuals), Rollback), InterpolationError> {
     let mut rollback = Rollback::default();
-    match interpolate_inner(transaction, tolerances, &mut rollback) {
+    match interpolate_inner(transaction, &mut rollback) {
         Ok(found) => Ok((found, rollback)),
         Err(e) => {
             rollback.restore(transaction);
             Err(e)
         }
     }
-}
-
-/// [`interpolate_in_place`] against a copy, for callers that only have a
-/// `&Transaction`.
-///
-/// # Errors
-///
-/// Propagates every [`InterpolationError`] the analysis can raise.
-pub fn interpolate_with_tolerance_map<S: std::hash::BuildHasher>(
-    transaction: &Transaction,
-    tolerances: &std::collections::HashMap<Currency, Decimal, S>,
-) -> Result<InterpolationResult, InterpolationError> {
-    let mut owned = transaction.clone();
-    let (filled_indices, residuals) = interpolate_in_place(&mut owned, tolerances)?;
-    Ok(InterpolationResult {
-        transaction: owned,
-        filled_indices,
-        residuals,
-    })
 }
 
 /// Booking skips this function for a transaction `is_simple` admits (in
@@ -1568,7 +1223,6 @@ pub fn interpolate_with_tolerance_map<S: std::hash::BuildHasher>(
 /// admits and fails on any difference.
 fn interpolate_inner(
     transaction: &mut Transaction,
-    tolerances: &impl ToleranceLookup,
     rollback: &mut Rollback,
 ) -> Result<(Vec<usize>, Residuals), InterpolationError> {
     let mut filled_indices = Vec::new();
@@ -1591,46 +1245,10 @@ fn interpolate_inner(
 
     // Calculate initial residuals from postings with amounts
     let mut residuals = Residuals::default();
-    // Currencies whose running residual left `rust_decimal`'s range (#1863).
-    let mut unrepresentable: std::collections::HashSet<Currency> = std::collections::HashSet::new();
     let mut missing_by_currency = MissingByCurrency::default();
     let mut unassigned_missing: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
 
-    // `tolerances` (computed above from the INPUT transaction) is the rounding
-    // grid for every solved number — see `round_interpolated`. It comes from
-    // `interpolation_tolerances`, the same computation as the balance
-    // validator's `transaction_tolerances`, so interpolation cannot round to a
-    // precision the validator would then reject. The two differ only for a
-    // tolerance needing more digits than a `Decimal` holds, which the grid
-    // rounds to nearest and the check rounds down (#2582).
-    //
-    // Only NON-INTEGER posting units establish a tolerance, so a currency with
-    // no fractional units in the transaction gets none and its residual passes
-    // through at whatever scale the arithmetic produced:
-    //
-    // - #333 (`1 CSU {2800.01 CAD}` + `1 CAD` commission + missing CAD):
-    //   no fractional CAD units, so no quantization; the residual keeps the
-    //   2dp that `{2800.01}` carried through `cost_amount = units × per_unit`.
-    // - #251 (`70.538 ABC {100 USD}` + missing posting): no fractional USD
-    //   units; residual = `70.538 × 100 = 7053.800`, preserved naturally.
-    // - #1107 (`-1.763 STOCK {}` against a high-precision per_unit): the cash
-    //   side `336.73 USD` sets a USD tolerance of 0.005, so the residual
-    //   quantizes to 2dp instead of inheriting the lot's derived 26-digit
-    //   per_unit precision. Cost-spec scale never reaches the tolerance —
-    //   `infer_tolerance_from_cost` is off by default and, when on, feeds
-    //   the units quantum rather than the cost's own scale.
-    // Per-currency count of postings whose WEIGHT contribution is unknown even
-    // though their units are written out. Two shapes qualify:
-    //
-    // - an empty cost spec (`{}`), whose cost basis is not known until booking
-    //   resolves the lot match (issue #1026). Without counting these, rledger
-    //   would silently fall back to the price annotation and accept
-    //   transactions with more unknowns than the interpolation rule allows.
-    // - a bare price sigil (`@` / `@@` with no amount), whose price is solved
-    //   from the residual further down (#1915).
-    //
-    // Each is one unknown for interpolation accounting, added to the
-    // per-currency total alongside missing-amount postings.
+    // Count missing weights per currency.
     let mut weight_unknowns_by_currency: HashMap<Currency, usize> = HashMap::with_capacity(2);
 
     // Augmenting `{}` postings whose per-unit cost beancount infers from the
@@ -1640,7 +1258,7 @@ fn interpolate_inner(
     // branch below), and a priced `{}` defers to booking-time lot matching.
     // Each is solved post-loop, but only when it is the SOLE unknown in its
     // cost currency group (else the group already errored on the count rule).
-    let mut inferable_cost: Vec<(usize, Currency, Decimal)> = Vec::new();
+    let mut inferable_cost: Vec<(usize, Currency, Number)> = Vec::new();
 
     // Postings carrying a bare price sigil (`@` / `@@` with no amount), whose
     // price is solved from the residual once the currency is known (#1915):
@@ -1651,14 +1269,14 @@ fn interpolate_inner(
     // Postings priced `@ 1.20` — price number written, price currency elided.
     // Only the currency is inferred; the number is kept verbatim:
     // `(posting index, units, sigil kind, price number)`.
-    let mut price_number_known: Vec<(usize, Amount, rustledger_core::PriceKind, Decimal)> =
+    let mut price_number_known: Vec<(usize, Amount, rustledger_core::PriceKind, Number)> =
         Vec::new();
     // Postings written as a number with the currency elided (`120.00`), whose
     // units currency is read off the balance while the number itself is kept
     // verbatim (#1920): `(posting index, number)`. Distinct from
     // `unassigned_missing`, which has no number either and is SOLVED from the
     // residual; conflating the two overwrote the author's number.
-    let mut number_only: Vec<(usize, Decimal)> = Vec::new();
+    let mut number_only: Vec<(usize, Number)> = Vec::new();
 
     // Units-missing postings whose weight is `units × multiplier` in some other
     // currency (a per-unit cost or price): `index -> (units currency, factor)`.
@@ -1666,7 +1284,7 @@ fn interpolate_inner(
     // the fill step needs this to divide back out and to name the commodity it
     // writes (#1911). Empty for every posting that weighs at its own units,
     // which is the overwhelming majority — `HashMap::new` does not allocate.
-    let mut scaled_missing: HashMap<usize, (Currency, Decimal)> = HashMap::new();
+    let mut scaled_missing: HashMap<usize, (Currency, Number)> = HashMap::new();
 
     // A price whose number is to be computed, beside a cost: refused, as
     // beancount refuses it (`booking_full.interpolate_group`, "Cannot infer
@@ -1694,37 +1312,11 @@ fn interpolate_inner(
                 // the SAME `CostNumber` ladder `calculate_residual` uses — so
                 // interpolation and the balance residual can no longer disagree
                 // (the rule: cost beats price; else price; else units).
-                let Ok(cost_contribution) = crate::cost_weight::<Decimal>(posting, amount, || {
-                    inferred_cost_currency.clone()
-                }) else {
-                    // This posting's weight is out of range. Mark the
-                    // currency the weight WOULD have been denominated in —
-                    // marking `amount.currency` instead would leave the
-                    // cost currency's residual quietly short by this
-                    // posting while looking representable (#1863).
-                    let weight_currency =
-                        crate::cost_currency_of(posting, || inferred_cost_currency.clone())
-                            .unwrap_or_else(|| amount.currency.clone());
-                    unrepresentable.insert(weight_currency);
-                    // `continue`, NOT `None`: falling through would reach
-                    // the `posting.cost.is_some()` branch and be counted as
-                    // an empty-`{}` cost unknown, turning an arithmetic
-                    // problem into a spurious #1026 "multiple unknowns".
-                    continue;
-                };
+                let cost_contribution =
+                    crate::cost_weight(posting, amount, || inferred_cost_currency.clone());
 
                 if let Some((currency, cost_amount)) = cost_contribution {
-                    // Cost-based posting: weight is in the cost currency.
-                    // A cost spec's own scale never reaches the rounding grid
-                    // — see the `tolerances` comment above for why (Python
-                    // beancount with default `infer_tolerance_from_cost =
-                    // false`).
-                    accumulate_residual(
-                        &mut residuals,
-                        &mut unrepresentable,
-                        &currency,
-                        cost_amount,
-                    );
+                    *residuals.slot(&currency) += cost_amount;
                 } else if posting.cost.is_some() {
                     // Cost spec exists but has no determinable cost number (e.g.,
                     // an empty `{}` spec where the lot's cost will be filled by
@@ -1819,7 +1411,7 @@ fn interpolate_inner(
                                 });
                             }
                         }
-                        inferable_cost.push((i, curr, amount.number));
+                        inferable_cost.push((i, curr, amount.number.clone()));
                     }
                 } else if let Some(price) = &posting.price {
                     // Price annotation: converts units to price currency.
@@ -1831,41 +1423,11 @@ fn interpolate_inner(
                     if let Some(price_amt) =
                         price.amount.as_ref().and_then(IncompleteAmount::as_amount)
                     {
-                        let (curr, signed) = match price.kind {
-                            rustledger_core::PriceKind::Unit => (
-                                price_amt.currency.clone(),
-                                if let Some(v) = rustledger_core::checked_mul_exact(
-                                    amount.number.abs(),
-                                    price_amt.number,
-                                ) {
-                                    // `* signum` is exact: signum is -1, 0 or
-                                    // 1, and `-Decimal::MIN == Decimal::MAX`
-                                    // is representable, so only the price
-                                    // product above can leave the range.
-                                    v * amount.number.signum()
-                                } else {
-                                    unrepresentable.insert(price_amt.currency.clone());
-                                    continue;
-                                },
-                            ),
-                            rustledger_core::PriceKind::Total => {
-                                // A total-price annotation deliberately does
-                                // NOT establish this currency's rounding grid.
-                                // Beancount infers tolerance from posting
-                                // UNITS only, so `3 STK @@ 10.00 USD` leaves
-                                // USD without a tolerance and the residual
-                                // unquantized. The old scale-based rule read
-                                // the `10.00` here and rounded to 2dp.
-                                (
-                                    price_amt.currency.clone(),
-                                    // Exact for the same reason as the
-                                    // per-unit branch: multiplying by a signum
-                                    // cannot leave the range.
-                                    price_amt.number * amount.number.signum(),
-                                )
-                            }
-                        };
-                        accumulate_residual(&mut residuals, &mut unrepresentable, &curr, signed);
+                        *residuals.slot(&price_amt.currency) += crate::price_weight(
+                            amount.number.clone(),
+                            price_amt.number.clone(),
+                            price.kind,
+                        );
                     } else if let Some(IncompleteAmount::NumberOnly(price_number)) =
                         price.amount.as_ref()
                     {
@@ -1877,7 +1439,12 @@ fn interpolate_inner(
                         // Only a cost-less posting gets here; the same
                         // `@ 1.20` beside a cost takes the cost's currency in
                         // `complete_price_currencies_from_cost` (#3047).
-                        price_number_known.push((i, amount.clone(), price.kind, *price_number));
+                        price_number_known.push((
+                            i,
+                            amount.clone(),
+                            price.kind,
+                            price_number.clone(),
+                        ));
                     } else {
                         // A bare `@` / `@@` sigil, or `@ USD`: the NUMBER is to be
                         // computed, so this posting's weight is unknown rather than
@@ -1891,12 +1458,7 @@ fn interpolate_inner(
                     }
                 } else {
                     // Simple posting: weight is just the units
-                    accumulate_residual(
-                        &mut residuals,
-                        &mut unrepresentable,
-                        &amount.currency,
-                        amount.number,
-                    );
+                    *residuals.slot(&amount.currency) += &amount.number;
                 }
             }
             Some(IncompleteAmount::CurrencyOnly(units_currency)) => {
@@ -1945,7 +1507,7 @@ fn interpolate_inner(
                         account: posting.account.clone(),
                     });
                 }
-                number_only.push((i, *number));
+                number_only.push((i, number.clone()));
             }
             None => {
                 // No units at all. A cost spec names the COST currency, never
@@ -1968,52 +1530,6 @@ fn interpolate_inner(
                 unassigned_missing.push(i);
             }
         }
-    }
-
-    // An out-of-range residual (#1863) is fatal ONLY if this transaction has
-    // something to interpolate: the solved amount is written into the posting
-    // and thereafter indistinguishable from user input, so it must never be
-    // derived from a total we could not compute. With nothing to solve, we
-    // return normally and the balance validator recomputes the residual in
-    // `BigDecimal` and reports the exact imbalance — strictly more useful than
-    // failing here, and what Python beancount prints.
-    if !unrepresentable.is_empty()
-        && (!missing_by_currency.is_empty()
-            || !weight_unknowns_by_currency.is_empty()
-            || !unassigned_missing.is_empty())
-    {
-        // An intermediate product or sum may need more digits than the
-        // final cash leg. Recompute before refusing, respecting the declared
-        // tolerance only when it permits rounding a nonzero amount.
-        let exact = crate::calculate_residual_precise(transaction);
-        unrepresentable.retain(|currency| {
-            let Some(sum) = exact.get(currency) else {
-                return true;
-            };
-            let Some(value) = rustledger_core::decimal_from_big_python_scale(sum, 0) else {
-                return true;
-            };
-            let difference = (sum - rustledger_core::to_bigdecimal(value)).abs();
-            if (value.is_zero() && *sum != 0)
-                || difference
-                    > rustledger_core::to_bigdecimal(tolerances.bound(currency).unwrap_or_default())
-            {
-                return true;
-            }
-            *residuals.slot(currency) = value;
-            false
-        });
-        if let Some(currency) = unrepresentable.iter().min_by_key(|c| c.as_str()) {
-            return Err(InterpolationError::Unrepresentable {
-                currency: currency.clone(),
-            });
-        }
-    }
-    // Nothing was solved, so hand back no residual for those currencies rather
-    // than the partial sum we stopped accumulating — a wrong number in a
-    // public field is exactly the failure mode this fix exists to remove.
-    for currency in &unrepresentable {
-        residuals.remove(currency);
     }
 
     // Resolve which currency each bare price sigil answers in, and register it
@@ -2046,16 +1562,12 @@ fn interpolate_inner(
                 account: transaction.postings[idx].account.clone(),
             })?;
         rollback.touch(transaction, idx);
-        transaction.postings[idx].units =
-            Some(IncompleteAmount::Complete(Amount::new(number, &currency)));
+        transaction.postings[idx].units = Some(IncompleteAmount::Complete(Amount::new(
+            number.clone(),
+            &currency,
+        )));
         filled_indices.push(idx);
-        // The blanket unrepresentable gate ran further up, so guard here too:
-        // an overflow at this point would otherwise leave a partial residual in
-        // a public field while we have already written units into the posting.
-        accumulate_residual(&mut residuals, &mut unrepresentable, &currency, number);
-        if unrepresentable.contains(&currency) {
-            return Err(InterpolationError::Unrepresentable { currency });
-        }
+        *residuals.slot(&currency) += number;
     }
 
     // Give each `@ 1.20` its price currency, keeping the number. Runs BEFORE the
@@ -2067,9 +1579,7 @@ fn interpolate_inner(
                 account: transaction.postings[idx].account.clone(),
             });
         };
-        let Some(weight) = crate::price_weight(units.number, price_number, kind) else {
-            return Err(InterpolationError::Unrepresentable { currency });
-        };
+        let weight = crate::price_weight(units.number, price_number.clone(), kind);
         rollback.touch(transaction, idx);
         let annotation = rustledger_core::PriceAnnotation {
             kind,
@@ -2082,10 +1592,7 @@ fn interpolate_inner(
             Some(slot) => **slot = annotation,
             None => transaction.postings[idx].price = Some(Box::new(annotation)),
         }
-        accumulate_residual(&mut residuals, &mut unrepresentable, &currency, weight);
-        if unrepresentable.contains(&currency) {
-            return Err(InterpolationError::Unrepresentable { currency });
-        }
+        *residuals.slot(&currency) += weight;
     }
 
     let mut bare_price_solved: Vec<(usize, Amount, rustledger_core::PriceKind, Currency)> =
@@ -2179,57 +1686,21 @@ fn interpolate_inner(
         if units_number.is_zero() {
             continue; // BookedCost is undefined for zero units.
         }
-        let residual = residuals.get(&currency).unwrap_or(Decimal::ZERO);
+        let residual = residuals.get(&currency).unwrap_or(Number::ZERO);
         // The posting's cost weight must cancel the residual. For
         // `PerUnitFromTotal` the weight is `total * signum(units)`, so pick
         // `total = -residual * signum(units)` and `per_unit = total / |units|`.
         let signum = units_number.signum();
-        let total = -residual * signum;
-        // Divided as beancount's `interpolate_group` divides it
-        // (`(weight - total) / units.number`, `py_div`, #2652): Python's
-        // ideal exponent, so `900 / 1000` is `0.9` (not `rust_decimal`'s
-        // `0.90`) and `25.00 / 10` is `2.50` (the `normalize()` this used
-        // before stripped it to `2.5`), and 28 significant digits for an
-        // inexact quotient. The solved cost is rendered with that scale
-        // (`cost_number`). The VALUE is beancount's, within the rounding
-        // `BookedCost`'s `per_unit x |units| == total` invariant allows.
-        // Checked, like the six divisions in `book.rs` and `cost.rs` (#2327).
-        // This one was MISSED by that sweep: it grepped those two files for
-        // `/ units...abs()` and this path is in a third, so the pattern could
-        // not have found it. The widened booking fuzzer (#2340) reached it on
-        // its first run, which is the whole argument for widening it.
-        // `None` at either end of the range: a quotient below one cannot
-        // overflow, so there it is the underflow, named for what it is
-        // (#2689); past `MAX` it is the overflow.
-        let per_unit = rustledger_core::py_div(total, units_number.abs()).ok_or_else(|| {
-            if !total.is_zero() && total.abs() < units_number.abs() {
-                InterpolationError::PerUnitCostUnderflow {
-                    currency: currency.clone(),
-                    total,
-                    units: units_number.abs(),
-                }
-            } else {
-                InterpolationError::Unrepresentable {
-                    currency: currency.clone(),
-                }
-            }
-        })?;
-        if per_unit < Decimal::ZERO {
+        let total = -residual * signum.clone();
+        let per_unit = &total / units_number.abs();
+        if per_unit < Number::ZERO {
             // Beancount: "Cost is negative" — a lot cannot be acquired at a
             // negative cost (#1705 edge e14).
             return Err(InterpolationError::NegativeInferredCost { currency, per_unit });
         }
 
-        // `try_new`, not `new`: a division that SUCCEEDS can still yield a
-        // per-unit that cannot reproduce the total, so checked arithmetic
-        // alone does not establish `BookedCost`'s invariant. With `units`
-        // near `Decimal::MAX` the quotient UNDERFLOWS — `-2.55 / 7.9e28` is
-        // ~-3.2e-29, below `rust_decimal`'s 1e-28 minimum — so `checked_div`
-        // returns `Some(0)`, `0 * 7.9e28` is 0, not -2.55, and `new`'s
-        // debug-assert fires. Checked ops guard the top of the range only;
-        // the constructor guards both ends (#2340). Computed BEFORE the
-        // posting is touched so the rejected case leaves it unmodified.
-        let booked = BookedCost::try_new(per_unit, total, units_number).map_err(|_| {
+        // Check the invariant before modifying the posting.
+        let booked = BookedCost::try_new(per_unit, total.clone(), units_number).map_err(|_| {
             InterpolationError::Unrepresentable {
                 currency: currency.clone(),
             }
@@ -2242,9 +1713,7 @@ fn interpolate_inner(
         // `10 SHARES` where the author wrote `10 SHARES {EUR}`. A failed
         // transaction is not discarded (`run_booking` sets it aside and
         // `finalize` merges it back), so that erasure is shown to the user.
-        // Reachable whenever an earlier inference succeeds and a later one
-        // fails; the `{{T}}`-underflow rejection added above is one such
-        // later failure.
+        // A later failure must undo every earlier inference.
         rollback.touch(transaction, idx);
         let existing = transaction.postings[idx]
             .cost
@@ -2278,7 +1747,7 @@ fn interpolate_inner(
     // balance there is -1.2, and a negative price is not a price, so the honest
     // answer is to refuse and say why.
     for (idx, units, kind, currency) in bare_price_solved {
-        let residual = residuals.get(&currency).unwrap_or(Decimal::ZERO);
+        let residual = residuals.get(&currency).unwrap_or(Number::ZERO);
 
         if units.number.is_zero() {
             // Zero units weigh nothing at any price, so the balance says
@@ -2310,42 +1779,23 @@ fn interpolate_inner(
 
         let (solved, weight) = match kind {
             rustledger_core::PriceKind::Unit => {
-                // beancount's `abs(weight / units.number)` at Python's scale
-                // when the quotient is exact (`10` over 4 units is `2.5`, not
-                // `rust_decimal`'s `2.50`, #2652), but NOT at its precision
-                // when it is inexact. A deliberate divergence: this price,
-                // unlike a `{{T}}` cost or an `@@` total, is the only figure
-                // the posting's weight is computed from, and Python's 28
-                // significant digits are too few for it to balance the
-                // transaction it was solved from. `3 X @ USD` against
-                // `-10 USD` gives beancount `3.333333333333333333333333333`,
-                // whose weight leaves a residual of `1E-27` that beancount
-                // then reports as an unbalanced transaction of its own making.
-                // `rust_decimal`'s extra digit keeps the residual within
-                // tolerance. The sign is kept so a negative price is reported
-                // below. (`interpolate_group` in beancount's `booking_full`.)
-                let Some(price) =
-                    rustledger_core::checked_div_python_scale(-residual, units.number)
-                else {
+                // Keep the signed, exact quotient until validation.
+                let Some(price) = (-residual).checked_div(&units.number) else {
                     return Err(InterpolationError::Unrepresentable { currency });
                 };
-                let Some(weight) = crate::price_weight(units.number, price, kind) else {
-                    return Err(InterpolationError::Unrepresentable { currency });
-                };
+                let weight = crate::price_weight(units.number, price.clone(), kind);
                 (price, weight)
             }
             rustledger_core::PriceKind::Total => {
                 // `weight = total × signum(units)`, and signum is ±1 here, so
                 // multiplying inverts it exactly.
                 let total = -residual * units.number.signum();
-                let Some(weight) = crate::price_weight(units.number, total, kind) else {
-                    return Err(InterpolationError::Unrepresentable { currency });
-                };
+                let weight = crate::price_weight(units.number, total.clone(), kind);
                 (total, weight)
             }
         };
 
-        if solved < Decimal::ZERO {
+        if solved < Number::ZERO {
             return Err(InterpolationError::NegativeInferredPrice {
                 account: transaction.postings[idx].account.clone(),
                 currency,
@@ -2368,66 +1818,47 @@ fn interpolate_inner(
     // Fill in known-currency missing postings
     for (weight_currency, indices) in missing_by_currency.into_iter_pairs() {
         let idx = indices[0];
-        let residual = residuals.get(&weight_currency).unwrap_or(Decimal::ZERO);
+        let residual = residuals.get(&weight_currency).unwrap_or(Number::ZERO);
 
         // `scaled_missing` is empty unless a cost or price redenominates this
         // posting's weight, so the common path below is the original one: the
         // residual is the number, in the currency it was keyed under.
         let Some((units_currency, multiplier)) = scaled_missing.remove(&idx) else {
-            let interpolated = round_interpolated_bounded(
-                residual,
-                tolerances.grid(&weight_currency),
-                tolerances.bound(&weight_currency),
-            );
+            let interpolated = -&residual;
             if residual.is_zero() {
                 zero_residual_fills.insert(idx);
             }
             rollback.touch(transaction, idx);
             transaction.postings[idx].units = Some(IncompleteAmount::Complete(Amount::new(
-                interpolated,
+                interpolated.clone(),
                 &weight_currency,
             )));
             filled_indices.push(idx);
-            // Reflect the actual interpolated amount (rounding may have moved it).
             *residuals.slot(&weight_currency) += interpolated;
             continue;
         };
 
-        // `weight = units × multiplier`, so invert: the number is the weight
-        // currency's residual divided by the factor, but quantized against the
-        // UNITS currency's observed scale — that is the currency it is written
-        // in. Beancount agrees on both halves: `HOOL {300.00 USD}` against
-        // `-600.00 USD` yields a bare `2 HOOL`, and gains a `.00` only once
-        // some other posting establishes a HOOL scale.
-        let Some(quotient) = residual.checked_div(multiplier) else {
+        // Solve the weight equation exactly, retaining recurring quotients.
+        let Some(quotient) = residual.checked_div(multiplier.clone()) else {
             return Err(InterpolationError::Unrepresentable {
                 currency: weight_currency,
             });
         };
-        let interpolated = round_interpolated_bounded(
-            quotient,
-            tolerances.grid(&units_currency),
-            tolerances.bound(&units_currency),
-        );
+        let interpolated = -&quotient;
         if quotient.is_zero() {
             zero_residual_fills.insert(idx);
         }
 
         rollback.touch(transaction, idx);
         transaction.postings[idx].units = Some(IncompleteAmount::Complete(Amount::new(
-            interpolated,
+            interpolated.clone(),
             &units_currency,
         )));
         filled_indices.push(idx);
 
         // Fold back the WEIGHT the posting now contributes — the solved number
         // scaled back up, not the number itself.
-        let Some(weight) = interpolated.checked_mul(multiplier) else {
-            return Err(InterpolationError::Unrepresentable {
-                currency: weight_currency,
-            });
-        };
-        *residuals.slot(&weight_currency) += weight;
+        *residuals.slot(&weight_currency) += interpolated * multiplier;
     }
 
     // A lone elided posting left with no residual and no currency to fill
@@ -2438,10 +1869,10 @@ fn interpolate_inner(
     // Each one absorbs one or more currencies' residuals
     if !unassigned_missing.is_empty() {
         // Get currencies with non-zero residuals
-        let non_zero_residuals: Vec<(Currency, Decimal)> = residuals
+        let non_zero_residuals: Vec<(Currency, Number)> = residuals
             .iter()
             .filter(|&(_, v)| !v.is_zero())
-            .map(|(k, v)| (k.clone(), *v))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
         // Special case: single missing posting with multiple currencies
@@ -2456,17 +1887,13 @@ fn interpolate_inner(
 
             // Fill the first currency into the original posting
             let (first_currency, first_residual) = &non_zero_residuals[0];
-            let interpolated = round_interpolated_bounded(
-                *first_residual,
-                tolerances.grid(first_currency),
-                tolerances.bound(first_currency),
-            );
+            let interpolated = -first_residual;
             if first_residual.is_zero() {
                 zero_residual_fills.insert(idx);
             }
             rollback.touch(transaction, idx);
             transaction.postings[idx].units = Some(IncompleteAmount::Complete(Amount::new(
-                interpolated,
+                interpolated.clone(),
                 first_currency,
             )));
             filled_indices.push(idx);
@@ -2475,16 +1902,12 @@ fn interpolate_inner(
             // Add new postings for remaining currencies
             for (currency, residual) in non_zero_residuals.iter().skip(1) {
                 let mut new_posting = original_posting.clone();
-                let interpolated = round_interpolated_bounded(
-                    *residual,
-                    tolerances.grid(currency),
-                    tolerances.bound(currency),
-                );
+                let interpolated = -residual;
                 if residual.is_zero() {
                     zero_residual_fills.insert(transaction.postings.len());
                 }
                 new_posting.units = Some(IncompleteAmount::Complete(Amount::new(
-                    interpolated,
+                    interpolated.clone(),
                     currency,
                 )));
                 rollback.note_push(transaction);
@@ -2509,17 +1932,13 @@ fn interpolate_inner(
             for (i, idx) in unassigned_missing.iter().enumerate() {
                 if i < non_zero_residuals.len() {
                     let (currency, residual) = &non_zero_residuals[i];
-                    let interpolated = round_interpolated_bounded(
-                        *residual,
-                        tolerances.grid(currency),
-                        tolerances.bound(currency),
-                    );
+                    let interpolated = -residual;
                     if residual.is_zero() {
                         zero_residual_fills.insert(*idx);
                     }
                     rollback.touch(transaction, *idx);
                     transaction.postings[*idx].units = Some(IncompleteAmount::Complete(
-                        Amount::new(interpolated, currency),
+                        Amount::new(interpolated.clone(), currency),
                     ));
                     filled_indices.push(*idx);
                     *residuals.slot(currency) += interpolated;
@@ -2633,12 +2052,8 @@ fn interpolate_inner(
         })
         .collect();
 
-    // The balance check's fast tier, found on the way (`Rollback::residual_zero`).
-    // `unrepresentable` must be empty: its currencies were dropped from
-    // `residuals` above, so an all-zero `residuals` says nothing about them.
-    rollback.residual_zero = rollback.is_pristine()
-        && unrepresentable.is_empty()
-        && residuals.iter().all(|(_, r)| r.is_zero());
+    // Reuse the exact sum only if the postings have not changed.
+    rollback.residual_zero = rollback.is_pristine() && residuals.iter().all(|(_, r)| r.is_zero());
 
     // Return the residuals we've been tracking incrementally
     // (no need to recalculate - we've updated residuals as we filled amounts)
@@ -2675,7 +2090,7 @@ fn complete_price_currencies_from_cost(
         else {
             continue;
         };
-        let number = *number;
+        let number = number.clone();
         // `None` without a cost spec, so a cost-less posting is never touched.
         let Some(currency) = crate::cost_currency_of(posting, || inferred_cost_currency.cloned())
         else {
@@ -2691,7 +2106,7 @@ fn complete_price_currencies_from_cost(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{NaiveDate, Posting};
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
@@ -2858,14 +2273,10 @@ mod tests {
         );
 
         // Verify the transaction balances
-        let residual = result
-            .residuals
-            .get("USD")
-            .copied()
-            .unwrap_or(Decimal::ZERO);
+        let residual = result.residuals.get("USD").cloned().unwrap_or(Number::ZERO);
         assert!(
-            residual.abs() < dec!(0.01),
-            "USD residual should be ~0, got {residual}"
+            residual.is_zero(),
+            "USD residual must be zero, got {residual}"
         );
         // There should be NO HOOL residual
         assert!(
@@ -2904,11 +2315,9 @@ mod tests {
         let result = interpolate(&txn).expect("interpolation should succeed");
 
         // The independent residual engine (sharing cost_weight) sees balance.
-        for (currency, value) in
-            crate::calculate_residual(&result.transaction).expect("fixture fits in Decimal")
-        {
+        for (currency, value) in crate::calculate_residual(&result.transaction) {
             assert!(
-                value.abs() < dec!(0.0001),
+                value.is_zero(),
                 "interpolated result not balanced per calculate_residual: {value} {currency}"
             );
         }
@@ -3044,12 +2453,8 @@ mod tests {
         assert!(result.filled_indices.is_empty());
 
         // Transaction should balance
-        let residual = result
-            .residuals
-            .get("USD")
-            .copied()
-            .unwrap_or(Decimal::ZERO);
-        assert!(residual.abs() < dec!(0.01));
+        let residual = result.residuals.get("USD").cloned().unwrap_or(Number::ZERO);
+        assert!(residual.is_zero());
     }
 
     #[test]
@@ -3118,8 +2523,8 @@ mod tests {
         // Check that all residuals are zero
         for (currency, residual) in &result.residuals {
             assert!(
-                residual.abs() < dec!(0.01),
-                "{currency} residual should be ~0, got {residual}"
+                residual.is_zero(),
+                "{currency} residual must be zero, got {residual}"
             );
         }
 
@@ -3141,62 +2546,25 @@ mod tests {
         assert!(found_usd, "should have 431.92 USD posting");
     }
 
-    /// A failure after a write must leave the transaction as the author wrote
-    /// it.
-    ///
-    /// This is the invariant `Rollback` exists for, and it is not hypothetical:
-    /// the number-only branch writes `units` and only then folds the value
-    /// into the residual, so an overflow there fails with a posting already
-    /// filled. A failed transaction is not discarded — `run_booking` sets it
-    /// aside and `finalize` merges it back into `Ledger.directives` — so
-    /// leaving the fill in place would show the user an amount nobody wrote.
-    ///
-    /// Before this was in-place the property came free from interpolating a
-    /// clone and dropping it. Now it has to be maintained, so it is asserted.
     #[test]
-    fn a_failure_after_a_write_leaves_the_transaction_untouched() {
+    fn a_wide_residual_survives_currency_inference() {
         use rustledger_core::IncompleteAmount;
 
-        // MAX + 1 overflows, and the second posting's units are written
-        // before the addition that discovers it.
+        // MAX + 1 promotes after inferring the posting currency.
         let mut txn = Transaction::new(date(2024, 1, 15), "overflow")
-            .with_synthesized_posting(Posting::new("Assets:A", Amount::new(Decimal::MAX, "USD")))
+            .with_synthesized_posting(Posting::new("Assets:A", Amount::new(Number::MAX, "USD")))
             .with_synthesized_posting(Posting {
                 units: Some(IncompleteAmount::NumberOnly(dec!(1))),
                 ..Posting::auto("Assets:B")
             });
-        let before = txn.clone();
 
-        let tolerances: std::collections::HashMap<Currency, Decimal> =
-            std::collections::HashMap::new();
-        let err =
-            interpolate_in_place(&mut txn, &tolerances).expect_err("MAX + 1 must not interpolate");
-
-        assert!(
-            matches!(err, InterpolationError::Unrepresentable { .. }),
-            "expected the overflow to be reported, got {err:?}"
-        );
-        assert_eq!(
-            txn, before,
-            "a transaction that failed to interpolate must read exactly as it \
-             was passed in - it is merged back into the ledger and shown"
-        );
+        let (indices, residuals) = interpolate_in_place(&mut txn).unwrap();
+        assert_eq!(indices, vec![1]);
+        assert_eq!(residuals["USD"], Number::MAX + 1);
     }
 
-    /// A failure on the SECOND inferred cost must not erase the first one.
-    ///
-    /// The inferred-cost write took the existing spec out of the posting and
-    /// only then asked `Rollback` to snapshot it, so the snapshot recorded a
-    /// posting with no cost and `restore` handed back `10 SHARES` where the
-    /// author wrote `10 SHARES {EUR}`. Failed transactions are merged back
-    /// into the ledger and displayed, so the user saw a cost they never
-    /// removed silently vanish.
-    ///
-    /// This is the same invariant as
-    /// `a_failure_after_a_write_leaves_the_transaction_untouched`, on the
-    /// path that test does not reach.
     #[test]
-    fn a_failed_second_inference_does_not_erase_the_first_postings_cost() {
+    fn both_inferred_costs_are_exact() {
         use rustledger_core::CostSpec;
 
         let mut txn = Transaction::new(date(2024, 1, 15), "second inference fails")
@@ -3206,66 +2574,51 @@ mod tests {
             )
             .with_synthesized_posting(Posting::new("Assets:CashE", Amount::new(dec!(-900), "EUR")))
             .with_synthesized_posting(
-                Posting::new("Assets:Bonds", Amount::new(Decimal::MAX, "BONDS"))
+                Posting::new("Assets:Bonds", Amount::new(Number::MAX, "BONDS"))
                     .with_cost(CostSpec::empty().with_currency("USD")),
             )
             .with_synthesized_posting(Posting::new(
                 "Assets:CashU",
                 Amount::new(dec!(-2.55), "USD"),
             ));
-        let before = txn.clone();
 
-        let tolerances: std::collections::HashMap<Currency, Decimal> =
-            std::collections::HashMap::new();
-        let err = interpolate_in_place(&mut txn, &tolerances)
-            .expect_err("the USD group's cost underflows and must be reported");
-        assert!(
-            matches!(err, InterpolationError::PerUnitCostUnderflow { .. }),
-            "expected the underflow to be reported, got {err:?}"
-        );
-        assert_eq!(
-            txn, before,
-            "a transaction that failed to interpolate must read exactly as it \
-             was passed in - the first posting's cost currency is not ours to \
-             drop"
-        );
+        interpolate_in_place(&mut txn).unwrap();
+        for (index, units, total) in [(0, dec!(10), dec!(900)), (2, Number::MAX, dec!(2.55))] {
+            let cost = txn.postings[index]
+                .cost
+                .as_ref()
+                .unwrap()
+                .number
+                .as_ref()
+                .unwrap()
+                .per_unit()
+                .unwrap();
+            assert_eq!(cost * units, total);
+        }
     }
 
-    /// A cost solved from a residual can UNDERFLOW, and a division that
-    /// succeeded does not prove its result is usable.
-    ///
-    /// `total / |units|` with `units` at `Decimal::MAX` gives a quotient
-    /// below `rust_decimal`'s 1e-28 minimum, so `checked_div` returns
-    /// `Some(0)` — no overflow to catch — and that per-unit no longer
-    /// reproduces the total: `0 * 7.9e28` is `0`, not `2.55`.
-    /// `BookedCost::new` debug-asserts exactly that invariant, so the engine
-    /// has to construct through `try_new` and report instead of asserting.
-    ///
-    /// Found by the widened booking fuzzer (#2340); the crash input is kept
-    /// at `fuzz/regressions/fuzz_booking/booked-cost-underflow-2344`.
     #[test]
-    fn an_inferred_cost_that_underflows_to_zero_is_reported_not_asserted() {
+    fn a_tiny_inferred_cost_reproduces_its_total() {
         use rustledger_core::CostSpec;
 
-        let txn = Transaction::new(date(2024, 1, 15), "underflowing inferred cost")
+        let txn = Transaction::new(date(2024, 1, 15), "tiny inferred cost")
             .with_synthesized_posting(
-                Posting::new("Assets:Shares", Amount::new(Decimal::MAX, "SHARES"))
+                Posting::new("Assets:Shares", Amount::new(Number::MAX, "SHARES"))
                     .with_cost(CostSpec::empty()),
             )
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-2.55), "USD")));
 
-        let err = interpolate(&txn)
-            .expect_err("a per-unit that cannot reproduce its total must not be booked");
-        // Named for its cause, not as an amount out of range (#2689).
-        assert!(
-            matches!(
-                err,
-                InterpolationError::PerUnitCostUnderflow { ref currency, total, units }
-                    if currency.as_str() == "USD" && total == dec!(2.55) && units == Decimal::MAX
-            ),
-            "expected the underflow to be reported, got {err:?}"
-        );
-        assert!(!err.to_string().contains("range"), "{err}");
+        let booked = interpolate(&txn).unwrap();
+        let cost = booked.transaction.postings[0]
+            .cost
+            .as_ref()
+            .unwrap()
+            .number
+            .as_ref()
+            .unwrap()
+            .per_unit()
+            .unwrap();
+        assert_eq!(cost * Number::MAX, dec!(2.55));
     }
 
     /// The elided posting absorbs currencies in the order the transaction
@@ -3325,8 +2678,8 @@ mod tests {
         // All residuals should be zero
         for (currency, residual) in &result.residuals {
             assert!(
-                residual.abs() < dec!(0.01),
-                "{currency} residual should be ~0, got {residual}"
+                residual.is_zero(),
+                "{currency} residual must be zero, got {residual}"
             );
         }
     }
@@ -3364,14 +2717,10 @@ mod tests {
         let result = interpolate(&txn).expect("interpolation should succeed");
 
         // Transaction should balance
-        let residual = result
-            .residuals
-            .get("USD")
-            .copied()
-            .unwrap_or(Decimal::ZERO);
+        let residual = result.residuals.get("USD").cloned().unwrap_or(Number::ZERO);
         assert!(
-            residual.abs() < dec!(0.01),
-            "USD residual should be ~0, got {residual}"
+            residual.is_zero(),
+            "USD residual must be zero, got {residual}"
         );
     }
 
@@ -3406,28 +2755,15 @@ mod tests {
         assert!(result.filled_indices.is_empty());
 
         // Should balance
-        let residual = result
-            .residuals
-            .get("USD")
-            .copied()
-            .unwrap_or(Decimal::ZERO);
+        let residual = result.residuals.get("USD").cloned().unwrap_or(Number::ZERO);
         assert!(
-            residual.abs() < dec!(0.01),
-            "USD residual should be ~0, got {residual}"
+            residual.is_zero(),
+            "USD residual must be zero, got {residual}"
         );
     }
 
-    // =========================================================================
-    // Interpolation rounding tests (issue #268)
-    // =========================================================================
-
-    /// Test that interpolated amounts are rounded to match the precision of other amounts.
-    /// This matches Python beancount's behavior where interpolated amounts use the same
-    /// quantum (decimal places) as other amounts in the same currency.
-    ///
-    /// Issue: <https://github.com/rustledger/rustledger/issues/268>
     #[test]
-    fn test_interpolate_rounds_to_quantum() {
+    fn test_interpolate_keeps_subcent_digits() {
         // From issue #268:
         // 2026-01-02 * "..."
         //   Assets:Cash
@@ -3435,8 +2771,6 @@ mod tests {
         //   Expenses:Abc                    -0.01 USD
         //
         // Cost: 12.3340 * 140.02 = 1727.006680 USD
-        // Python rounds Cash to -1727.00 (2 decimal places from -0.01 USD)
-        // Residual: 1727.006680 - 0.01 - 1727.00 = -0.003320 USD (within 0.005 tolerance)
         let txn = Transaction::new(date(2026, 1, 2), "Test")
             .with_synthesized_posting(Posting::auto("Assets:Cash"))
             .with_synthesized_posting(
@@ -3458,39 +2792,18 @@ mod tests {
         // Check that Cash was filled
         assert_eq!(result.filled_indices, vec![0]);
 
-        // The interpolated amount should be rounded to 2 decimal places
         // (matching the -0.01 USD in Expenses:Abc)
         let filled = &result.transaction.postings[0];
         let amount = get_amount(filled).expect("should have amount");
         assert_eq!(amount.currency, "USD");
-        assert_eq!(
-            amount.number,
-            dec!(-1727.00),
-            "should be -1727.00 USD (rounded to 2 decimal places)"
-        );
+        assert_eq!(amount.number, dec!(-1726.996680));
 
-        // The residual should be non-zero but small (within tolerance)
-        let residual = result
-            .residuals
-            .get("USD")
-            .copied()
-            .unwrap_or(Decimal::ZERO);
-        assert_eq!(
-            residual,
-            dec!(-0.003320),
-            "residual should be -0.003320 USD"
-        );
+        let residual = result.residuals.get("USD").cloned().unwrap_or(Number::ZERO);
+        assert_eq!(residual, Number::ZERO);
     }
 
-    /// #2034: the residual beancount absorbs and we used to keep.
-    ///
-    /// A `-0.04241 UNIT {39.37 USD}` disposal weighs `-1.6696817 USD` against
-    /// a `1.67 USD` fee, leaving `0.0003183`. The old carve-out fired exactly
-    /// here — `round_dp(2)` gives zero, so it kept full precision and wrote
-    /// `-0.0003183` into the capital-gains account. Beancount quantizes to
-    /// `-0.00` and lets the 0.0003183 sit inside USD's 0.005 tolerance.
     #[test]
-    fn interpolate_absorbs_capital_gains_rounding_residual() {
+    fn interpolate_preserves_the_full_gain() {
         let txn = Transaction::new(date(2013, 9, 5), "TRANSFER - MATCH - Investment Expense")
             .with_synthesized_posting(Posting::new(
                 "Assets:Vanguard",
@@ -3514,212 +2827,15 @@ mod tests {
             .find(|p| p.account.as_str().contains("CapitalGains"))
             .and_then(|p| get_amount(p))
             .expect("the gains posting survives; only zero RESIDUALS are pruned");
-        assert_eq!(gains.number, dec!(0));
+        assert_eq!(gains.number, dec!(-0.0003183));
         assert_eq!(gains.currency, Currency::from("USD"));
 
-        let residual = r.residuals.get("USD").copied().unwrap_or(Decimal::ZERO);
-        assert_eq!(residual, dec!(0.0003183));
-        assert!(
-            residual.abs() <= dec!(0.005),
-            "must stay inside USD's tolerance or the validator would raise E3001"
-        );
-    }
-
-    /// A zero tolerance must disable quantization, not mean "round to 0 dp".
-    ///
-    /// Beancount guards with a truthiness test (`if tolerance:`), so a
-    /// tolerance of exactly zero skips `quantize` entirely. Porting that as
-    /// `if let Some(t)` instead would compute `(0 * 2).normalize() == 0`,
-    /// read its exponent as 0, and `round_dp(0)` the fill — reviving #274's
-    /// "0.049 becomes 0" on any ledger that sets the multiplier to zero.
-    #[test]
-    fn zero_tolerance_skips_quantization() {
-        assert_eq!(
-            round_interpolated(dec!(-0.049), Some(Decimal::ZERO)),
-            dec!(0.049),
-            "a zero tolerance must pass the value through untouched"
-        );
-        assert_eq!(
-            round_interpolated(dec!(-0.049), None),
-            dec!(0.049),
-            "an absent tolerance behaves the same way"
-        );
-        // Sanity: a real tolerance at this scale does quantize.
-        assert_eq!(
-            round_interpolated(dec!(-0.049), Some(dec!(0.005))),
-            dec!(0.05)
-        );
-    }
-
-    /// The invariant the whole rule exists to guarantee: quantizing a solved
-    /// number never pushes the leftover residual past the tolerance the
-    /// balance validator will measure it against.
-    ///
-    /// `quantize` rounds to the EXPONENT of `2t`, and for a normalized
-    /// `d = D x 10^e` with integer `D >= 1` we have `10^e <= d`, so the
-    /// half-ulp is `1/2 x 10^e <= 1/2 x 2t = t`. That bound is what makes
-    /// beancount's literal `2` safe at every `tolerance_multiplier` — and it
-    /// is the reason the alternative reading of blais's TODO (use
-    /// `1 / tolerance_multiplier`, reconstructing the raw quantum `q` whose
-    /// half-ulp is `q/2` against a tolerance of only `q x multiplier`) is
-    /// NOT adopted: it breaks this for every multiplier below 0.5.
-    ///
-    /// The sweep has to straddle the grid. An earlier version probed only
-    /// residuals far below it, where everything rounds to zero and the
-    /// leftover is trivially small — it survived a mutation that rounded a
-    /// full decimal position too coarse. The step below is finer than the
-    /// tightest grid in play (0.0001) and the range spans several multiples
-    /// of the widest (0.01), so exact midpoints are sampled.
-    /// `option "inferred_tolerance_default"` must actually reach the
-    /// interpolated value.
-    ///
-    /// It parsed, threaded into `TolerancePolicy`, reached
-    /// `transaction_tolerances` (which returns `{USD: 0.01}` here) and passed
-    /// every guard in `round_interpolated` — and then changed nothing,
-    /// because `quantize_to_exponent` used `round_dp`, which rounds DOWN to
-    /// at most `dp` places and never pads up. `(-100).round_dp(2)` is `-100`.
-    /// So the whole option was silently inert end to end.
-    ///
-    /// beancount 3.2.3 on this ledger fills `-100.00`; without the option it
-    /// fills `-100`, and both tools agree in that case. Asserts on
-    /// `to_string()` because `Decimal`'s `==` cannot see the scale that is
-    /// the entire subject.
-    #[test]
-    fn an_inferred_tolerance_default_quantizes_the_interpolated_amount() {
-        let txn = Transaction::new(rustledger_core::naive_date(2018, 1, 1).unwrap(), "t")
-            .with_flag('*')
-            .with_synthesized_posting(Posting::new("Assets:A", Amount::new(dec!(100), "USD")))
-            .with_synthesized_posting(Posting::auto("Equity:O"));
-
-        let fill = |policy: &crate::TolerancePolicy| {
-            let result = crate::interpolate_with_tolerances(&txn, &policy.options())
-                .expect("fixture interpolates");
-            result
-                .transaction
-                .postings
-                .iter()
-                .find(|p| p.value.account == "Equity:O")
-                .and_then(|p| p.value.amount())
-                .expect("the elided posting is filled")
-                .number
-                .to_string()
-        };
-
-        let mut with_default = crate::TolerancePolicy::default();
-        with_default.defaults.insert("USD".to_string(), dec!(0.01));
-        assert_eq!(
-            fill(&with_default),
-            "-100.00",
-            "the option must land the fill on the 0.01 grid",
-        );
-
-        // Without it, no tolerance applies to a scale-0 amount and the fill
-        // keeps its natural scale — bean-query agrees here too.
-        assert_eq!(fill(&crate::TolerancePolicy::default()), "-100");
-    }
-
-    /// A residual that rounds ONTO zero keeps its sign, as Python does.
-    ///
-    /// The grid lands `-0.004` on zero, and `round_dp` drops the sign there —
-    /// so a hand-rolled `round_dp` + `rescale` filled `0.00` where beancount
-    /// fills `-0.00`. Verified against beancount 3.2.3 on the same ledger.
-    /// Quantized-to-zero fills are deliberately kept (the prune below only
-    /// removes EXACTLY-zero residuals), so this is visible output, not an
-    /// internal detail. Copilot's catch on #2052 — and the reason this path
-    /// calls `rustledger_core::round_dp_python` rather than re-deriving it.
-    #[test]
-    fn a_residual_rounding_onto_zero_keeps_its_sign() {
-        let txn = Transaction::new(rustledger_core::naive_date(2018, 1, 1).unwrap(), "t")
-            .with_flag('*')
-            .with_synthesized_posting(Posting::new("Assets:A", Amount::new(dec!(100.004), "USD")))
-            .with_synthesized_posting(Posting::new("Assets:B", Amount::new(dec!(-100.000), "USD")))
-            .with_synthesized_posting(Posting::auto("Equity:O"));
-
-        let mut policy = crate::TolerancePolicy::default();
-        policy.defaults.insert("USD".to_string(), dec!(0.01));
-        let result =
-            crate::interpolate_with_tolerances(&txn, &policy.options()).expect("interpolates");
-
-        let filled = result
-            .transaction
-            .postings
-            .iter()
-            .find(|p| p.value.account == "Equity:O")
-            .and_then(|p| p.value.amount())
-            .expect("the elided posting is filled")
-            .number;
-
-        assert_eq!(
-            filled.to_string(),
-            "-0.00",
-            "a negative residual that rounds onto zero must keep its sign",
-        );
+        let residual = r.residuals.get("USD").cloned().unwrap_or(Number::ZERO);
+        assert_eq!(residual, Number::ZERO);
     }
 
     #[test]
-    fn rounding_error_never_exceeds_tolerance() {
-        let quantum = dec!(0.01);
-        for multiplier in [dec!(0.5), dec!(0.3), dec!(0.1), dec!(0.05), dec!(0.01)] {
-            let tolerance = quantum * multiplier;
-            for step in 0..=500_i64 {
-                let residual = Decimal::new(step, 4);
-                let filled = round_interpolated(residual, Some(tolerance));
-                let leftover = residual + filled;
-                assert!(
-                    leftover.abs() <= tolerance,
-                    "multiplier {multiplier}: residual {residual} -> fill {filled} \
-                     leaves {leftover}, past tolerance {tolerance}"
-                );
-            }
-        }
-    }
-
-    /// A quantum with 5+ significant digits is not "user specified", so
-    /// beancount declines to quantize against it. Mirrors
-    /// `is_tolerance_user_specified`.
-    #[test]
-    fn machine_derived_quantum_skips_quantization() {
-        // 2 * 0.000061725 = 0.00012345 -> five digits -> no quantization.
-        let tolerance = dec!(0.000061725);
-        assert_eq!(
-            round_interpolated(dec!(-0.123456789), Some(tolerance)),
-            dec!(0.123456789)
-        );
-    }
-
-    /// `normalized_parts` reproduces Python's `Decimal.normalize()`, including
-    /// the positive exponent `rust_decimal` cannot represent.
-    #[test]
-    fn normalized_parts_matches_python_normalize() {
-        // Python: Decimal('0.01').normalize() -> 0.01, digits (1,), exp -2
-        assert_eq!(normalized_parts(dec!(0.01)), (1, -2));
-        // Decimal('0.006').normalize() -> 0.006, digits (6,), exp -3
-        assert_eq!(normalized_parts(dec!(0.006)), (1, -3));
-        // Decimal('0.0002469').normalize() -> digits (2,4,6,9), exp -7
-        assert_eq!(normalized_parts(dec!(0.0002469)), (4, -7));
-        // Decimal('1').normalize() -> 1, digits (1,), exp 0
-        assert_eq!(normalized_parts(dec!(1)), (1, 0));
-        // Decimal('10000').normalize() -> 1E+4, digits (1,), exp 4.
-        // rust_decimal keeps this as mantissa 10000 / scale 0, so the
-        // trailing-zero stripping is what recovers Python's answer.
-        assert_eq!(normalized_parts(dec!(10000)), (1, 4));
-        assert_eq!(normalized_parts(Decimal::ZERO), (1, 0));
-    }
-
-    /// Mixed scales in one currency round to the COARSEST, not the finest.
-    ///
-    /// This test used to assert the reverse — that `0.1 USD` (scale 1) and
-    /// `0.001 USD` (scale 3) interpolate at scale 3, giving `-0.101`. That
-    /// was a divergence. Beancount's tolerance is the MAX over each posting's
-    /// `quantum x multiplier`, so the coarse `0.1` leg sets USD's tolerance
-    /// to 0.05 and the rounding grid to 0.1; beancount 3.2.3 fills
-    /// `Assets:Cash` with `-0.1 USD` on this exact ledger, 0 errors.
-    ///
-    /// Taking the finest scale is the strictly worse choice: it preserves
-    /// digits the transaction never claimed and, in #2034's shape, preserved
-    /// a residual beancount had already absorbed.
-    #[test]
-    fn test_interpolate_rounds_to_coarsest_tolerance() {
+    fn test_interpolate_preserves_the_full_residual() {
         let txn = Transaction::new(date(2024, 1, 15), "Test")
             .with_synthesized_posting(Posting::new("Expenses:A", Amount::new(dec!(0.1), "USD")))
             .with_synthesized_posting(Posting::new("Expenses:B", Amount::new(dec!(0.001), "USD")))
@@ -3730,18 +2846,10 @@ mod tests {
         let filled = &result.transaction.postings[2];
         let amount = get_amount(filled).expect("should have amount");
 
-        assert_eq!(amount.number, dec!(-0.1), "coarsest grid (0.1), not 0.001");
-        assert_eq!(amount.number.scale(), 1);
+        assert_eq!(amount.number, dec!(-0.101));
 
-        // The 0.001 left behind is inside the 0.05 tolerance, so the balance
-        // validator accepts it — which is what makes the coarse rounding safe.
-        let residual = result
-            .residuals
-            .get("USD")
-            .copied()
-            .unwrap_or(Decimal::ZERO);
-        assert_eq!(residual, dec!(0.001));
-        assert!(residual.abs() <= dec!(0.05));
+        let residual = result.residuals.get("USD").cloned().unwrap_or(Number::ZERO);
+        assert_eq!(residual, Number::ZERO);
     }
 
     /// Test that cost spec scale is used when other postings have lower scale.
@@ -3798,11 +2906,7 @@ mod tests {
         );
 
         // Transaction should balance (no residual)
-        let residual = result
-            .residuals
-            .get("CAD")
-            .copied()
-            .unwrap_or(Decimal::ZERO);
+        let residual = result.residuals.get("CAD").cloned().unwrap_or(Number::ZERO);
         assert!(
             residual.is_zero(),
             "CAD residual should be 0, got {residual}"
@@ -4042,15 +3146,7 @@ mod tests {
     /// left with an empty cost basis. `1000 USD {}` + `-900 EUR` → the lot
     /// is booked at 0.9 EUR/unit.
     ///
-    /// Also pins the quotient's SCALE. `rust_decimal` picks a non-minimal
-    /// scale for an exact quotient — `900 / 1000` is `0.90`, not `0.9` —
-    /// where Python's decimal reduces an exact result, so bean-query reports
-    /// `cost_number` as `0.9`. The extra zero claims a significant digit the
-    /// quotient does not have, and it is written into the posting.
-    ///
-    /// The scale assertion is load-bearing: `Decimal`'s `PartialEq` ignores
-    /// scale, so this test read `dec!(0.90)` and passed either way. A value
-    /// comparison alone cannot see this regression.
+    /// Check the scale separately because numeric equality ignores trailing zeros.
     #[test]
     fn test_interpolate_augmenting_empty_cost_inferred_from_residual() {
         use rustledger_core::{CostNumber, CostSpec};
@@ -4068,7 +3164,7 @@ mod tests {
             .as_ref()
             .expect("cost spec should be present");
         assert_eq!(cost.currency.as_deref(), Some("EUR"));
-        match cost.number {
+        match cost.number.clone() {
             Some(CostNumber::PerUnitFromTotal(b)) => {
                 assert_eq!(b.per_unit, dec!(0.9), "per-unit cost");
                 assert_eq!(
@@ -4086,12 +3182,8 @@ mod tests {
         }
         // Cost currency now balances.
         assert_eq!(
-            result
-                .residuals
-                .get("EUR")
-                .copied()
-                .unwrap_or(Decimal::ZERO),
-            Decimal::ZERO
+            result.residuals.get("EUR").cloned().unwrap_or(Number::ZERO),
+            Number::ZERO
         );
     }
 
@@ -4128,17 +3220,7 @@ mod tests {
         );
     }
 
-    /// Issue #1107: an interpolated residual must not inherit the high
-    /// scale of a derived per-unit cost (which can be 26+ digits from
-    /// `total / units` division). Python beancount quantizes the
-    /// residual to currency precision derived from explicit posting
-    /// units, not cost spec scales.
-    ///
-    /// Repro: a sell with explicit high-precision per-unit cost. Pre-fix,
-    /// the cost scale (5) merged into `max_scale_by_currency[USD]`,
-    /// rounding the residual to 5dp (`-36.72498`). Post-fix, only the
-    /// `336.73 USD` cash side contributes to USD precision (scale=2), so
-    /// the residual is `-36.72` (matches bean-query exactly).
+    /// Cash stated to cents cannot reduce the precision of the cost product.
     #[test]
     fn test_interpolate_residual_ignores_cost_spec_scale() {
         use rustledger_core::CostSpec;
@@ -4177,32 +3259,10 @@ mod tests {
             "USD",
             "residual currency should be USD"
         );
-        assert_eq!(
-            amount.number.scale(),
-            2,
-            "residual scale must be 2 (USD precision from `336.73 USD`), \
-             not 5 (from cost spec). Pre-fix this was 5. (#1107)"
-        );
-        assert_eq!(
-            amount.number,
-            dec!(-36.72),
-            "residual value should match bean-query exactly (#1107). \
-             Was -36.72498 before fix."
-        );
+        assert_eq!(amount.number, dec!(1.763) * dec!(170.16734) - dec!(336.73));
     }
 
-    /// End-to-end #1107 repro through the booking pass — this is the
-    /// path that actually surfaces in real ledgers, where the booking
-    /// engine derives a 26+ digit per-unit cost from `{{total}} / units`
-    /// (or lot-matches a `{}` sell against such a derived cost) and
-    /// previously propagated that scale into the interpolated residual.
-    ///
-    /// Concretely models the healthequity fixture pattern: buy with
-    /// `{{total}}` total cost, sell with `{}` lot-match. After booking,
-    /// the sell's filled `CostSpec` carries the high-scale `per_unit` from
-    /// the division — and interpolation must STILL round the missing
-    /// Income residual to USD's 2dp (no posting-unit-scale cost-scale
-    /// contamination).
+    /// A derived fractional cost must survive booking and interpolation.
     #[test]
     fn test_interpolate_residual_after_booking_total_cost_division() {
         use crate::book::BookingEngine;
@@ -4245,7 +3305,7 @@ mod tests {
             .with_synthesized_posting(Posting::auto("Income:Capital-Gains"));
 
         let mut engine = BookingEngine::new();
-        engine.apply(&buy).expect("fixture fits in Decimal");
+        engine.apply(&buy).expect("fixture fits in Number");
 
         // book_and_interpolate handles the empty `{}` lot match AND
         // runs interpolation on the booked transaction. The Income
@@ -4396,29 +3456,15 @@ mod tests {
             .with_synthesized_posting(Posting::auto("Assets:Cash"));
         let r = interpolate(&txn).expect("interpolation should succeed");
         assert_eq!(
-            r.residuals.get("USD").copied(),
+            r.residuals.get("USD").cloned(),
             Some(dec!(0)),
             "residual must be exactly zero after the elided leg is filled"
         );
     }
 
     #[test]
-    fn interpolate_quantizes_subcent_residual_to_tolerance() {
-        // Explicit USD legs net to zero; a 0.001 USD per-unit price
-        // contribution leaves a sub-cent residual.
-        //
-        // This test used to assert the opposite — that the -0.001 fill kept
-        // full precision — on the reasoning that rounding it to 0.00 "would
-        // silently leave the txn unbalanced". That premise was wrong under
-        // beancount's tolerance model, and asserting it pinned a divergence:
-        // the two `1.00 USD` legs give USD a tolerance of 0.005, and a 0.001
-        // leftover is comfortably inside it. Beancount 3.2.3 on the same
-        // ledger fills `Assets:Cash` with `-0.00 USD` and reports 0 errors.
-        //
-        // We agree with beancount on both halves: the fill is 0.00 rather
-        // than -0.001, and the posting SURVIVES. Only a fill whose residual
-        // was already zero is pruned; this one merely quantized to zero, so
-        // it is kept, exactly as beancount keeps its `-0.00 USD`.
+    fn interpolate_fills_the_subcent_residual() {
+        // A sub-cent residual must be posted in full.
         let txn = Transaction::new(date(2024, 1, 1), "subcent")
             .with_synthesized_posting(Posting::new("Assets:A", Amount::new(dec!(1.00), "USD")))
             .with_synthesized_posting(Posting::new("Assets:B", Amount::new(dec!(-1.00), "USD")))
@@ -4435,29 +3481,11 @@ mod tests {
             .iter()
             .filter_map(|&i| get_amount(&r.transaction.postings[i]))
             .find(|a| a.currency == "USD")
-            .expect("a USD fill, quantized to zero but kept");
-        assert_eq!(
-            usd_fill.number,
-            dec!(0),
-            "quantized to zero rather than keeping -0.001"
-        );
+            .expect("exact USD fill");
+        assert_eq!(usd_fill.number, dec!(-0.001));
 
-        let residual = r.residuals.get("USD").copied().unwrap_or(Decimal::ZERO);
-        assert_eq!(residual, dec!(0.001), "the un-absorbed sub-cent remainder");
-
-        // The point of the whole rule: whatever is left over is inside the
-        // tolerance the balance validator will measure it against.
-        let policy = crate::TolerancePolicy::default();
-        let tolerance = crate::transaction_tolerances(&txn, &policy.options())
-            .get(&Currency::from("USD"))
-            .copied()
-            .expect("USD has a tolerance");
-        assert_eq!(tolerance, dec!(0.005));
-        assert!(
-            residual.abs() <= tolerance,
-            "rounding must never push the residual past the tolerance: \
-             {residual} vs {tolerance}"
-        );
+        let residual = r.residuals.get("USD").cloned().unwrap_or(Number::ZERO);
+        assert_eq!(residual, Number::ZERO);
     }
 
     #[test]
@@ -4474,7 +3502,7 @@ mod tests {
         let r = interpolate(&txn).expect("interpolation should succeed");
         let cash = get_amount(&r.transaction.postings[1]).expect("filled");
         assert_eq!(cash.number, dec!(-100));
-        assert_eq!(r.residuals.get("USD").copied(), Some(dec!(0)));
+        assert_eq!(r.residuals.get("USD").cloned(), Some(dec!(0)));
     }
 
     /// A transaction whose only posting is elided has nothing for it to
@@ -4547,7 +3575,7 @@ mod tests {
         }
     }
 
-    fn per_unit_cost(value: Decimal, currency: &str) -> CostSpec {
+    fn per_unit_cost(value: Number, currency: &str) -> CostSpec {
         CostSpec::empty()
             .with_number(CostNumber::PerUnit { value })
             .with_currency(currency)
@@ -4577,8 +3605,8 @@ mod tests {
             "denominated in the posting's own commodity, NOT the cost currency"
         );
         assert_eq!(
-            result.residuals.get("USD").copied(),
-            Some(Decimal::ZERO),
+            result.residuals.get("USD").cloned(),
+            Some(Number::ZERO),
             "the solved units must weigh 600.00 USD and cancel the cash leg"
         );
     }
@@ -4598,9 +3626,12 @@ mod tests {
             let txn = Transaction::new(date(2010, 5, 28), "Buy")
                 .with_synthesized_posting(
                     units_currency_only("Assets:Stock", "HOOL")
-                        .with_cost(per_unit_cost(per_unit, "USD")),
+                        .with_cost(per_unit_cost(per_unit.clone(), "USD")),
                 )
-                .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(cash, "USD")));
+                .with_synthesized_posting(Posting::new(
+                    "Assets:Cash",
+                    Amount::new(cash.clone(), "USD"),
+                ));
 
             let result = interpolate(&txn).expect("solvable");
             let solved = get_amount(&result.transaction.postings[0]).expect("filled");
@@ -4610,9 +3641,10 @@ mod tests {
                 .and_then(|c| c.number.as_ref())
                 .expect("cost number");
 
-            let weight = crate::cost_number_weight(solved.number, cost).expect("in range");
+            let weight = crate::cost_number_weight(solved.number.clone(), cost);
             assert_eq!(
-                weight, -cash,
+                weight,
+                -cash.clone(),
                 "canonical weight of the solved units must cancel the cash leg \
                  (per_unit={per_unit}, cash={cash})"
             );
@@ -4636,7 +3668,7 @@ mod tests {
         let filled = get_amount(&result.transaction.postings[0]).expect("filled");
         assert_eq!(filled.number, dec!(2));
         assert_eq!(filled.currency, "HOOL");
-        assert_eq!(result.residuals.get("USD").copied(), Some(Decimal::ZERO));
+        assert_eq!(result.residuals.get("USD").cloned(), Some(Number::ZERO));
     }
 
     /// The quotient is quantized against the UNITS currency's observed scale,
@@ -4669,12 +3701,12 @@ mod tests {
         assert_eq!(filled.number, dec!(2), "600.00 / 300.00, written in HOOL");
         assert_eq!(filled.currency, "HOOL");
         assert_eq!(
-            result.residuals.get("USD").copied(),
-            Some(Decimal::ZERO),
+            result.residuals.get("USD").cloned(),
+            Some(Number::ZERO),
             "USD still cancels"
         );
         assert_eq!(
-            result.residuals.get("HOOL").copied(),
+            result.residuals.get("HOOL").cloned(),
             Some(dec!(5.00)),
             "the cost-carrying posting must NOT absorb the HOOL residual: it \
              weighs in USD only. Before #1911 it solved to -5.00 HOOL here — \
@@ -4705,7 +3737,7 @@ mod tests {
              and is pruned by the zero-prune step — beancount drops it too"
         );
         assert_eq!(
-            result.residuals.get("HOOL").copied(),
+            result.residuals.get("HOOL").cloned(),
             Some(dec!(10.00)),
             "the 10.00 HOOL imbalance survives to be reported"
         );
@@ -4927,12 +3959,12 @@ mod tests {
         assert_eq!(seen.len(), 2, "grouping must see two distinct groups");
         let result = interpolate(&disjoint).expect("disjoint groups interpolate cleanly");
         assert_eq!(
-            get_amount(&result.transaction.postings[0]).map(|a| a.number),
+            get_amount(&result.transaction.postings[0]).map(|a| a.number.clone()),
             Some(dec!(2)),
             "600.00 / 300.00"
         );
         assert_eq!(
-            get_amount(&result.transaction.postings[1]).map(|a| a.number),
+            get_amount(&result.transaction.postings[1]).map(|a| a.number.clone()),
             Some(dec!(50.00))
         );
     }
@@ -4940,18 +3972,18 @@ mod tests {
     // ---- #1915: a bare price sigil (`@` / `@@`) is a request to COMPUTE the
     // price, not an absent price ----
 
-    fn bare_unit_price(account: &str, number: Decimal, currency: &str) -> Posting {
+    fn bare_unit_price(account: &str, number: Number, currency: &str) -> Posting {
         Posting::new(account, Amount::new(number, currency))
             .with_price(rustledger_core::PriceAnnotation::unit_empty())
     }
 
-    fn solved_price(posting: &Posting) -> Option<(Decimal, Currency, rustledger_core::PriceKind)> {
+    fn solved_price(posting: &Posting) -> Option<(Number, Currency, rustledger_core::PriceKind)> {
         let price = posting.price.as_deref()?;
         let amount = price
             .amount
             .as_ref()
             .and_then(IncompleteAmount::as_amount)?;
-        Some((amount.number, amount.currency.clone(), price.kind))
+        Some((amount.number.clone(), amount.currency.clone(), price.kind))
     }
 
     /// `100.00 USD @` against `-50.00 EUR` has exactly one answer: 0.5 EUR.
@@ -4972,8 +4004,8 @@ mod tests {
             "stays a per-unit `@`"
         );
         assert_eq!(
-            result.residuals.get("EUR").copied(),
-            Some(Decimal::ZERO),
+            result.residuals.get("EUR").cloned(),
+            Some(Number::ZERO),
             "the solved price must make the transaction balance"
         );
     }
@@ -4996,7 +4028,7 @@ mod tests {
         assert_eq!(number, dec!(50.00), "the TOTAL, not the 0.5 per-unit rate");
         assert_eq!(currency, Currency::from("EUR"));
         assert_eq!(kind, rustledger_core::PriceKind::Total);
-        assert_eq!(result.residuals.get("EUR").copied(), Some(Decimal::ZERO));
+        assert_eq!(result.residuals.get("EUR").cloned(), Some(Number::ZERO));
     }
 
     /// The sign convention, which is where Python beancount goes wrong. It
@@ -5173,7 +4205,7 @@ mod tests {
             "must not invent a rate in a currency the balance says nothing about"
         );
         assert_eq!(
-            result.residuals.get("EUR").copied(),
+            result.residuals.get("EUR").cloned(),
             Some(dec!(-50.00)),
             "the real imbalance survives to be reported"
         );
@@ -5249,7 +4281,7 @@ mod tests {
     /// price with a number does NOT get re-solved. Caught in review of #1919.
     #[test]
     fn price_number_without_a_currency_keeps_its_number() {
-        let priced = |number: Decimal| {
+        let priced = |number: Number| {
             Posting::new("Assets:A", Amount::new(dec!(100.00), "USD")).with_price(
                 rustledger_core::PriceAnnotation::unit_incomplete(IncompleteAmount::NumberOnly(
                     number,
@@ -5267,7 +4299,7 @@ mod tests {
         assert_eq!(number, dec!(1.20), "the author's rate, not a re-solved one");
         assert_eq!(currency, Currency::from("USD"));
         assert_eq!(
-            result.residuals.get("USD").copied(),
+            result.residuals.get("USD").cloned(),
             Some(dec!(20.0000)),
             "the imbalance the author's own rate implies must survive to be reported"
         );
@@ -5281,7 +4313,7 @@ mod tests {
             solved_price(&result.transaction.postings[0]).map(|(n, _, _)| n),
             Some(dec!(1.20))
         );
-        assert_eq!(result.residuals.get("USD").copied(), Some(Decimal::ZERO));
+        assert_eq!(result.residuals.get("USD").cloned(), Some(Number::ZERO));
     }
 
     /// `@ 6` beside a cost takes the COST's currency, not the residual's
@@ -5290,7 +4322,7 @@ mod tests {
     /// interpolation infers (`{5}`), and elided units solved from the cost.
     #[test]
     fn test_interpolate_price_number_beside_a_cost_takes_the_cost_currency() {
-        let priced = |units: IncompleteAmount, cost: CostSpec, number: Decimal| {
+        let priced = |units: IncompleteAmount, cost: CostSpec, number: Number| {
             let mut posting = Posting::new("Assets:S", Amount::new(dec!(0), "STK"));
             posting.units = Some(units);
             posting
@@ -5337,7 +4369,7 @@ mod tests {
                 "{currency}"
             );
             // Cost beats price: the completed price does not move the balance.
-            assert!(result.residuals.values().all(Decimal::is_zero));
+            assert!(result.residuals.values().all(Number::is_zero));
         }
     }
 
@@ -5372,7 +4404,7 @@ mod tests {
 
     // ---- #1920: a units number written without a currency ----
 
-    fn number_only(account: &str, number: Decimal) -> Posting {
+    fn number_only(account: &str, number: Number) -> Posting {
         Posting::with_incomplete(account, IncompleteAmount::NumberOnly(number))
     }
 
@@ -5398,7 +4430,7 @@ mod tests {
         );
         assert_eq!(filled.currency, "USD");
         assert_eq!(
-            result.residuals.get("USD").copied(),
+            result.residuals.get("USD").cloned(),
             Some(dec!(-879.00)),
             "the imbalance must survive to be reported, not be papered over"
         );
@@ -5416,7 +4448,7 @@ mod tests {
         let filled = get_amount(&result.transaction.postings[0]).expect("filled");
         assert_eq!(filled.number, dec!(120.00));
         assert_eq!(filled.currency, "USD");
-        assert_eq!(result.residuals.get("USD").copied(), Some(Decimal::ZERO));
+        assert_eq!(result.residuals.get("USD").cloned(), Some(Number::ZERO));
     }
 
     /// A cost or price names ITS OWN currency, never the commodity being
@@ -5485,24 +4517,14 @@ mod tests {
         }
     }
 
-    /// Solving a cost from a residual divides, and that division panicked.
-    ///
-    /// `total / units_number.abs()` had no check, so a residual far larger
-    /// than the unit count took the process down. #2327 fixed six divisions of
-    /// this class in `book.rs` and `cost.rs` and missed this one: its sweep
-    /// grepped those two files, and this lives in a third. The widened booking
-    /// fuzzer (#2340) reached it minutes into its first run, and the input it
-    /// found is kept at
+    /// A tiny quantity can yield a unit cost much larger than the compact range.
     /// `fuzz/regressions/fuzz_booking/interpolated-cost-division-overflow-2340`.
     #[test]
-    fn interpolated_cost_reports_an_unrepresentable_quotient() {
+    fn interpolated_cost_preserves_a_wide_quotient() {
         use crate::book::BookingEngine;
 
-        // A cost-bearing posting with elided units forces the solver to derive
-        // a per-unit cost, and a residual of ~7.9e28 over 1e-28 units cannot be
-        // represented.
-        let tiny = Decimal::from_str_exact("0.0000000000000000000000000001").expect("fits");
-        let huge = Decimal::from_str_exact("79228162514264337593543950335").expect("Decimal::MAX");
+        let tiny = Number::from_str_exact("0.0000000000000000000000000001").expect("fits");
+        let huge = Number::from_str_exact("79228162514264337593543950335").expect("Number::MAX");
         let txn = Transaction::new(date(2026, 1, 1), "solve a cost")
             .with_synthesized_posting(
                 Posting::new("Assets:Stock", Amount::new(tiny, "W"))
@@ -5511,9 +4533,9 @@ mod tests {
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(-huge, "USD")));
 
         let engine = BookingEngine::new();
-        // The contract is "reports", not "returns Ok": either outcome is fine,
-        // a panic is not. Before the fix this line aborted the process.
-        let _ = engine.book_and_interpolate(&txn);
+        let result = engine.book_and_interpolate(&txn).unwrap();
+        let weight = crate::posting_weight(&result.transaction.postings[0]).unwrap();
+        assert_eq!(weight, Amount::new(Number::MAX, "USD"));
     }
 
     /// #2998: where beancount 3.2.3 reports an ambiguous elision, checked

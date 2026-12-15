@@ -28,7 +28,7 @@ rledger query [OPTIONS] [FILE] [QUERY]
 | `-F, --query-file <FILE>` | Read query from file |
 | `-o, --output <FILE>` | Output file (default: stdout) |
 | `-f, --format <FORMAT>` | Output format: `text`, `csv`, `json`, `beancount` |
-| `-m, --numberify` | Remove currencies, output raw numbers |
+| `-m, --numberify` | Hide currency labels after formatting the amounts |
 | `-q, --no-errors` | Suppress ledger validation errors on load |
 | `-v, --verbose` | Show verbose output |
 | `--no-cache` | Disable the on-disk parse cache (always re-parse) |
@@ -146,6 +146,30 @@ rledger query ledger.beancount "
 "
 ```
 
+### Exact JSON and spreadsheet CSV
+
+Scalar numbers in JSON use exact strings. A metadata map stores a numeric
+value as `{"number":"(100 / 3)"}` and the corresponding text as `"(100 / 3)"`.
+An amount also has a `currency` field. Position costs include `date` and
+`label` when known, including inside inventories. Use `SELECT meta FROM entries`
+to keep metadata types. Selecting a single scalar returns its ordinary cell value.
+
+`SUM(position)` realizes each broker's merged and average lots independently
+before combining the selected positions. The default source, `FROM postings`
+and `FROM #postings` share this rule for both `SUM(position)` and the
+running `balance`. A subquery or saved table can pass the original position
+column through under another name. Position sums replay the selected
+postings in their original booking order, even after sorting the input
+rows. This includes postings on the same day. Parentheses and
+`COALESCE(position, position)` preserve the posting. Expressions that
+change a position, such as `ABS(position)`, are summed as values.
+Filters that omit purchases can leave an account with only the sum of
+its selected postings.
+
+CSV rounds currency amounts to their configured or inferred precision. Use
+`units(position)` to keep the currency attached. Use `PRINT` for a journal
+that can be loaded again.
+
 ### Using with Pipes
 
 ```bash
@@ -220,14 +244,33 @@ is reported beside the rows. Run [`rledger check`](check.md) to see them all.
 
 A failed balance assertion (`E2001`) remains available for diagnosis through
 `SELECT date, discrepancy FROM #balances`. Financial reports refuse it.
+Arithmetic overflow (`E4004`) blocks both queries and reports.
 
-`PRINT` preserves the acquisition total when a rounded unit cost would change
-the basis. It emits booked entries. Keep the original text files for options,
-plugins, comments, and includes.
+An unfiltered `PRINT` preserves the global booking method when it differs
+from the default. It emits booked entries with exact costs. Keep the original
+files for other options, plugins, comments, and includes.
+
+`GROUP BY` and `DISTINCT` compare exact values before display formatting.
+For example, `1 EUR` and `1.00 EUR` compare equal. Positions include lot
+cost, date and label. Hidden sort columns do not make rows distinct.
 
 ## Output precision
 
-Numbers in query output are rendered using a per-currency precision inferred from the input file. This matches Python `bean-query`'s default behavior, so a column of `Position` values for USD prints with the same number of decimal places `bean-query` would use.
+Use CSV for spreadsheets. Each amount, position, cost and balance rounds
+to its own currency's display precision, even with `--numberify`. With
+EUR set to two places, a third of a euro appears as `0.33 EUR` or `0.33`
+with `-m`. Small values can display as zero. Totals use the exact inputs.
+
+Use `units(position)` for a currency-aware amount. A scalar such as
+`number` has no currency. Text and CSV keep finite scalar digits and rounds
+recurring scalars to 28 decimal places. This fallback also applies to a
+recurring amount if there is no configured or inferred precision.
+String cells, including explicit `str(...)` results, stay as written.
+
+Use JSON to read exact values or Beancount `PRINT` for journal text.
+JSON encodes numeric cells as strings, including counts and whole numbers.
+A third is `(1 / 3)`. The `row_count` field is a structural count.
+The `ROUND` function explicitly changes a query result for presentation.
 
 ### How precision is inferred
 
@@ -297,7 +340,7 @@ option "display_precision" "USD:0.01"  ; 2dp
 
 If the same currency has `precision:` metadata on multiple `commodity` directives, the last one in load order wins.
 
-**Validation.** `precision:` metadata must be a non-negative integer (0 through 4_294_967_295). Invalid values — strings, negatives, fractions, out-of-range — produce an `E5003` warning during validation and the loader ignores that declaration. The currency's effective precision then falls back through the precedence stack: any other valid `precision:` metadata on the same currency, then `option "display_precision"` if set, then inference. Loading does not fail. (A second `commodity` directive for one currency is itself an `E5004` error, as in beancount.)
+**Validation.** `precision:` metadata must be a non-negative integer (0 through 1_000_000). Invalid values — strings, negatives, fractions, out-of-range — produce an `E5003` warning during validation and the loader ignores that declaration. The currency's effective precision then falls back through the precedence stack: any other valid `precision:` metadata on the same currency, then `option "display_precision"` if set, then inference. Loading does not fail. (A second `commodity` directive for one currency is itself an `E5004` error, as in beancount.)
 
 **Reserved key.** The `precision` key on `commodity` directives is reserved by the loader — pre-existing user-defined uses of this key on commodity directives will be reinterpreted as a precision override. Pick a different key (e.g. `display_precision`, `precision_note`) if you need to attach unrelated metadata.
 

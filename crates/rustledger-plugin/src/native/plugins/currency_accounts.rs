@@ -66,7 +66,7 @@ impl NativePlugin for CurrencyAccountsPlugin {
 
     fn process(&self, input: PluginInput) -> PluginOutput {
         use crate::types::{AmountData, OpenData, PostingData};
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
         use std::collections::{BTreeMap, HashSet};
         use std::str::FromStr;
 
@@ -181,12 +181,12 @@ impl NativePlugin for CurrencyAccountsPlugin {
             // a weight. Consequently the currency returned here is always the
             // one the group is keyed on, since both derive it from the same
             // `cost.currency` / `units.currency` expression.
-            let cost_basis_of = |posting: &PostingData| -> Option<(Decimal, String)> {
+            let cost_basis_of = |posting: &PostingData| -> Option<(Number, String)> {
                 use rustledger_core::{BookedCost, CostNumber};
                 use rustledger_plugin_types::CostNumberData;
                 let units = posting.units.as_ref()?;
-                let units_num = Decimal::from_str(&units.number).unwrap_or_default();
-                let parse = |s: &str| Decimal::from_str(s).unwrap_or_default();
+                let units_num = Number::from_str(&units.number).unwrap_or_default();
+                let parse = |s: &str| Number::from_str(s).unwrap_or_default();
                 if let Some(cost) = &posting.cost {
                     let currency = cost
                         .currency
@@ -229,7 +229,7 @@ impl NativePlugin for CurrencyAccountsPlugin {
                         // `None` from the weight ladder means the product left
                         // `rust_decimal`'s range (#1863); the posting is then
                         // skipped rather than grouped under a clamped weight.
-                        Some(n) => rustledger_booking::cost_number_weight(units_num, n)?,
+                        Some(n) => rustledger_booking::cost_number_weight(units_num, n),
                         // Empty `{}` — no determinable cost number; fall back
                         // to the units magnitude (pre-existing behavior; the
                         // spec is resolved by booking before plugins run).
@@ -248,7 +248,7 @@ impl NativePlugin for CurrencyAccountsPlugin {
             };
 
             // Compute each group's weight inventory for neutralization.
-            let mut group_inv: BTreeMap<&String, BTreeMap<String, Decimal>> = BTreeMap::new();
+            let mut group_inv: BTreeMap<&String, BTreeMap<String, Number>> = BTreeMap::new();
             for (group_key, posting_indices) in &curmap {
                 let inv = group_inv.entry(group_key).or_default();
                 for &idx in posting_indices {
@@ -320,7 +320,7 @@ impl NativePlugin for CurrencyAccountsPlugin {
                 new_postings.push(PostingData {
                     account: account_name,
                     units: Some(AmountData {
-                        number: (-*weight_amount).to_string(),
+                        number: (-weight_amount.clone()).to_string(),
                         currency: weight_currency.clone(),
                     }),
                     cost: None,

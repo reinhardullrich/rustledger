@@ -21,7 +21,7 @@
 //! `0 -12345678.000… USD` and read back as one value.
 //! `test_canonicalize_directives_on_generated_ledgers` found it.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::format::{FormatConfig, format_directives};
 use rustledger_core::{Amount, Directive, MetaValue};
 use rustledger_parser::format::canonicalize_directives;
@@ -48,30 +48,36 @@ fn test_custom_negative_value_after_number_round_trips() {
         // number, then negative number
         (
             "2000-01-01 custom \"\" 0 (-1)\n",
-            vec![MetaValue::Int(0), MetaValue::Int(-1)],
+            vec![
+                MetaValue::Number((0).into()),
+                MetaValue::Number((-1).into()),
+            ],
             "2000-01-01 custom \"\" 0 (-1)\n",
         ),
         // number, then negative amount
         (
             "2000-01-01 custom \"\" 0 (-1) USD\n",
-            vec![MetaValue::Int(0), usd(dec!(-1))],
+            vec![MetaValue::Number((0).into()), usd(dec!(-1))],
             "2000-01-01 custom \"\" 0 (-1) USD\n",
         ),
         // the property's minimal input: `0.000… -12,345,678.00` is one value
         (
             "2000-01-01 custom \"\" 0 0.00000000000000000000 -12,345,678.00 USD\n",
-            vec![MetaValue::Int(0), usd(dec!(-12345678.00000000000000000000))],
+            vec![
+                MetaValue::Number((0).into()),
+                usd(dec!(-12345678.00000000000000000000)),
+            ],
             "2000-01-01 custom \"\" 0 (-12345678.00000000000000000000) USD\n",
         ),
         // amount, then negative number: the currency ends the expression
         (
             "2000-01-01 custom \"\" 1 USD -1\n",
-            vec![usd(dec!(1)), MetaValue::Int(-1)],
+            vec![usd(dec!(1)), MetaValue::Number((-1).into())],
             "2000-01-01 custom \"\" 1 USD -1\n",
         ),
         (
             "2000-01-01 custom \"\" 1 USD (-1)\n",
-            vec![usd(dec!(1)), MetaValue::Int(-1)],
+            vec![usd(dec!(1)), MetaValue::Number((-1).into())],
             "2000-01-01 custom \"\" 1 USD -1\n",
         ),
         // amount, then negative amount
@@ -87,7 +93,7 @@ fn test_custom_negative_value_after_number_round_trips() {
                 MetaValue::Number(dec!(1.5)),
                 MetaValue::Number(dec!(-2.25)),
                 MetaValue::String("x".into()),
-                MetaValue::Int(-3),
+                MetaValue::Number((-3).into()),
             ],
             "2000-01-01 custom \"\" 1.5 (-2.25) \"x\" -3\n",
         ),
@@ -112,7 +118,7 @@ fn test_custom_negative_value_after_number_round_trips() {
 fn test_custom_negative_after_number_is_a_subtraction() {
     assert_eq!(
         custom_values("2000-01-01 custom \"\" 0 -1\n"),
-        vec![MetaValue::Int(-1)]
+        vec![MetaValue::Number((-1).into())]
     );
     assert_eq!(
         custom_values("2000-01-01 custom \"\" 0 -1 USD\n"),

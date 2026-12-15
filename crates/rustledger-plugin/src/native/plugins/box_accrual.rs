@@ -13,9 +13,9 @@
 //!   Income:Capital-Losses  -500 USD
 //! ```
 
-use rust_decimal::Decimal;
-use rust_decimal::prelude::*;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
+use std::str::FromStr;
 
 use crate::types::{
     AmountData, DirectiveData, DirectiveWrapper, MetaValueData, PluginInput, PluginOp,
@@ -78,7 +78,7 @@ impl NativePlugin for BoxAccrualPlugin {
 
                 let loss_posting = losses[0];
                 let (total_loss, currency) = if let Some(units) = &loss_posting.units {
-                    let number = if let Ok(n) = Decimal::from_str(&units.number) {
+                    let number = if let Ok(n) = Number::from_str(&units.number) {
                         n
                     } else {
                         ops.push(PluginOp::Keep(i));
@@ -130,26 +130,11 @@ impl NativePlugin for BoxAccrualPlugin {
                     }
                 }
 
-                // Calculate and round each year's loss
+                // Each year receives its exact day-weighted share.
                 let mut splits: Vec<PostingData> = Vec::new();
-                let mut rounded_sum = Decimal::ZERO;
-                let total_days_dec = Decimal::from(total_days);
-
-                for (i, (_year, seg_days, seg_end)) in fractions.iter().enumerate() {
-                    let frac = Decimal::from(*seg_days) / total_days_dec;
-                    let mut seg_amt = total_loss * frac;
-
-                    if i < fractions.len() - 1 {
-                        // Round to 2 decimal places
-                        seg_amt = seg_amt
-                            .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
-                        rounded_sum += seg_amt;
-                    } else {
-                        // Final segment = remainder
-                        seg_amt = total_loss - rounded_sum;
-                        seg_amt = seg_amt
-                            .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
-                    }
+                let total_days_dec = Number::from(total_days);
+                for (_year, seg_days, seg_end) in &fractions {
+                    let seg_amt = &total_loss * Number::from(*seg_days) / &total_days_dec;
 
                     splits.push(PostingData {
                         account: loss_posting.account.clone(),
@@ -210,7 +195,7 @@ impl NativePlugin for BoxAccrualPlugin {
 impl RegularPlugin for BoxAccrualPlugin {}
 
 /// Format a decimal number with 2 decimal places.
-fn format_decimal(d: Decimal) -> String {
+fn format_decimal(d: Number) -> String {
     let s = d.to_string();
     if s.contains('.') {
         s.trim_end_matches('0').trim_end_matches('.').to_string()

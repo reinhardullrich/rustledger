@@ -35,7 +35,7 @@ fn region(bin: &std::path::Path, source: &str, conversion: Option<&str>) -> Stri
     stdout
 }
 
-/// `1e16` units at `1e13` per unit cost `1e29`, past `Decimal::MAX` (~7.9e28).
+/// `1e16` units at `1e13` per unit cost `1e29`, past `Number::MAX` (~7.9e28).
 #[test]
 fn a_cost_total_past_the_range_is_printed_exactly() {
     let bin = common::rledger_binary();
@@ -85,7 +85,7 @@ fn a_net_change_past_the_range_is_printed_exactly() {
 }
 
 /// A net that leaves the range and comes back prints as an ordinary figure:
-/// `4e28 + 4e28` is past `Decimal::MAX`, and less `39999999999999999999999999999`
+/// `4e28 + 4e28` is past `Number::MAX`, and less `39999999999999999999999999999`
 /// it is back inside.
 #[test]
 fn a_net_change_back_in_range_prints_as_a_decimal() {

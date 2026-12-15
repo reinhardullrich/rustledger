@@ -1,12 +1,12 @@
 //! Differential tests for OFX amount parsing.
 //!
-//! The OFX importer parses `<TRNAMT>` values into `rust_decimal::Decimal`. These tests
+//! The OFX importer parses `<TRNAMT>` values into `rustledger_core::Number`. These tests
 //! construct OFX content with known amounts (sub-cent, negative, large) and assert that
-//! every posting carries the exact `Decimal` value from the source — so that any silent
+//! every posting carries the exact `Number` value from the source — so that any silent
 //! corruption in amount parsing would surface here, the same way #972 surfaced for CSV.
 
-use rust_decimal::Decimal;
 use rustledger_core::Directive;
+use rustledger_core::Number;
 use rustledger_importer::{
     ImportResult, OfxImporter,
     config::{CsvConfig, ImporterConfig, ImporterType},
@@ -90,8 +90,9 @@ fn assert_ofx_amounts(amounts: &[&str]) {
         let actual = bank_posting
             .amount()
             .expect("bank posting must have a complete amount")
-            .number;
-        let want = Decimal::from_str(amount_str).expect("test fixture amount must parse");
+            .number
+            .clone();
+        let want = Number::from_str(amount_str).expect("test fixture amount must parse");
         assert_eq!(
             actual, want,
             "OFX amount {amount_str:?}: parsed {actual} but expected {want}"
@@ -131,7 +132,7 @@ fn ofx_preserves_zero_amount() {
         .iter()
         .find(|p| p.account.as_str() == "Assets:Bank:Checking")
         .unwrap();
-    assert_eq!(posting.amount().unwrap().number, Decimal::ZERO);
+    assert_eq!(posting.amount().unwrap().number, Number::ZERO);
 }
 
 #[test]
@@ -167,4 +168,27 @@ fn ofx_negative_routes_to_expenses_positive_to_income() {
         .find(|p| p.account.as_str() != "Assets:Bank:Checking")
         .unwrap();
     assert_eq!(contra1.account.as_str(), "Income:Unknown");
+}
+
+#[test]
+fn preserves_wide_transactions_and_statement_balances() {
+    let cfg = ofx_cfg("Assets:Cash", "USD");
+    for amount in [
+        "9999999999999999999999999999999999999999",
+        "0.00000000000000000000000000001",
+        "1.00000000000000000000000000001",
+    ] {
+        assert_ofx_amounts(&["10.00", amount]);
+        let balance =
+            ofx_with_transactions(&stmttrn("id", "1.00", "debit")).replace("5000.00", amount);
+        let result = OfxImporter.extract_from_string(&balance, &cfg).unwrap();
+        let Some(Directive::Balance(b)) = result.directives.last() else {
+            panic!("missing closing balance for {amount}");
+        };
+        assert_eq!(b.amount.number.to_string(), amount);
+    }
+    assert_ofx_amounts(&[
+        "-0.0000000000000000000000000001",
+        "1.00000000000000000000000000000",
+    ]);
 }

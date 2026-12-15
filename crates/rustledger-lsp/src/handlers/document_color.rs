@@ -209,7 +209,7 @@ fn find_amount_range(
 
     // Nothing matched literally. The line may spell the number with THOUSANDS
     // SEPARATORS -- `-1,999.00` where `amount_str` is always `-1999.00`,
-    // because it comes from `Decimal::to_string()` and that never groups.
+    // because it comes from `Number::to_string()` and that never groups.
     //
     // This is not a rare spelling: `option "render_commas" "TRUE"` makes it
     // the canonical form, and `rledger format` writes it. So the provider was

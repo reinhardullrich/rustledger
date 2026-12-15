@@ -195,7 +195,7 @@ A ledger file of 128 KiB or more (a few hundred transactions) is parsed on up to
 
 ## Parallel Booking
 
-A ledger of 16,384 directives or more is booked on up to 4 threads. A transaction that reads no running balance (no cost spec, no units number written without its currency) has its tolerances computed and its missing amounts filled in on three threads, a few thousand directives ahead, while one thread updates the running balances in the original order. Every transaction with a cost, every lot match, and applying each transaction stay on that one thread, in order, so the result and the order of errors are exactly what a single-threaded booking gives. Smaller ledgers are booked on one thread, as before.
+A ledger of 16,384 directives or more is booked on up to 4 threads. A transaction that reads no running balance (no cost spec, no units number written without its currency) has its missing amounts filled in on three threads, a few thousand directives ahead, while one thread updates the running balances in the original order. Every transaction with a cost, every lot match, and applying each transaction stay on that one thread, in order, so the result and the order of errors are exactly what a single-threaded booking gives. Smaller ledgers are booked on one thread, as before.
 
 | Variable | Effect |
 |----------|--------|
@@ -248,7 +248,6 @@ Common validation errors:
 | E1001 | Account not opened |
 | E1002 | Account already opened |
 | E2001 | Balance assertion failed |
-| E2002 | Balance exceeds explicit tolerance |
 | E3001 | Transaction does not balance |
 | E3002 | Multiple postings missing amounts for same currency |
 

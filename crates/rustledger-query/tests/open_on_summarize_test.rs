@@ -15,7 +15,6 @@ fn cell(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
-        Value::Integer(i) => i.to_string(),
         Value::Date(d) => d.to_string(),
         Value::Boolean(b) => b.to_string(),
         Value::Amount(a) => a.to_string(),
@@ -27,7 +26,7 @@ fn cell(value: &Value) -> String {
 }
 
 /// A booked ledger, as the CLI queries it.
-fn load(source: &str) -> rustledger_loader::Ledger {
+fn process_source(source: &str) -> rustledger_loader::Ledger {
     let mut vfs = VirtualFileSystem::new();
     vfs.add_file("main.beancount", source);
     let raw = Loader::new()
@@ -35,6 +34,11 @@ fn load(source: &str) -> rustledger_loader::Ledger {
         .load(Path::new("main.beancount"))
         .expect("loads");
     let ledger = process(raw, &LoadOptions::default()).expect("processes");
+    ledger
+}
+
+fn load(source: &str) -> rustledger_loader::Ledger {
+    let ledger = process_source(source);
     assert!(
         ledger.errors.is_empty(),
         "fixture must be clean: {:?}",
@@ -45,7 +49,10 @@ fn load(source: &str) -> rustledger_loader::Ledger {
 
 /// Every row of `query` as its cells' `Display` strings.
 fn rows(source: &str, query: &str) -> Vec<Vec<String>> {
-    let ledger = load(source);
+    run_query(load(source), query)
+}
+
+fn run_query(ledger: rustledger_loader::Ledger, query: &str) -> Vec<Vec<String>> {
     // The source-aware constructor, as the CLI builds it, so real rows carry
     // a location and a summary row's missing one is observable.
     let mut executor = Executor::new_with_sources(&ledger.directives, &ledger.source_map);
@@ -886,10 +893,21 @@ fn other_accounts_on_a_synthesized_self_transfer() {
     );
 }
 
-/// Two three-way splits whose per-account totals need more digits than a
-/// `Decimal` holds (`Expenses:A` totals `312.966…663`, 30 digits), from
-/// #3216. Each split leaves a little unallocated (`-1E-27`, then `-1E-26`),
-/// inside the tolerance, so the postings before 2016 sum to `-1.1E-26 USD`.
+/// Deliberately incomplete source statements. Preserve their tiny residuals
+/// for the query diagnostics and verify that the loader rejects both.
+fn split_diagnostics(query: &str) -> Vec<Vec<String>> {
+    let ledger = process_source(SPLITS);
+    assert_eq!(ledger.errors.len(), 2, "{:?}", ledger.errors);
+    for (error, residual) in ledger.errors.iter().zip([
+        "-0.000000000000000000000000001 USD",
+        "-0.00000000000000000000000001 USD",
+    ]) {
+        assert_eq!(error.code, "E3001");
+        assert!(error.message.contains(residual), "{error:?}");
+    }
+    run_query(ledger, query)
+}
+
 const SPLITS: &str = r#"
 2015-01-01 open Income:Pay
 2015-01-01 open Expenses:A
@@ -921,10 +939,7 @@ const SPLITS: &str = r#"
 #[test]
 fn open_on_books_the_exact_residual_and_earnings() {
     assert_rows(
-        &rows(
-            SPLITS,
-            "SELECT date, flag, account, position FROM OPEN ON 2016-01-01",
-        ),
+        &split_diagnostics("SELECT date, flag, account, position FROM OPEN ON 2016-01-01"),
         &[
             &[
                 "2015-12-31",
@@ -957,10 +972,7 @@ fn open_on_books_the_exact_residual_and_earnings() {
     // leaves `3E-27` on each expense account (its 28-digit rounding of
     // `12.863…333`); here they are cleared, and the residual is `1E-27`.
     assert_rows(
-        &rows(
-            SPLITS,
-            "SELECT account, position FROM OPEN ON 2015-01-03 WHERE flag = 'S'",
-        ),
+        &split_diagnostics("SELECT account, position FROM OPEN ON 2015-01-03 WHERE flag = 'S'"),
         &[
             &[
                 "Equity:Conversions:Previous",
@@ -991,13 +1003,12 @@ fn open_on_books_the_exact_residual_and_earnings() {
 /// The narration names the same exact balance the entry books, negated, as
 /// beancount's `Conversion for {balance}` does (bean-query 3.2.3 names and
 /// books its rounded `7E-26` on both queries). It used to name the rounded
-/// `Decimal` running balance, `-1E-26`, next to a booked `1.1E-26`. Every
+/// `Number` running balance, `-1E-26`, next to a booked `1.1E-26`. Every
 /// value here is bean-query's when it runs in a 200-digit decimal context.
 #[test]
 fn close_books_the_exact_residual() {
     assert_rows(
-        &rows(
-            SPLITS,
+        &split_diagnostics(
             "SELECT narration, account, position FROM CLOSE ON 2016-01-01 WHERE flag = 'C'",
         ),
         &[&[
@@ -1011,8 +1022,7 @@ fn close_books_the_exact_residual() {
     // 27: they sum to zero, so beancount's inventory drops the `USD` key,
     // and the period's own postings (2 and 26 places) bring it back.
     assert_rows(
-        &rows(
-            SPLITS,
+        &split_diagnostics(
             "SELECT narration, account, position FROM OPEN ON 2015-01-03 CLOSE ON 2016-01-01 WHERE flag = 'C'",
         ),
         &[&[
@@ -1023,8 +1033,7 @@ fn close_books_the_exact_residual() {
         "the period's own residual, the earlier one is in the summaries",
     );
     assert!(
-        rows(
-            SPLITS,
+        split_diagnostics(
             "SELECT flag FROM OPEN ON 2016-01-01 CLOSE ON 2017-01-01 WHERE flag = 'C'",
         )
         .is_empty(),

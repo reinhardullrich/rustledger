@@ -5,7 +5,7 @@
 use super::{PricePair, PriceSource, http_get_json};
 use crate::cmd::price::PriceResponse;
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use std::env;
 use std::str::FromStr;
 use std::time::Duration;
@@ -158,7 +158,7 @@ impl PriceSource for OandaSource {
             .and_then(serde_json::Value::as_str)
             .with_context(|| "Missing close price")?;
 
-        let price = Decimal::from_str(close_str)
+        let price = Number::from_str(close_str)
             .with_context(|| format!("Failed to parse price: {close_str}"))?;
 
         // The candle's OWN trading day, never the local fetch day

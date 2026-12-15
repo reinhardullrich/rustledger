@@ -9,7 +9,7 @@
 //! Everything here is about one parse of one text, in that text's own byte
 //! frame (BOM included, as `ParseResult` spans are).
 
-use rustledger_core::{Decimal, Directive};
+use rustledger_core::{Directive, Number};
 
 use super::certify::{CommentEvent, LineIndex, floor_boundary, lines_at};
 use crate::{ParseResult, SyntaxKind};
@@ -43,14 +43,14 @@ pub fn same_directive(a: &Directive, b: &Directive) -> bool {
 fn same_numbers(a: &Directive, b: &Directive) -> bool {
     // On the stack for a directive's usual handful: this runs for every
     // directive of every certified format.
-    let mut numbers: smallvec::SmallVec<[&Decimal; 8]> = smallvec::SmallVec::new();
+    let mut numbers: smallvec::SmallVec<[&Number; 8]> = smallvec::SmallVec::new();
     rustledger_core::visit::visit_numbers(a, &mut |n| numbers.push(n));
     let mut at = 0;
     let mut same = true;
     rustledger_core::visit::visit_numbers(b, &mut |n| {
-        same &= numbers
-            .get(at)
-            .is_some_and(|m| m.serialize() == n.serialize());
+        same &= numbers.get(at).is_some_and(|m| {
+            *m == n && m.scale() == n.scale() && m.is_sign_negative() == n.is_sign_negative()
+        });
         at += 1;
     });
     same && at == numbers.len()

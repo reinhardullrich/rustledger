@@ -42,7 +42,7 @@ pub(super) const BALANCES_COLUMNS: &[ColumnInfo] = &[
     col("date", "date", "Date of the assertion"),
     col("account", "str", "Account asserted"),
     col("amount", "amount", "Asserted balance"),
-    col("tolerance", "decimal", "Explicit `~` tolerance, else NULL"),
+    col("tolerance", "number", "Explicit `~` tolerance, else NULL"),
     col(
         "discrepancy",
         "amount",
@@ -128,14 +128,14 @@ pub(super) const TRANSACTIONS_COLUMNS: &[ColumnInfo] = &[
 /// reads an entry through them too. `id` is an `int` here, where
 /// bean-query's is a `str` hash, as in [`POSTING_COLUMNS`](super::POSTING_COLUMNS).
 pub(super) const ENTRIES_COLUMNS: &[ColumnInfo] = &[
-    col("id", "int", "Directive index"),
+    col("id", "number", "Directive index"),
     col("type", "str", "Directive type"),
     col("filename", "str", "Source file"),
-    col("lineno", "int", "Source line"),
+    col("lineno", "number", "Source line"),
     col("date", "date", "Directive date"),
-    col("year", "int", "Year of the date"),
-    col("month", "int", "Month of the date"),
-    col("day", "int", "Day of the date"),
+    col("year", "number", "Year of the date"),
+    col("month", "number", "Month of the date"),
+    col("day", "number", "Day of the date"),
     col("flag", "str", "Transaction flag, else NULL"),
     col("payee", "str", "Transaction payee, else NULL"),
     col("narration", "str", "Transaction narration, else NULL"),
@@ -162,13 +162,13 @@ pub(super) const ENTRIES_COLUMNS: &[ColumnInfo] = &[
 /// `postings_column_lists_agree` pins the relationship.
 pub(super) const POSTINGS_TABLE_COLUMNS: &[ColumnInfo] = &[
     col("type", "str", "Directive type (always `transaction`)"),
-    col("id", "int", "Directive index"),
+    col("id", "number", "Directive index"),
     col("date", "date", "Transaction date"),
-    col("year", "int", "Year of the date"),
-    col("month", "int", "Month of the date"),
-    col("day", "int", "Day of the date"),
+    col("year", "number", "Year of the date"),
+    col("month", "number", "Month of the date"),
+    col("day", "number", "Day of the date"),
     col("filename", "str", "Source file"),
-    col("lineno", "int", "Source line of the posting"),
+    col("lineno", "number", "Source line of the posting"),
     col("location", "str", "`filename:lineno:`"),
     col("flag", "str", "Transaction flag"),
     col("payee", "str", "Payee, else NULL"),
@@ -183,9 +183,9 @@ pub(super) const POSTINGS_TABLE_COLUMNS: &[ColumnInfo] = &[
     col("posting_flag", "str", "Posting flag, else NULL"),
     col("account", "str", "Posting account"),
     col("other_accounts", "set", "The transaction's other accounts"),
-    col("number", "decimal", "Units number"),
+    col("number", "number", "Units number"),
     col("currency", "str", "Units currency"),
-    col("cost_number", "decimal", "Per-unit cost, else NULL"),
+    col("cost_number", "number", "Per-unit cost, else NULL"),
     col("cost_currency", "str", "Cost currency, else NULL"),
     col("cost_date", "date", "Lot date, else NULL"),
     col("cost_label", "str", "Lot label, else NULL"),
@@ -346,14 +346,14 @@ impl Executor<'_> {
                     date,
                     account.to_string(),
                     amount.currency.to_string(),
-                    amount.number,
+                    amount.number.clone(),
                 ))
                 .cloned()
                 .map_or(Value::Null, Value::Amount);
             let row = vec![
                 Value::Date(date),
                 Value::String(account.to_string()),
-                Value::Amount(amount),
+                Value::Amount(*amount),
                 tolerance.map_or(Value::Null, Value::Number),
                 discrepancy,
                 Self::metadata_to_value(meta),
@@ -969,15 +969,15 @@ impl Executor<'_> {
         // `year` on an `open` too.
         let (year, month, day) = match &date {
             Value::Date(d) => (
-                Value::Integer(i64::from(d.year())),
-                Value::Integer(i64::from(d.month())),
-                Value::Integer(i64::from(d.day())),
+                Value::Number(rustledger_core::Number::from(d.year())),
+                Value::Number(rustledger_core::Number::from(d.month())),
+                Value::Number(rustledger_core::Number::from(d.day())),
             ),
             _ => (Value::Null, Value::Null, Value::Null),
         };
 
         vec![
-            idx.map_or(Value::Null, |idx| Value::Integer(idx as i64)), // id
+            idx.map_or(Value::Null, |idx| Value::Number(idx.into())), // id
             Value::String(type_name.to_string()),
             filename,
             lineno,
@@ -1128,7 +1128,7 @@ impl Executor<'_> {
         // every posting (#1800 review).
         let mut last_entry: Option<(usize, Value)> = None;
 
-        for ctx in contexts {
+        for (sequence, ctx) in contexts.into_iter().enumerate() {
             let source = Self::context_source(&ctx);
             let txn: &rustledger_core::Transaction = &ctx.transaction;
             let posting = &txn.postings[ctx.posting_index];
@@ -1170,9 +1170,9 @@ impl Executor<'_> {
 
             let description = txn.description().into_owned();
 
-            let year = Value::Integer(i64::from(txn.date.year()));
-            let month = Value::Integer(i64::from(txn.date.month()));
-            let day = Value::Integer(i64::from(txn.date.day()));
+            let year = Value::Number(rustledger_core::Number::from(txn.date.year()));
+            let month = Value::Number(rustledger_core::Number::from(txn.date.month()));
+            let day = Value::Number(rustledger_core::Number::from(txn.date.day()));
 
             // Per-posting source location (the posting's own span), falling back
             // to the transaction's when the posting has no real span.
@@ -1188,7 +1188,7 @@ impl Executor<'_> {
 
             let (number, currency) = posting.amount().map_or((Value::Null, Value::Null), |a| {
                 (
-                    Value::Number(a.number),
+                    Value::Number(a.number.clone()),
                     Value::String(a.currency.to_string()),
                 )
             });
@@ -1196,7 +1196,9 @@ impl Executor<'_> {
             let (cost_number, cost_currency, cost_date, cost_label) =
                 if let Some(cost_spec) = &posting.cost {
                     let units = posting.amount();
-                    if let Some(cost) = units.and_then(|u| cost_spec.resolve(u.number, txn.date)) {
+                    if let Some(cost) =
+                        units.and_then(|u| cost_spec.resolve(u.number.clone(), txn.date))
+                    {
                         (
                             Value::Number(cost.number),
                             Value::String(cost.currency.to_string()),
@@ -1253,7 +1255,7 @@ impl Executor<'_> {
             let row = vec![
                 // Entry-level
                 Value::String("transaction".to_string()),
-                Value::Integer(dir_idx as i64),
+                Value::Number(dir_idx.into()),
                 Value::Date(txn.date),
                 year,
                 month,
@@ -1311,6 +1313,7 @@ impl Executor<'_> {
             table.add_row_with_origin(
                 row,
                 Some(super::types::RowOrigin {
+                    sequence,
                     posting: source,
                     columns: std::sync::Arc::clone(&position_column),
                 }),

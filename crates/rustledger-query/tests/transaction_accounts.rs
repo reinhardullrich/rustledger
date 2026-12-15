@@ -1,6 +1,6 @@
 //! Transaction account sets across filtering, grouping and synthesized rows.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 
@@ -132,11 +132,11 @@ fn test_account_sets_in_grouping_having_and_hidden_ordering() {
         vec![
             vec![
                 Value::StringSet(vec!["Assets:Bank".into(), "Expenses:Food".into()]),
-                Value::Integer(3)
+                Value::Number(3.into())
             ],
             vec![
                 Value::StringSet(vec!["Assets:Bank".into(), "Income:Salary".into()]),
-                Value::Integer(2)
+                Value::Number(2.into())
             ],
         ]
     );
@@ -152,7 +152,7 @@ fn test_account_sets_in_grouping_having_and_hidden_ordering() {
         having.rows,
         vec![vec![
             Value::StringSet(vec!["Assets:Bank".into(), "Expenses:Food".into()]),
-            Value::Integer(3),
+            Value::Number(3.into()),
         ]]
     );
 
@@ -188,11 +188,20 @@ fn test_account_sets_in_windows_and_inner_subqueries() {
     assert_eq!(
         window.rows,
         vec![
-            vec![Value::String("Assets:Bank".into()), Value::Integer(1)],
-            vec![Value::String("Expenses:Food".into()), Value::Integer(2)],
-            vec![Value::String("Expenses:Food".into()), Value::Integer(3)],
-            vec![Value::String("Assets:Bank".into()), Value::Integer(1)],
-            vec![Value::String("Income:Salary".into()), Value::Integer(2)],
+            vec![Value::String("Assets:Bank".into()), Value::Number(1.into())],
+            vec![
+                Value::String("Expenses:Food".into()),
+                Value::Number(2.into())
+            ],
+            vec![
+                Value::String("Expenses:Food".into()),
+                Value::Number(3.into())
+            ],
+            vec![Value::String("Assets:Bank".into()), Value::Number(1.into())],
+            vec![
+                Value::String("Income:Salary".into()),
+                Value::Number(2.into())
+            ],
         ]
     );
     let inner = executor

@@ -146,7 +146,6 @@ expression: "account_json(\"Liabilities:Card:Rewards\", &[], 1)"
               "expected": "-223.32",
               "actual": "-226.22",
               "difference": "-2.90",
-              "tolerance": "0.010",
               "holds": false
             }
           ],

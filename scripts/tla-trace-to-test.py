@@ -206,7 +206,7 @@ def emit_inventory_test(trace: Trace) -> str:
     lines = emit_header(trace)
     lines += [
         "",
-        "use rust_decimal::Decimal;",
+        "use rustledger_core::Number;",
         "use rustledger_core::{Amount, BookingMethod, Cost, CostSpec, Inventory, Position};",
         "",
         "#[test]",
@@ -223,14 +223,14 @@ def emit_inventory_test(trace: Trace) -> str:
             if delta > 0:
                 lines += [
                     "    inv.add(Position::with_cost(",
-                    f'        Amount::new(Decimal::from({delta}), "AAPL"),',
-                    f'        Cost::new(Decimal::from(1), "USD"),',
+                    f'        Amount::new(Number::from({delta}), "AAPL"),',
+                    f'        Cost::new(Number::from(1), "USD"),',
                     "    ));",
                 ]
             elif delta < 0:
                 lines += [
                     "    inv.reduce(",
-                    f'        &Amount::new(Decimal::from({delta}), "AAPL"),',
+                    f'        &Amount::new(Number::from({delta}), "AAPL"),',
                     "        Some(&CostSpec::default()),",
                     "        BookingMethod::Fifo,",
                     '    ).expect("reduction from the TLC trace must book");',
@@ -245,7 +245,7 @@ def emit_inventory_test(trace: Trace) -> str:
     ]
     if prev_inventory is not None:
         lines.append(
-            f'    assert_eq!(inv.units("AAPL"), Decimal::from({prev_inventory}), "final trace state");'
+            f'    assert_eq!(inv.units("AAPL"), Number::from({prev_inventory}), "final trace state");'
         )
     lines += ["    todo!(\"assert the violated invariant\");", "}", ""]
     return "\n".join(lines)

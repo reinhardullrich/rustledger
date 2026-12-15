@@ -9,8 +9,8 @@ use super::{
 };
 use crate::cmd::price::PriceResponse;
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use std::time::Duration;
 
 /// Frankfurter's API root.
@@ -60,7 +60,7 @@ impl RatesApiSource {
         url: &str,
         pair: &PricePair,
         date_fallback: NaiveDate,
-    ) -> Result<(Decimal, NaiveDate)> {
+    ) -> Result<(Number, NaiveDate)> {
         // A 4xx/5xx is read as a response, not turned into a bare
         // `StatusCode` error, so Frankfurter's `{"message": ...}` reaches
         // the user.
@@ -79,7 +79,7 @@ impl RatesApiSource {
         body: &str,
         pair: &PricePair,
         date_fallback: NaiveDate,
-    ) -> Result<(Decimal, NaiveDate)> {
+    ) -> Result<(Number, NaiveDate)> {
         if !(200..300).contains(&status) {
             let message = serde_json::from_str::<serde_json::Value>(body)
                 .ok()
@@ -117,7 +117,7 @@ impl RatesApiSource {
         body: &str,
         pair: &PricePair,
         date_fallback: NaiveDate,
-    ) -> Result<(Decimal, NaiveDate)> {
+    ) -> Result<(Number, NaiveDate)> {
         let json: serde_json::Value = serde_json::from_str(body)
             .with_context(|| format!("Failed to parse response for {}", pair.ticker))?;
 
@@ -522,6 +522,6 @@ mod tests {
         let source = RatesApiSource::new(Duration::from_secs(30));
         let request = PriceRequest::new("USD", "USD");
         let response = source.fetch_price(&request).unwrap();
-        assert_eq!(response.price, Decimal::ONE);
+        assert_eq!(response.price, Number::ONE);
     }
 }

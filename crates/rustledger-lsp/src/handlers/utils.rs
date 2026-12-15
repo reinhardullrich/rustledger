@@ -4,7 +4,7 @@
 //! including position conversion, word extraction, and type checking.
 
 use lsp_types::{Position, Range};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{NaiveDate, Transaction};
 use rustledger_parser::ParseResult;
 use std::collections::{HashMap, HashSet};
@@ -18,7 +18,7 @@ pub(crate) struct AccountActivity {
     /// once however many of its postings touch it (#2850).
     pub(crate) transactions: usize,
     /// The account's units summed per currency, as written (unbooked).
-    pub(crate) balances: HashMap<String, Decimal>,
+    pub(crate) balances: HashMap<String, Number>,
     /// The earliest and latest dates of those transactions.
     pub(crate) first_date: Option<NaiveDate>,
     pub(crate) last_date: Option<NaiveDate>,

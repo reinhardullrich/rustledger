@@ -27,8 +27,8 @@
 
 use super::{OutputFormat, csv_escape, json_escape};
 use anyhow::Result;
-use rust_decimal::Decimal;
 use rustledger_budget::{Bucket, BudgetError, BudgetRow, BudgetTotal, Budgets, Empty};
+use rustledger_core::Number;
 use rustledger_core::{
     Account, AccountTypeKind, AccountTypes, Currency, Directive, DisplayContext, NaiveDate,
 };
@@ -186,28 +186,20 @@ fn total_row(types: &AccountTypes, total: &BudgetTotal) -> BudgetRow {
     BudgetRow {
         account: Account::new(total.bucket.label(types)),
         currency: total.currency.clone(),
-        budgeted: total.budgeted,
-        actual: total.actual,
+        budgeted: total.budgeted.clone(),
+        actual: total.actual.clone(),
     }
 }
 
 /// A used-fraction as a percentage cell, or `n/a` when nothing was budgeted.
-fn fmt_used(used: Option<f64>) -> String {
-    used.map_or_else(|| "n/a".to_string(), |u| format!("{:.1}%", u * 100.0))
+fn fmt_used(used: Option<Number>) -> String {
+    used.map_or_else(|| "n/a".to_string(), |u| format!("{:.1}%", u * 100))
 }
 
 /// The report's display-rounding rule, in one place.
 ///
-/// Rounding to display precision happens ONCE, up front, and every format
-/// renders from the rounded values — deriving the percentage from unrounded
-/// figures beside rounded amounts printed a row of four fields a reader could
-/// not reconcile (`budgeted 0, actual 0, remaining 0, used_pct 2033.3`).
-///
-/// Named and shared because the rounding is not only a rendering concern: the
-/// diagnostic that reports a budget too small to survive it has to apply the
-/// very same rule, and a second copy of "how many decimals does this currency
-/// get" is exactly the drift this repo's canonical-function discipline exists
-/// to prevent.
+/// Compute percentages and remaining amounts from the original values.
+/// If a nonzero cell would display as zero, show its exact value.
 struct Rounding<'a> {
     ctx: &'a DisplayContext,
     /// Chosen scale per currency the ledger's `DisplayContext` does not know —
@@ -218,7 +210,7 @@ struct Rounding<'a> {
 
 impl<'a> Rounding<'a> {
     /// How many decimals to show for a currency the ledger never describes.
-    /// Enough for a crypto-scale budget, far from `Decimal`'s 28.
+    /// Recurring fractions have no finite scale. Show eight places by default.
     const MAX_UNTRACKED_DP: u32 = 8;
 
     fn new(
@@ -233,12 +225,15 @@ impl<'a> Rounding<'a> {
             if ctx.get_precision(&r.currency).is_some() {
                 continue;
             }
-            let seen = [r.budgeted, r.actual, r.remaining()]
+            let seen = [r.budgeted.clone(), r.actual.clone(), r.remaining()]
                 .into_iter()
-                .flatten()
-                // Raw scale, not normalized: a declared `100.00 USD` keeps its
-                // trailing zeros, while a pro-rated (28-digit) value is capped.
-                .map(|v| v.scale().min(Self::MAX_UNTRACKED_DP))
+                .map(|v| {
+                    if v.is_recurring() {
+                        Self::MAX_UNTRACKED_DP
+                    } else {
+                        v.scale().min(Self::MAX_UNTRACKED_DP)
+                    }
+                })
                 .max()
                 .unwrap_or(0);
             let e = untracked.entry(r.currency.clone()).or_default();
@@ -251,7 +246,7 @@ impl<'a> Rounding<'a> {
         self.untracked.get(ccy).copied()
     }
 
-    fn round(&self, v: Decimal, ccy: &str) -> Decimal {
+    fn round(&self, v: Number, ccy: &str) -> Number {
         self.ctx.get_precision(ccy).map_or_else(
             || v.round_dp(self.untracked_scale(ccy).unwrap_or(Self::MAX_UNTRACKED_DP)),
             |dp| v.round_dp(dp),
@@ -259,26 +254,20 @@ impl<'a> Rounding<'a> {
     }
 
     /// Budgets that exist but are too small to survive display rounding.
-    ///
-    /// A budget below its currency's precision renders as `0.00`, and a zero
-    /// budget makes the Used percentage undefined — so the row prints
-    /// `budgeted 0.00 … Used n/a`, which is exactly how this report says
-    /// "nothing was budgeted here". A real 0.004/month budget with 500.00 of
-    /// spending against it therefore read as an unbudgeted account rather than
-    /// a 12,500,000% overrun. Rounding first stays; that it DESTROYS
-    /// information is what the report has to say out loud.
     fn sub_precision_errors(&self, rows: &[BudgetRow], on: NaiveDate) -> Vec<BudgetError> {
         rows.iter()
             .filter_map(|r| {
-                let b = r.budgeted?;
-                (!b.is_zero() && self.round(b, &r.currency).is_zero()).then(|| BudgetError {
-                    date: on,
-                    account: Some(r.account.clone()),
-                    reason: format!(
-                        "budget for {} is {} {}, smaller than the display precision \
-                         for {}; it is shown as zero and its Used percentage as n/a",
-                        r.account, b, r.currency, r.currency
-                    ),
+                let b = r.budgeted.clone();
+                (!b.is_zero() && self.round(b.clone(), &r.currency).is_zero()).then(|| {
+                    BudgetError {
+                        date: on,
+                        account: Some(r.account.clone()),
+                        reason: format!(
+                            "budget for {} is {} {}, smaller than the display precision \
+                         for {}. The displayed amount may round to zero",
+                            r.account, b, r.currency, r.currency
+                        ),
+                    }
                 })
             })
             .collect()
@@ -309,15 +298,6 @@ fn render<W: Write>(
     // 9 parameters is over the lint's threshold; every one is genuinely
     // distinct here and bundling them would only move the list.
     let Rendering { types, ctx, format } = *env;
-    let round_disp = |v: Decimal, ccy: &str| -> Decimal { rounding.round(v, ccy) };
-    let round_row = |r: &BudgetRow| BudgetRow {
-        account: r.account.clone(),
-        currency: r.currency.clone(),
-        budgeted: r.budgeted.map(|v| round_disp(v, &r.currency)),
-        actual: r.actual.map(|v| round_disp(v, &r.currency)),
-    };
-    let rows: Vec<BudgetRow> = rows.iter().map(round_row).collect();
-    let rows = &rows[..];
     // Canonical order from the crate is by (currency, account type), and type
     // order is beancount's statement order — assets, liabilities, equity,
     // income, expenses — which puts the headline expenses total LAST, under
@@ -335,7 +315,7 @@ fn render<W: Write>(
     // label cannot be taken apart again to recover them.
     let total_rows: Vec<(BudgetRow, &Bucket)> = ordered
         .into_iter()
-        .map(|t| (round_row(&total_row(types, t)), &t.bucket))
+        .map(|t| (total_row(types, t), &t.bucket))
         .collect();
 
     // A pro-rated budget is a repeating decimal, so it MUST be rounded for
@@ -343,25 +323,16 @@ fn render<W: Write>(
     // seen; for one it has not (a budget added before any spending is recorded)
     // the report picks the scale itself — see `untracked_scale`, which chooses
     // ONE per currency so the cells of a row agree with each other.
-    let money = |n: Decimal, ccy: &str| {
+    let money = |n: Number, ccy: &str| {
         ctx.get_precision(ccy).map_or_else(
             || {
                 let dp = rounding.untracked_scale(ccy).unwrap_or(0);
                 format!("{n:.*}", dp as usize)
             },
-            |_| ctx.format_amount_number(n, ccy),
+            |_| ctx.format_amount_number(n.clone(), ccy),
         )
     };
-    // An un-representable figure is reported as absent, never as a clamped
-    // number. Text says `n/a`; machine output follows the same convention the
-    // other reports use for an absent number — an empty CSV cell and a JSON
-    // `null` — so a consumer parsing decimals is not handed the literal "n/a".
-    let money_text =
-        |n: Option<Decimal>, ccy: &str| n.map_or_else(|| "n/a".to_string(), |v| money(v, ccy));
-    let money_csv = |n: Option<Decimal>, ccy: &str| n.map_or_else(String::new, |v| money(v, ccy));
-    let money_json = |n: Option<Decimal>, ccy: &str| {
-        n.map_or_else(|| "null".to_string(), |v| format!("\"{}\"", money(v, ccy)))
-    };
+    let money_json = |v: Number| format!("\"{v}\"");
     match format {
         OutputFormat::Csv => {
             // CSV is a strict data format — a comment row would break the
@@ -388,11 +359,11 @@ fn render<W: Write>(
                     "{},{},{},{},{},{}",
                     csv_escape(&r.account),
                     csv_escape(&r.currency),
-                    csv_escape(&money_csv(r.budgeted, &r.currency)),
-                    csv_escape(&money_csv(r.actual, &r.currency)),
-                    csv_escape(&money_csv(r.remaining(), &r.currency)),
+                    csv_escape(&money(r.budgeted.clone(), &r.currency)),
+                    csv_escape(&money(r.actual.clone(), &r.currency)),
+                    csv_escape(&money(r.remaining(), &r.currency)),
                     r.used_fraction()
-                        .map_or_else(String::new, |u| format!("{:.1}", u * 100.0)),
+                        .map_or_else(String::new, |u| format!("{:.1}", u * 100)),
                 )?;
             }
             // The whole-report total, as its own row per currency. Consumers
@@ -409,11 +380,11 @@ fn render<W: Write>(
                     "{},{},{},{},{},{}",
                     csv_escape(&row.account),
                     csv_escape(ccy),
-                    csv_escape(&money_csv(row.budgeted, ccy)),
-                    csv_escape(&money_csv(row.actual, ccy)),
-                    csv_escape(&money_csv(row.remaining(), ccy)),
+                    csv_escape(&money(row.budgeted.clone(), ccy)),
+                    csv_escape(&money(row.actual.clone(), ccy)),
+                    csv_escape(&money(row.remaining(), ccy)),
                     row.used_fraction()
-                        .map_or_else(String::new, |u| format!("{:.1}", u * 100.0)),
+                        .map_or_else(String::new, |u| format!("{:.1}", u * 100)),
                 )?;
             }
         }
@@ -423,11 +394,11 @@ fn render<W: Write>(
                     r#"{{"account": "{}", "currency": "{}", "budgeted": {}, "actual": {}, "remaining": {}, "used_pct": {}}}"#,
                     json_escape(&r.account),
                     json_escape(&r.currency),
-                    money_json(r.budgeted, &r.currency),
-                    money_json(r.actual, &r.currency),
-                    money_json(r.remaining(), &r.currency),
+                    money_json(r.budgeted.clone()),
+                    money_json(r.actual.clone()),
+                    money_json(r.remaining()),
                     r.used_fraction()
-                        .map_or_else(|| "null".to_string(), |u| format!("{:.1}", u * 100.0)),
+                        .map_or_else(|| "null".to_string(), |u| format!("{:.1}", u * 100)),
                 )
             };
             let objs: Vec<String> = rows.iter().map(obj).collect();
@@ -541,9 +512,9 @@ fn render<W: Write>(
             // applied uniformly rather than per column.
             let cells = |r: &BudgetRow| {
                 [
-                    money_text(r.budgeted, &r.currency),
-                    money_text(r.actual, &r.currency),
-                    money_text(r.remaining(), &r.currency),
+                    money(r.budgeted.clone(), &r.currency),
+                    money(r.actual.clone(), &r.currency),
+                    money(r.remaining(), &r.currency),
                 ]
             };
             let width = |f: &dyn Fn(&BudgetRow) -> usize, floor: usize| {
@@ -623,36 +594,26 @@ mod tests {
         let r = BudgetRow {
             account: "Expenses:Food".into(),
             currency: "USD".into(),
-            budgeted: Some(Decimal::from(400)),
-            actual: Some(Decimal::from(120)),
+            budgeted: Number::from(400),
+            actual: Number::from(120),
         };
-        assert_eq!(r.remaining(), Some(Decimal::from(280)));
-        assert!((r.used_fraction().unwrap() - 0.30).abs() < 1e-9);
+        assert_eq!(r.remaining(), Number::from(280));
+        assert_eq!(r.used_fraction().unwrap(), Number::new(3, 1));
         // Overspent: remaining goes negative rather than clamping at zero.
         let over = BudgetRow {
-            actual: Some(Decimal::from(500)),
+            actual: Number::from(500),
             ..r
         };
-        assert_eq!(over.remaining(), Some(Decimal::from(-100)));
-        assert!(over.used_fraction().unwrap() > 1.0);
+        assert_eq!(over.remaining(), Number::from(-100));
+        assert!(over.used_fraction().unwrap() > Number::ONE);
         // No budget -> no percentage (a division by zero is not 0% or 100%).
         let none = BudgetRow {
             account: "Expenses:Food".into(),
             currency: "USD".into(),
-            budgeted: Some(Decimal::ZERO),
-            actual: Some(Decimal::from(50)),
+            budgeted: Number::ZERO,
+            actual: Number::from(50),
         };
         assert_eq!(none.used_fraction(), None);
         assert_eq!(fmt_used(None), "n/a");
-        // An un-representable accrual has no remaining and no percentage — it is
-        // reported as `n/a`, never as a clamped number.
-        let overflowed = BudgetRow {
-            account: "Expenses:Food".into(),
-            currency: "USD".into(),
-            budgeted: None,
-            actual: Some(Decimal::from(50)),
-        };
-        assert_eq!(overflowed.remaining(), None);
-        assert_eq!(overflowed.used_fraction(), None);
     }
 }

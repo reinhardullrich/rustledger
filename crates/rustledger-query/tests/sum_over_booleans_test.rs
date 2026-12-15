@@ -16,7 +16,7 @@
 //! Reproducing the rendering would mean reproducing a display bug, so the
 //! outputs deliberately differ. `docs/reference/compatibility.md` records it.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 
@@ -60,15 +60,14 @@ fn rows(query_str: &str, directives: &[Directive]) -> Vec<Vec<Value>> {
     executor.execute(&query).expect("query should execute").rows
 }
 
-/// The value bean-query's API returns, as an Integer rather than a Decimal:
-/// this is a count, and `COUNT` answers with an Integer too.
+/// A boolean sum counts the true rows and returns a Number, just like COUNT.
 #[test]
 fn sum_over_a_boolean_counts_the_true_rows() {
     let dirs = two_transactions();
     let result = rows("SELECT sum(number > 0) FROM #postings", &dirs);
     assert_eq!(
         result,
-        vec![vec![Value::Integer(2)]],
+        vec![vec![Value::Number(2.into())]],
         "two of the four postings are positive",
     );
 }
@@ -91,10 +90,13 @@ fn the_grouped_sum_path_counts_booleans_too() {
     assert_eq!(
         result,
         vec![
-            vec![Value::String("Assets:Cash".to_string()), Value::Integer(0)],
+            vec![
+                Value::String("Assets:Cash".to_string()),
+                Value::Number(0.into())
+            ],
             vec![
                 Value::String("Expenses:Food".to_string()),
-                Value::Integer(2)
+                Value::Number(2.into())
             ],
         ],
         "a group with no TRUE rows sums to 0, not NULL",
@@ -111,7 +113,7 @@ fn summing_numbers_is_unchanged() {
     assert_eq!(
         result,
         vec![vec![Value::Number(dec!(0.00))]],
-        "the numeric sum keeps its scale and stays a Number, not an Integer",
+        "the numeric sum is exactly zero",
     );
 }
 
@@ -141,7 +143,7 @@ fn sum_without_a_from_clause_counts_booleans() {
     let result = rows("SELECT sum(number > 0)", &dirs);
     assert_eq!(
         result,
-        vec![vec![Value::Integer(2)]],
+        vec![vec![Value::Number(2.into())]],
         "the no-FROM accumulator must count true rows like the table one",
     );
 }

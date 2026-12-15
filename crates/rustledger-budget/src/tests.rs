@@ -12,7 +12,7 @@ fn budget(from: NaiveDate, account: &str, interval: Interval, amount: i64) -> Bu
         from,
         account: Account::new(account),
         interval,
-        amount: Decimal::from(amount),
+        amount: Number::from(amount),
         currency: Currency::new("USD"),
     }
 }
@@ -60,28 +60,24 @@ fn whole_period_accrues_the_exact_stated_amount() {
     )]);
     // Leap February: 29 days.
     assert_eq!(
-        b.accrue("Expenses:Food", "USD", d(2024, 2, 1), d(2024, 3, 1))
-            .unwrap(),
-        Decimal::from(400),
+        b.accrue("Expenses:Food", "USD", d(2024, 2, 1), d(2024, 3, 1)),
+        Number::from(400),
         "29-day February still totals exactly the monthly amount"
     );
     // Common February: 28 days.
     assert_eq!(
-        b.accrue("Expenses:Food", "USD", d(2025, 2, 1), d(2025, 3, 1))
-            .unwrap(),
-        Decimal::from(400)
+        b.accrue("Expenses:Food", "USD", d(2025, 2, 1), d(2025, 3, 1)),
+        Number::from(400)
     );
     // 31-day month.
     assert_eq!(
-        b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2024, 2, 1))
-            .unwrap(),
-        Decimal::from(400)
+        b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2024, 2, 1)),
+        Number::from(400)
     );
     // A whole year of a monthly budget is twelve months' worth.
     assert_eq!(
-        b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2025, 1, 1))
-            .unwrap(),
-        Decimal::from(4800)
+        b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2025, 1, 1)),
+        Number::from(4800)
     );
 }
 
@@ -95,14 +91,12 @@ fn partial_window_prorates_by_calendar_days() {
         Interval::Month,
         400,
     )]);
-    let got = b
-        .accrue("Expenses:Food", "USD", d(2024, 2, 1), d(2024, 2, 15))
-        .unwrap();
-    let want = Decimal::from(400) * Decimal::from(14) / Decimal::from(29);
+    let got = b.accrue("Expenses:Food", "USD", d(2024, 2, 1), d(2024, 2, 15));
+    let want = Number::from(400) * Number::from(14) / Number::from(29);
     assert_eq!(got, want);
     // Sanity: the fraction is a real 29-day denominator, not 28 or 30.
     assert!(
-        got > Decimal::from(193) && got < Decimal::from(194),
+        got > Number::from(193) && got < Number::from(194),
         "got {got}"
     );
 }
@@ -117,15 +111,13 @@ fn later_directive_supersedes_from_its_date() {
     ]);
     // May (old rate) + June (new rate).
     assert_eq!(
-        b.accrue("Expenses:Food", "USD", d(2024, 5, 1), d(2024, 7, 1))
-            .unwrap(),
-        Decimal::from(850)
+        b.accrue("Expenses:Food", "USD", d(2024, 5, 1), d(2024, 7, 1)),
+        Number::from(850)
     );
     // Whole year: Jan-May at 400, Jun-Dec at 450.
     assert_eq!(
-        b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2025, 1, 1))
-            .unwrap(),
-        Decimal::from(5 * 400 + 7 * 450)
+        b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2025, 1, 1)),
+        Number::from(5 * 400 + 7 * 450)
     );
 }
 
@@ -140,20 +132,17 @@ fn currencies_coexist_rather_than_superseding() {
         eur,
     ]);
     assert_eq!(
-        b.accrue("Expenses:Food", "USD", d(2024, 2, 1), d(2024, 3, 1))
-            .unwrap(),
-        Decimal::from(400),
+        b.accrue("Expenses:Food", "USD", d(2024, 2, 1), d(2024, 3, 1)),
+        Number::from(400),
         "the EUR entry must not supersede the USD one"
     );
     assert_eq!(
-        b.accrue("Expenses:Food", "USD", d(2024, 3, 1), d(2024, 4, 1))
-            .unwrap(),
-        Decimal::from(400)
+        b.accrue("Expenses:Food", "USD", d(2024, 3, 1), d(2024, 4, 1)),
+        Number::from(400)
     );
     assert_eq!(
-        b.accrue("Expenses:Food", "EUR", d(2024, 2, 1), d(2024, 3, 1))
-            .unwrap(),
-        Decimal::from(100)
+        b.accrue("Expenses:Food", "EUR", d(2024, 2, 1), d(2024, 3, 1)),
+        Number::from(100)
     );
 }
 
@@ -168,15 +157,13 @@ fn nothing_accrues_before_the_first_declaration() {
         300,
     )]);
     assert_eq!(
-        b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2024, 6, 1))
-            .unwrap(),
-        Decimal::ZERO
+        b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2024, 6, 1)),
+        Number::ZERO
     );
     // A window straddling the declaration picks up only the covered part.
     assert_eq!(
-        b.accrue("Expenses:Food", "USD", d(2024, 5, 1), d(2024, 7, 1))
-            .unwrap(),
-        Decimal::from(300),
+        b.accrue("Expenses:Food", "USD", d(2024, 5, 1), d(2024, 7, 1)),
+        Number::from(300),
         "May accrues nothing; June accrues the full month"
     );
 }
@@ -192,9 +179,8 @@ fn weekly_and_yearly_denominators() {
     )]);
     // 29 days of February at 10/day.
     assert_eq!(
-        w.accrue("Expenses:T", "USD", d(2024, 2, 1), d(2024, 3, 1))
-            .unwrap(),
-        Decimal::from(290)
+        w.accrue("Expenses:T", "USD", d(2024, 2, 1), d(2024, 3, 1)),
+        Number::from(290)
     );
     let y = Budgets::new(vec![budget(
         d(2024, 1, 1),
@@ -204,15 +190,13 @@ fn weekly_and_yearly_denominators() {
     )]);
     // A whole leap year is exactly the yearly figure.
     assert_eq!(
-        y.accrue("Expenses:T", "USD", d(2024, 1, 1), d(2025, 1, 1))
-            .unwrap(),
-        Decimal::from(3660)
+        y.accrue("Expenses:T", "USD", d(2024, 1, 1), d(2025, 1, 1)),
+        Number::from(3660)
     );
     // One day of a 366-day year.
     assert_eq!(
-        y.accrue("Expenses:T", "USD", d(2024, 3, 1), d(2024, 3, 2))
-            .unwrap(),
-        Decimal::from(3660) / Decimal::from(366)
+        y.accrue("Expenses:T", "USD", d(2024, 3, 1), d(2024, 3, 2)),
+        Number::from(3660) / Number::from(366)
     );
 }
 
@@ -229,9 +213,8 @@ fn quarters_anchor_to_calendar_boundaries() {
         910,
     )]);
     assert_eq!(
-        b.accrue("Expenses:T", "USD", d(2024, 4, 1), d(2024, 7, 1))
-            .unwrap(),
-        Decimal::from(910),
+        b.accrue("Expenses:T", "USD", d(2024, 4, 1), d(2024, 7, 1)),
+        Number::from(910),
         "Q2 accrues exactly the quarterly amount"
     );
 }
@@ -312,32 +295,19 @@ fn the_final_calendar_period_accrues_pro_rata_like_any_other() {
         Interval::Year,
         1200,
     )]);
-    let to_last_boundary = b
-        .accrue("Expenses:Food", "USD", d(2024, 1, 1), d(9999, 1, 1))
-        .expect("a representable total");
-    let past_it = b
-        .accrue("Expenses:Food", "USD", d(2024, 1, 1), d(9999, 12, 31))
-        .expect("extending the window must not discard the total");
-    assert!(to_last_boundary > Decimal::from(9_000_000));
+    let to_last_boundary = b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(9999, 1, 1));
+    let past_it = b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(9999, 12, 31));
+    assert!(to_last_boundary > Number::from(9_000_000));
 
     // 9999 is not a leap year, and the window stops one day short of its end.
-    let final_stub = Decimal::from(1200) * Decimal::from(364) / Decimal::from(365);
-    // Compared with a tolerance: differencing two ~9.5-million totals spends
-    // most of `Decimal`'s significant digits, so the last few of the quotient
-    // are not recoverable this way. The exact value is asserted below, on a
-    // window small enough to carry it.
-    let contributed = past_it - to_last_boundary;
-    assert!(
-        (contributed - final_stub).abs() < Decimal::new(1, 6),
-        "the final period must contribute its pro-rata share ({final_stub}), \
-         not zero — got {contributed}"
-    );
+    let final_stub = Number::from(1200) * Number::from(364) / Number::from(365);
+    assert_eq!(past_it - to_last_boundary, final_stub);
 
     // A window lying ENTIRELY inside that period is the case the dropped period
     // made indistinguishable from "nothing was budgeted".
     assert_eq!(
         b.accrue("Expenses:Food", "USD", d(9999, 1, 1), d(9999, 12, 31)),
-        Some(final_stub)
+        final_stub
     );
 }
 
@@ -381,7 +351,7 @@ fn the_final_period_still_has_a_length() {
 // safely inside them.
 // ---------------------------------------------------------------------------
 
-use rust_decimal::Decimal as Dec;
+use rustledger_core::Number as Dec;
 use rustledger_core::{Amount, Custom, Directive, MetaValue};
 
 fn custom(day: NaiveDate, values: Vec<MetaValue>) -> Directive {
@@ -686,16 +656,16 @@ fn accrue_over_an_empty_window_is_zero() {
     )]);
     assert_eq!(
         b.accrue("Expenses:Food", "USD", d(2024, 3, 5), d(2024, 3, 5)),
-        Some(Decimal::ZERO)
+        Number::ZERO
     );
     assert_eq!(
         b.accrue("Expenses:Food", "USD", d(2024, 3, 6), d(2024, 3, 5)),
-        Some(Decimal::ZERO)
+        Number::ZERO
     );
     // An unbudgeted pair accrues nothing rather than erroring.
     assert_eq!(
         b.accrue("Expenses:Food", "EUR", d(2024, 1, 1), d(2024, 2, 1)),
-        Some(Decimal::ZERO)
+        Number::ZERO
     );
 }
 
@@ -724,11 +694,11 @@ fn from_directives_indexes_what_it_parsed() {
     // A whole month at each rate, proving the entries are usable and ordered.
     assert_eq!(
         budgets.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2024, 2, 1)),
-        Some(Decimal::from(400))
+        Number::from(400)
     );
     assert_eq!(
         budgets.accrue("Expenses:Food", "USD", d(2024, 6, 1), d(2024, 7, 1)),
-        Some(Decimal::from(450))
+        Number::from(450)
     );
 }
 
@@ -747,13 +717,13 @@ fn accrue_skips_to_a_later_declaration_only_inside_the_window() {
     // Window ends exactly ON the declaration: nothing is in force in it.
     assert_eq!(
         b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2024, 6, 15)),
-        Some(Decimal::ZERO),
+        Number::ZERO,
         "a declaration on the exclusive end is outside the window"
     );
     // Window ends one day later: exactly one day accrues.
     assert_eq!(
         b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2024, 6, 16)),
-        Some(Decimal::from(10))
+        Number::from(10)
     );
 }
 
@@ -771,7 +741,7 @@ fn a_supersession_on_the_segment_boundary_does_not_resplit_it() {
     // January in full at 310, February in full at 290.
     assert_eq!(
         b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2024, 3, 1)),
-        Some(Decimal::from(600))
+        Number::from(600)
     );
     // And a mid-month supersession still splits: 14 days of Feb at 290/29 plus
     // 15 at 580/29.
@@ -779,11 +749,11 @@ fn a_supersession_on_the_segment_boundary_does_not_resplit_it() {
         budget(d(2024, 2, 1), "Expenses:Food", Interval::Month, 290),
         budget(d(2024, 2, 15), "Expenses:Food", Interval::Month, 580),
     ]);
-    let want = Decimal::from(290) * Decimal::from(14) / Decimal::from(29)
-        + Decimal::from(580) * Decimal::from(15) / Decimal::from(29);
+    let want = Number::from(290) * Number::from(14) / Number::from(29)
+        + Number::from(580) * Number::from(15) / Number::from(29);
     assert_eq!(
         mid.accrue("Expenses:Food", "USD", d(2024, 2, 1), d(2024, 3, 1)),
-        Some(want)
+        want
     );
 }
 
@@ -801,12 +771,12 @@ fn a_zero_day_segment_contributes_nothing() {
     // One single day, at the very start of a month: exactly 400/31.
     assert_eq!(
         b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2024, 1, 2)),
-        Some(Decimal::from(400) / Decimal::from(31))
+        Number::from(400) / Number::from(31)
     );
     // And the degenerate window contributes nothing at all.
     assert_eq!(
         b.accrue("Expenses:Food", "USD", d(2024, 1, 1), d(2024, 1, 1)),
-        Some(Decimal::ZERO)
+        Number::ZERO
     );
 }
 
@@ -850,7 +820,7 @@ fn a_sibling_sorting_inside_the_subtree_does_not_truncate_it() {
         .expect("the parent row must exist");
     assert_eq!(
         food.budgeted,
-        Some(Decimal::from(500)),
+        Number::from(500),
         "the parent aggregates its own 100 and the child's 400 — the siblings \
          that sort between them are not part of the subtree and must neither \
          be counted nor hide the child"
@@ -862,7 +832,7 @@ fn a_sibling_sorting_inside_the_subtree_does_not_truncate_it() {
             .iter()
             .find(|r| r.account == account)
             .unwrap_or_else(|| panic!("no row for {account}"));
-        assert_eq!(row.budgeted, Some(Decimal::from(want)), "{account}");
+        assert_eq!(row.budgeted, Number::from(want), "{account}");
     }
 }
 
@@ -909,8 +879,8 @@ fn the_indexed_lookups_agree_with_a_linear_scan() {
                     .iter()
                     .rfind(|e| e.account == account && e.currency == currency && e.from <= day);
                 assert_eq!(
-                    b.in_force(account, currency, day).map(|e| e.amount),
-                    want.map(|e| e.amount),
+                    b.in_force(account, currency, day).map(|e| e.amount.clone()),
+                    want.map(|e| e.amount.clone()),
                     "in_force({account}, {currency}, {day})"
                 );
 
@@ -943,8 +913,8 @@ fn the_indexed_lookups_agree_with_a_linear_scan() {
     // one in force that day, not the first and not an arbitrary one.
     assert_eq!(
         b.in_force("Expenses:Food", "USD", d(2024, 6, 1))
-            .map(|e| e.amount),
-        Some(Decimal::from(300))
+            .map(|e| e.amount.clone()),
+        Some(Number::from(300))
     );
 }
 
@@ -1022,7 +992,7 @@ fn an_unusable_account_is_quoted_back_readably() {
     c.values = vec![
         MetaValue::String("Expenses:food".to_string()),
         MetaValue::String("monthly".to_string()),
-        MetaValue::Amount(Amount::new(Decimal::from(400), "USD")),
+        MetaValue::Amount(Amount::new(Number::from(400), "USD")),
     ];
     let BudgetRead::Invalid(e) = read_budget(&c) else {
         panic!("a Fava-shaped directive with a bad account is ours to report");
@@ -1051,7 +1021,7 @@ fn all_rejected_says_whether_the_warnings_survived_the_filter() {
         c.values = vec![
             MetaValue::Account(Account::new(account)),
             MetaValue::String("fortnightly".to_string()),
-            MetaValue::Amount(Amount::new(Decimal::from(400), "USD")),
+            MetaValue::Amount(Amount::new(Number::from(400), "USD")),
         ];
         Directive::Custom(c)
     };
@@ -1111,8 +1081,8 @@ fn the_accrued_budget_takes_pythons_scale_for_the_ffi() {
         .iter()
         .find(|r| r.account == "Expenses:Food")
         .expect("the budgeted row must exist");
-    let budgeted = food.budgeted.expect("half a month is budgeted");
-    assert_eq!(budgeted, Decimal::new(35, 1), "7 * 15 / 30");
+    let budgeted = food.budgeted.clone();
+    assert_eq!(budgeted, Number::new(35, 1), "7 * 15 / 30");
     assert_eq!(
         budgeted.to_string(),
         "3.5",

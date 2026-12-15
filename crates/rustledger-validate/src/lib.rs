@@ -20,7 +20,6 @@
 //! | E1004 | Account close with non-zero balance |
 //! | E1005 | Invalid account name |
 //! | E2001 | Balance assertion failed |
-//! | E2002 | Balance exceeds explicit tolerance |
 //! | E2003 | Pad without subsequent balance |
 //! | E2004 | Retired in 0.25.0 (was: multiple pads for one balance) |
 //! | E2005 | Pad of a currency held at cost |
@@ -29,10 +28,11 @@
 //! | E3002 | Multiple missing amounts in transaction |
 //! | E3003 | Transaction has no postings |
 //! | E3004 | Transaction has single posting (warning) |
+//! | E3005 | Priced gain differs from booked gain (warning) |
 //! | E4001 | No matching lot for reduction |
 //! | E4002 | Insufficient units in lot |
 //! | E4003 | Ambiguous lot match |
-//! | E4004 | Arithmetic exceeded the representable decimal range |
+//! | E4004 | Cannot divide a cost by zero units |
 //! | E4005 | Negative cost amount |
 //! | E4006 | Zero units held at a cost |
 //! | E5001 | Currency not declared |
@@ -130,8 +130,8 @@ const PARALLEL_SORT_THRESHOLD: usize = 5000;
 /// out via rayon. Below this, the dispatch overhead outweighs the
 /// per-syscall savings.
 const PARALLEL_DOC_EXISTS_THRESHOLD: usize = 64;
-use rust_decimal::Decimal;
 use rustc_hash::{FxHashMap, FxHashSet};
+use rustledger_core::Number;
 use rustledger_core::fast_paths::{self, FastPath};
 use rustledger_core::{Account, BookingMethod, Commodity, Currency, Directive, Inventory};
 use rustledger_parser::{SYNTHESIZED_FILE_ID, Spanned};
@@ -193,15 +193,6 @@ pub struct ValidationOptions {
     /// Valid account type prefixes (from options like `name_assets`, `name_liabilities`, etc.).
     /// Defaults to `["Assets", "Liabilities", "Equity", "Income", "Expenses"]`.
     pub account_types: Vec<String>,
-    /// Whether to infer tolerance from cost (matches Python beancount's `infer_tolerance_from_cost`).
-    /// When true, tolerance for cost-based postings is calculated as: `units_quantum * cost_per_unit`.
-    pub infer_tolerance_from_cost: bool,
-    /// Tolerance multiplier (matches Python beancount's `inferred_tolerance_multiplier`).
-    /// Default is 0.5.
-    pub tolerance_multiplier: Decimal,
-    /// Per-currency default tolerances (matches Python beancount's `inferred_tolerance_default`).
-    /// e.g., `{"GBP": 0.004}` means GBP transactions tolerate up to 0.004 residual.
-    pub inferred_tolerance_default: FxHashMap<String, Decimal>,
     /// Default booking method for accounts without an explicit method on
     /// their `open` directive. Sourced from the file-level
     /// `option "booking_method"` (or the API-level `LoadOptions`
@@ -245,7 +236,7 @@ pub struct ValidationOptions {
     ///   unused (E2003) or padding a currency held at cost (E2005). Each
     ///   run after the first reports every `pad` unused once more.
     /// - each `balance` run compares every balance with its account
-    ///   (E2001, E2002), unpadded when it runs before the first `pad` run;
+    ///   (E2001), unpadded when it runs before the first `pad` run;
     ///   none compares nothing.
     /// - each `documents` run reports a missing `document` file (E8001);
     ///   none looks for none, whatever [`Self::check_documents`] says.
@@ -423,10 +414,6 @@ impl Default for ValidationOptions {
                 "Income".to_string(),
                 "Expenses".to_string(),
             ],
-            // Match Python beancount defaults
-            infer_tolerance_from_cost: false,
-            tolerance_multiplier: Decimal::new(5, 1), // 0.5
-            inferred_tolerance_default: FxHashMap::default(),
             default_booking_method: BookingMethod::default(),
             total_cost_lot_matching: false,
             source_lines: None,
@@ -505,27 +492,6 @@ impl ValidationOptions {
         self
     }
 
-    /// Set whether to infer tolerance from cost.
-    #[must_use]
-    pub const fn with_infer_tolerance_from_cost(mut self, infer: bool) -> Self {
-        self.infer_tolerance_from_cost = infer;
-        self
-    }
-
-    /// Set tolerance multiplier.
-    #[must_use]
-    pub const fn with_tolerance_multiplier(mut self, multiplier: Decimal) -> Self {
-        self.tolerance_multiplier = multiplier;
-        self
-    }
-
-    /// Set per-currency default tolerances.
-    #[must_use]
-    pub fn with_inferred_tolerance_default(mut self, defaults: FxHashMap<String, Decimal>) -> Self {
-        self.inferred_tolerance_default = defaults;
-        self
-    }
-
     /// Set the default booking method (file-level
     /// `option "booking_method"`). Accounts without an explicit method
     /// on their `open` directive inherit this rather than falling
@@ -575,15 +541,12 @@ pub(crate) struct PadState {
     /// group's own inventory (`rustledger_booking::PaddedAtCost`); the walk
     /// only reports it, at the balance.
     at_cost: FxHashMap<usize, Vec<(Account, rustledger_booking::PaddedAtCost)>>,
-    /// Pad amounts that could not be computed or applied, by the index of
-    /// the `balance` they were for.
-    failed: FxHashMap<usize, rustledger_booking::PadError>,
     /// The unused `pad`s the walk has reached, for `check_unused_pads`.
     pub(crate) unused_found: Vec<UnusedPadFound>,
     /// The padding the walk has applied so far, per account and currency,
     /// kept only when a `balance` run compares unpadded
     /// (`BuiltinPlugins::unpadded_balance_runs`), which takes it back out.
-    pub(crate) applied: FxHashMap<(Account, Currency), Decimal>,
+    pub(crate) applied: FxHashMap<(Account, Currency), rustledger_core::Number>,
 }
 
 /// An unused `pad` the late walk reached (E2003).
@@ -618,13 +581,6 @@ impl PadState {
                 .push(padding);
         }
         self.unused = plan.unused.iter().map(|u| u.pad).collect();
-        self.failed = plan.failed.into_iter().collect();
-    }
-
-    /// The pad amount that could not be computed or applied for the
-    /// `balance` at `index` (#1863), if any.
-    pub(crate) fn failure_of(&self, index: usize) -> Option<&rustledger_booking::PadError> {
-        self.failed.get(&index)
     }
 
     /// The "pad an entry with cost" of the padding inserted for the
@@ -686,19 +642,9 @@ pub struct BalanceActual {
     /// currency)` is NOT unique -- a ledger may assert the same account and
     /// currency twice on one date, with different amounts and therefore
     /// different differences (#2180).
-    pub asserted: rustledger_core::Decimal,
+    pub asserted: rustledger_core::Number,
     /// `computed − asserted` in `currency` (zero = exact match).
-    pub diff: rustledger_core::Decimal,
-    /// Whether `diff` was outside the assertion's tolerance, i.e. whether
-    /// this assertion FAILED.
-    ///
-    /// Not derivable from `diff`: a small non-zero difference is a pass when
-    /// it falls within the tolerance, explicit or inferred. Recorded from the
-    /// same comparison that raises the error, so a consumer never re-derives
-    /// the tolerance rule (#2180). `#balances.discrepancy` reports `diff`
-    /// only where this is true, matching beancount's `diff_amount`, which its
-    /// checker sets only on a failing entry.
-    pub exceeds_tolerance: bool,
+    pub diff: rustledger_core::Number,
 }
 
 /// Ledger state for validation.
@@ -722,7 +668,7 @@ pub struct LedgerState {
     /// The first `balance` assertion's number for each `(account, currency,
     /// date)`, as the late walk reached them. A later assertion on the same
     /// key with a different number is a duplicate (E2006).
-    balance_assertions: FxHashMap<(Account, Currency, NaiveDate), Decimal>,
+    balance_assertions: FxHashMap<(Account, Currency, NaiveDate), Number>,
     /// The padding the late walk applies, and the unused pads it reached.
     pads: PadState,
     /// Validation options.
@@ -814,7 +760,7 @@ pub struct LedgerState {
 ///
 /// - **The balance residual** of a transaction booking found balanced
 ///   exactly ([`rustledger_booking::BookingRecord::residual_zero`]): the
-///   check would find every currency's fast-tier residual zero and report
+///   check would find every currency's exact residual zero and report
 ///   nothing, so it is skipped (`validators::transaction::validate_transaction_late`).
 /// - **The inventory updates of the accounts nothing reads.** Late reads an
 ///   account's inventory only for a `balance` on it or an ancestor (the
@@ -1031,11 +977,11 @@ fn sum_account_subtree(
     index: &BTreeSet<Account>,
     account: &Account,
     currency: &Currency,
-) -> Decimal {
+) -> rustledger_core::Number {
     // The account itself (the `== A` arm of `is_subaccount_or_equal`).
     let mut total = inventories
         .get(account)
-        .map_or(Decimal::ZERO, |inv| inv.units(currency));
+        .map_or_else(rustledger_core::Number::default, |inv| inv.units(currency));
     // Its sub-accounts, by the shared range query.
     rustledger_core::for_each_strict_subaccount(index, account.as_str(), |sub| {
         if let Some(inv) = inventories.get(sub) {
@@ -1253,38 +1199,35 @@ fn validate_phase_inner<D: ValidatableDirective>(
         let reads_positions = rustledger_booking::pad_plan_reads_positions(
             keyed.iter().map(|(_, _, d)| d.directive()),
         );
-        let plan = rustledger_booking::plan_pads(
-            keyed.iter().map(|(_, i, d)| {
-                if !reads_positions {
-                    return (
-                        *i,
-                        d.directive(),
-                        rustledger_booking::SourcePosition::at_index(*i),
-                    );
-                }
-                let position = d.span_info().map_or(
+        let plan = rustledger_booking::plan_pads(keyed.iter().map(|(_, i, d)| {
+            if !reads_positions {
+                return (
+                    *i,
+                    d.directive(),
                     rustledger_booking::SourcePosition::at_index(*i),
-                    |(span, file_id)| {
-                        lines.as_ref().map_or_else(
-                            || {
-                                if rustledger_core::is_source_file_id(file_id) {
-                                    // After line 0, as any source line is.
-                                    rustledger_booking::SourcePosition::in_file(
-                                        span.start() + 1,
-                                        file_id,
-                                    )
-                                } else {
-                                    rustledger_booking::SourcePosition::from_plugin(0)
-                                }
-                            },
-                            |lines| lines.position(file_id, span.start()),
-                        )
-                    },
                 );
-                (*i, d.directive(), position)
-            }),
-            state.options.tolerance_multiplier,
-        );
+            }
+            let position = d.span_info().map_or(
+                rustledger_booking::SourcePosition::at_index(*i),
+                |(span, file_id)| {
+                    lines.as_ref().map_or_else(
+                        || {
+                            if rustledger_core::is_source_file_id(file_id) {
+                                // After line 0, as any source line is.
+                                rustledger_booking::SourcePosition::in_file(
+                                    span.start() + 1,
+                                    file_id,
+                                )
+                            } else {
+                                rustledger_booking::SourcePosition::from_plugin(0)
+                            }
+                        },
+                        |lines| lines.position(file_id, span.start()),
+                    )
+                },
+            );
+            (*i, d.directive(), position)
+        }));
         state.pads.load(plan);
     }
 
@@ -2241,7 +2184,7 @@ fn validate_commodity_precision_meta(comm: &Commodity, errors: &mut Vec<Validati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{
         Amount, Balance, Close, Document, MetaValue, NaiveDate, Note, Open, Pad, Posting,
         Transaction,
@@ -2305,8 +2248,7 @@ mod tests {
         for (name, amt) in fixture {
             let acct = Account::from(name);
             let mut inv = Inventory::new();
-            inv.add(rustledger_core::Position::simple(Amount::new(amt, "USD")))
-                .expect("fixture fits in Decimal");
+            inv.add(rustledger_core::Position::simple(Amount::new(amt, "USD")));
             state.inventories.insert(acct.clone(), inv);
             state.inventory_accounts.insert(acct);
         }
@@ -2325,7 +2267,7 @@ mod tests {
                 sum_account_subtree(&state.inventories, &state.inventory_accounts, &acct, &cur);
             let scan =
                 rustledger_core::sum_account_and_subaccounts(state.inventories.iter(), name, &cur)
-                    .expect("fixture fits in Decimal");
+                    .expect("fixture fits in Number");
             assert_eq!(indexed, scan, "indexed vs scan disagree for {name}");
         }
 
@@ -2629,17 +2571,8 @@ mod tests {
         }
     }
 
-    /// Test that balance assertions use inferred tolerance (matching Python beancount).
-    ///
-    /// Tolerance is derived from the balance assertion amount's precision, then multiplied by 2.
-    /// See: <https://github.com/beancount/beancount/blob/master/beancount/ops/balance.py>
-    /// Balance assertion with 2 decimal places: tolerance = 0.5 * 2 * 10^(-2) = 0.01.
     #[test]
-    fn test_validate_balance_assertion_within_tolerance() {
-        // Actual balance is 70.538, assertion is 70.53 (2 decimal places)
-        // Tolerance is derived from balance assertion: 0.5 * 2 * 10^(-2) = 0.01
-        // Difference is 0.008, which is less than tolerance (0.01)
-        // This should PASS (matching Python beancount behavior from issue #251)
+    fn balance_assertion_fails_for_a_subcent_difference() {
         let directives = vec![
             Directive::Open(
                 Open::new(date(2024, 1, 1), "Assets:Bank").with_currencies(vec!["ABC".into()]),
@@ -2659,23 +2592,22 @@ mod tests {
             Directive::Balance(Balance::new(
                 date(2024, 1, 16),
                 "Assets:Bank",
-                Amount::new(dec!(70.53), "ABC"), // 2 decimal places → tolerance = 0.01, diff = 0.008 < 0.01
+                Amount::new(dec!(70.53), "ABC"),
             )),
         ];
 
         let errors = validate(&directives);
         assert!(
-            errors.is_empty(),
-            "Balance within tolerance should pass: {errors:?}"
+            errors
+                .iter()
+                .any(|e| e.code == ErrorCode::BalanceAssertionFailed),
+            "{errors:?}"
         );
     }
 
-    /// Test that balance assertions fail when exceeding tolerance.
     #[test]
-    fn test_validate_balance_assertion_exceeds_tolerance() {
+    fn test_validate_balance_assertion_detects_fractional_difference() {
         // Actual balance is 70.538, assertion is 70.53 with explicit precision
-        // Balance assertion has 2 decimal places: tolerance = 0.5 * 2 * 10^(-2) = 0.01
-        // Difference is 0.012, which exceeds tolerance
         // This should FAIL
         let directives = vec![
             Directive::Open(
@@ -2696,7 +2628,7 @@ mod tests {
             Directive::Balance(Balance::new(
                 date(2024, 1, 16),
                 "Assets:Bank",
-                Amount::new(dec!(70.53), "ABC"), // 2 decimal places → tolerance = 0.01, diff = 0.012 > 0.01
+                Amount::new(dec!(70.53), "ABC"),
             )),
         ];
 
@@ -2705,7 +2637,7 @@ mod tests {
             errors
                 .iter()
                 .any(|e| e.code == ErrorCode::BalanceAssertionFailed),
-            "Balance exceeding tolerance should fail"
+            "A nonzero difference should fail"
         );
     }
 
@@ -3936,9 +3868,7 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn test_e2002_balance_exceeds_explicit_tolerance() {
-        // E2002: When a balance directive specifies an explicit tolerance and the
-        // actual balance exceeds it, we should get BalanceToleranceExceeded.
+    fn explicit_tolerance_cannot_hide_a_difference() {
         let directives = vec![
             Directive::Open(Open::new(date(2024, 1, 1), "Assets:Bank")),
             Directive::Open(Open::new(date(2024, 1, 1), "Income:Salary")),
@@ -3970,13 +3900,13 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| e.code == ErrorCode::BalanceToleranceExceeded),
-            "Expected E2002 BalanceToleranceExceeded, got: {errors:?}"
+                .any(|e| e.code == ErrorCode::BalanceAssertionFailed),
+            "Expected an exact balance failure, got {errors:?}"
         );
     }
 
     #[test]
-    fn test_e2002_balance_within_explicit_tolerance_passes() {
+    fn even_a_large_explicit_tolerance_cannot_hide_a_difference() {
         // When within explicit tolerance, no error should be raised
         let directives = vec![
             Directive::Open(Open::new(date(2024, 1, 1), "Assets:Bank")),
@@ -4006,11 +3936,10 @@ mod tests {
         let errors = validate(&directives);
 
         assert!(
-            !errors
+            errors
                 .iter()
-                .any(|e| e.code == ErrorCode::BalanceToleranceExceeded
-                    || e.code == ErrorCode::BalanceAssertionFailed),
-            "Expected no balance errors, got: {errors:?}"
+                .any(|e| e.code == ErrorCode::BalanceAssertionFailed),
+            "{errors:?}"
         );
     }
 
@@ -5292,7 +5221,7 @@ mod tests {
     fn test_phase_order_early_then_late_then_finalize() {
         // Pin the error emission ordering across phases:
         //   1. Early-phase errors  (E1001 AccountNotOpen)
-        //   2. Late-phase errors   (E2002 BalanceAssertionFailed)
+        //   2. Late-phase errors   (E2001 BalanceAssertionFailed)
         //   3. Finalize errors     (E2003 PadWithoutBalance)
         // Stable ordering matters for LSP diagnostics and CLI output;
         // accidental reordering of the pipeline would surface here.
@@ -5318,7 +5247,7 @@ mod tests {
                 "Assets:Other",
                 "Equity:Opening",
             )),
-            // Late: wrong amount → E2002. (Posted balance is 100 USD.)
+            // Late: wrong amount → E2001. (Posted balance is 100 USD.)
             Directive::Balance(Balance::new(
                 date(2024, 2, 1),
                 "Assets:Bank",
@@ -5336,7 +5265,7 @@ mod tests {
         let late_pos = codes
             .iter()
             .position(|c| *c == ErrorCode::BalanceAssertionFailed)
-            .unwrap_or_else(|| panic!("expected E2002 in {codes:?}"));
+            .unwrap_or_else(|| panic!("expected E2001 in {codes:?}"));
         let finalize_pos = codes
             .iter()
             .position(|c| *c == ErrorCode::PadWithoutBalance)
@@ -5767,7 +5696,7 @@ mod tests {
         directives
     }
 
-    fn balance(day: u32, number: Decimal, tolerance: Decimal) -> Balance {
+    fn balance(day: u32, number: Number, tolerance: Number) -> Balance {
         Balance::new(date(2020, 1, day), "Assets:A", Amount::new(number, "EUR"))
             .with_tolerance(tolerance)
     }
@@ -5781,10 +5710,20 @@ mod tests {
             balance(3, dec!(0.01), dec!(0.01)),
         ]);
         let errors = validate(&directives);
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].code, ErrorCode::DuplicateBalanceAssertion);
+        assert_eq!(errors.len(), 3, "{errors:?}");
         assert_eq!(
-            errors[0].message,
+            errors
+                .iter()
+                .filter(|e| e.code == ErrorCode::BalanceAssertionFailed)
+                .count(),
+            2
+        );
+        let duplicate = errors
+            .iter()
+            .find(|e| e.code == ErrorCode::DuplicateBalanceAssertion)
+            .unwrap();
+        assert_eq!(
+            duplicate.message,
             "Duplicate balance assertion with different amounts"
         );
         assert_eq!(ErrorCode::DuplicateBalanceAssertion.code(), "E2006");
@@ -5814,7 +5753,14 @@ mod tests {
             .filter(|e| e.code == ErrorCode::DuplicateBalanceAssertion)
             .count();
         assert_eq!(duplicates, 2, "{errors:?}");
-        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.code == ErrorCode::BalanceAssertionFailed)
+                .count(),
+            5
+        );
+        assert_eq!(errors.len(), 7, "{errors:?}");
     }
 
     #[test]
@@ -5832,10 +5778,7 @@ mod tests {
             "{errors:?}"
         );
         assert!(
-            codes.iter().any(|c| matches!(
-                c,
-                ErrorCode::BalanceAssertionFailed | ErrorCode::BalanceToleranceExceeded
-            )),
+            codes.contains(&ErrorCode::BalanceAssertionFailed),
             "{errors:?}"
         );
     }
@@ -5871,7 +5814,7 @@ mod budget_validation_tests {
                     MetaValue::Account(rustledger_core::Account::new("Expenses:Food")),
                     MetaValue::String("fortnightly".to_string()),
                     MetaValue::Amount(Amount {
-                        number: Decimal::from(400),
+                        number: Number::from(400),
                         currency: Currency::new("USD"),
                     }),
                 ],
@@ -5897,7 +5840,7 @@ mod budget_validation_tests {
                 MetaValue::Account(rustledger_core::Account::new("Expenses:Food")),
                 MetaValue::String("monthly".to_string()),
                 MetaValue::Amount(Amount {
-                    number: Decimal::from(400),
+                    number: Number::from(400),
                     currency: Currency::new("USD"),
                 }),
             ],

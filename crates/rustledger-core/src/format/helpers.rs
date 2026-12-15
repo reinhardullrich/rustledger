@@ -18,7 +18,6 @@ pub fn format_meta_value(value: &MetaValue, config: &super::FormatConfig) -> Str
         MetaValue::Amount(a) => super::format_amount_with(a, config),
         MetaValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         MetaValue::None => String::new(),
-        MetaValue::Int(i) => i.to_string(),
     }
 }
 
@@ -38,7 +37,7 @@ pub fn format_meta_value(value: &MetaValue, config: &super::FormatConfig) -> Str
 /// ```
 ///
 /// rustledger's parser reads all five the same way. So a negative number or
-/// amount that follows a bare number (`Number`/`Int`) has its number
+/// amount that follows a bare number (`Number`) has its number
 /// parenthesized, `(-1)` / `(-1) USD`, the one form both parsers read back as
 /// the same two values. Nothing else ends in a bare number: an amount ends in
 /// its currency, and a date is not a `number_expr`. A `None` value renders
@@ -56,10 +55,8 @@ pub fn push_custom_values(
         let text = render(value);
         // The text, not the sign: a signed zero renders `-0.00` and merges
         // just the same.
-        let negative = matches!(
-            value,
-            MetaValue::Number(_) | MetaValue::Int(_) | MetaValue::Amount(_)
-        ) && text.starts_with('-');
+        let negative =
+            matches!(value, MetaValue::Number(_) | MetaValue::Amount(_)) && text.starts_with('-');
         out.push(' ');
         if after_number && negative {
             // The number is the text up to the first blank: the whole of a
@@ -73,7 +70,7 @@ pub fn push_custom_values(
             out.push_str(&text);
         }
         if !matches!(value, MetaValue::None) {
-            after_number = matches!(value, MetaValue::Number(_) | MetaValue::Int(_));
+            after_number = matches!(value, MetaValue::Number(_));
         }
     }
 }

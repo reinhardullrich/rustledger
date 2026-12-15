@@ -7,8 +7,8 @@ use super::{
 };
 use crate::cmd::price::PriceResponse;
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use std::time::Duration;
 
 /// European Central Bank price source.
@@ -64,7 +64,7 @@ impl EcbSource {
         currency: &str,
         window: Option<DateWindow>,
         undated_fallback: Option<NaiveDate>,
-    ) -> Result<Vec<(NaiveDate, Decimal)>> {
+    ) -> Result<Vec<(NaiveDate, Number)>> {
         let url = self.build_url(&currency.to_uppercase(), window);
 
         let what = format!("Failed to fetch ECB rate for {currency}");
@@ -95,7 +95,7 @@ impl EcbSource {
     fn parse_series(
         json: &serde_json::Value,
         undated_fallback: Option<NaiveDate>,
-    ) -> Result<Vec<(NaiveDate, Decimal)>> {
+    ) -> Result<Vec<(NaiveDate, Number)>> {
         let datasets = json
             .get("dataSets")
             .and_then(serde_json::Value::as_array)
@@ -149,7 +149,7 @@ impl EcbSource {
 
     /// Latest single rate for a currency: the greatest-dated
     /// observation of a `lastNObservations=1` fetch.
-    fn fetch_rate(&self, currency: &str) -> Result<(Decimal, NaiveDate)> {
+    fn fetch_rate(&self, currency: &str) -> Result<(Number, NaiveDate)> {
         // Latest convention: an observation with an unresolvable date
         // is today-labeled, matching feed_date_or's LATEST rule (deep
         // review of #1804 restored this after the series refactor
@@ -229,7 +229,7 @@ impl PriceSource for EcbSource {
             if rate.is_zero() {
                 anyhow::bail!("Cannot invert zero rate for {ticker}");
             }
-            let inverted = Decimal::ONE / rate;
+            let inverted = Number::ONE / rate;
             return Ok(PriceResponse {
                 price: inverted,
                 currency,
@@ -332,7 +332,7 @@ impl PriceSource for EcbSource {
                 .filter(|(_, rate)| !rate.is_zero())
                 .map(|(date, rate)| PricePoint {
                     date,
-                    price: Decimal::ONE / rate,
+                    price: Number::ONE / rate,
                     currency: Some(currency.clone()),
                 })
                 .collect());
@@ -345,7 +345,7 @@ impl PriceSource for EcbSource {
         // the dispatch's on-or-before selection works with what joined.
         let ticker_series = self.fetch_series(&ticker, Some(window), None)?;
         let currency_series = self.fetch_series(&currency, Some(window), None)?;
-        let by_date: std::collections::HashMap<NaiveDate, Decimal> =
+        let by_date: std::collections::HashMap<NaiveDate, Number> =
             ticker_series.into_iter().collect();
         Ok(currency_series
             .into_iter()
@@ -356,7 +356,7 @@ impl PriceSource for EcbSource {
                 }
                 Some(PricePoint {
                     date,
-                    price: currency_rate / *ticker_rate,
+                    price: currency_rate / ticker_rate.clone(),
                     currency: Some(currency.clone()),
                 })
             })
@@ -475,7 +475,7 @@ mod tests {
         let source = EcbSource::new(Duration::from_secs(30));
         let request = PriceRequest::new("EUR", "EUR");
         let response = source.fetch_price(&request).unwrap();
-        assert_eq!(response.price, Decimal::ONE);
+        assert_eq!(response.price, Number::ONE);
         assert_eq!(response.currency, "EUR");
     }
 
@@ -491,7 +491,7 @@ mod tests {
         let mut request = PriceRequest::new("USD", "USD");
         request.date = Some(date);
         let response = source.fetch_price(&request).unwrap();
-        assert_eq!(response.price, Decimal::ONE);
+        assert_eq!(response.price, Number::ONE);
         assert_eq!(response.date, date);
     }
 }

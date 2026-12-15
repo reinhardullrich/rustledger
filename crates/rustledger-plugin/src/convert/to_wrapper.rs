@@ -108,7 +108,7 @@ pub(super) fn cost_to_data(cost: &CostSpec) -> CostData {
         // per-unit value use `CostNumberData::per_unit()`; those that
         // want the precise total (e.g. cost-basis reads matching
         // Python's `beancount.core.convert.get_cost`) use `total()`.
-        number: cost.number.map(|n| match n {
+        number: cost.number.clone().map(|n| match n {
             rustledger_core::CostNumber::PerUnit { value: d } => CostNumberData::PerUnit {
                 value: d.to_string(),
             },
@@ -169,7 +169,6 @@ pub(super) fn meta_value_to_data(value: &MetaValue) -> MetaValueData {
         MetaValue::None => MetaValueData::String(String::new()),
         // The plugin wire has no integer case; carry it as a numeric string
         // (plugins already see `Number` the same way).
-        MetaValue::Int(i) => MetaValueData::Number(i.to_string()),
     }
 }
 

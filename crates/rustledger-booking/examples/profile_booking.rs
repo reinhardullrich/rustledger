@@ -14,8 +14,8 @@
 //! deliberate space/time trade documented on `rustledger_core::Inventory`
 //! (issue #1086: O(1) snapshots for BQL JOURNAL at the cost of O(log N) lot ops).
 
-use rust_decimal_macros::dec;
 use rustledger_booking::book;
+use rustledger_core::dec;
 use rustledger_core::{
     Amount, BookingMethod, CostNumber, CostSpec, Directive, Posting, PriceAnnotation, Transaction,
 };
@@ -27,12 +27,14 @@ fn generate(accounts: usize, lots: usize) -> Vec<Directive> {
         let stock = format!("Assets:Stock{k}");
         // Acquisitions: one distinct-price lot per buy.
         for i in 0..lots {
-            let price = dec!(100) + rust_decimal::Decimal::from(i as i64);
+            let price = dec!(100) + rustledger_core::Number::from(i as i64);
             let buy = Transaction::new(date, "buy")
                 .with_synthesized_posting(
                     Posting::new(stock.clone(), Amount::new(dec!(1), "AAPL")).with_cost(
                         CostSpec::empty()
-                            .with_number(CostNumber::PerUnit { value: price })
+                            .with_number(CostNumber::PerUnit {
+                                value: price.clone(),
+                            })
                             .with_currency("USD"),
                     ),
                 )
@@ -41,12 +43,12 @@ fn generate(accounts: usize, lots: usize) -> Vec<Directive> {
         }
         // Reductions: empty cost `{}` -> FIFO match against the held lots.
         for i in 0..lots {
-            let price = dec!(150) + rust_decimal::Decimal::from(i as i64);
+            let price = dec!(150) + rustledger_core::Number::from(i as i64);
             let sell = Transaction::new(date, "sell")
                 .with_synthesized_posting(
                     Posting::new(stock.clone(), Amount::new(dec!(-1), "AAPL"))
                         .with_cost(CostSpec::empty())
-                        .with_price(PriceAnnotation::unit(Amount::new(price, "USD"))),
+                        .with_price(PriceAnnotation::unit(Amount::new(price.clone(), "USD"))),
                 )
                 .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(price, "USD")))
                 .with_synthesized_posting(Posting::auto("Income:Gains"));

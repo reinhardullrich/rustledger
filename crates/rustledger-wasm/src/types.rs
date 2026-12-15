@@ -95,6 +95,13 @@ pub struct Ledger {
     schemars(extend("required" = ["operating_currencies", "title"]))
 )]
 pub struct LedgerOptions {
+    /// Explicit display settings for PRINT, retained in the binary cache only.
+    #[serde(skip)]
+    pub(crate) display_precision: Vec<(String, u32)>,
+    #[serde(skip)]
+    pub(crate) render_commas: bool,
+    #[serde(skip)]
+    pub(crate) raw_plugins: Option<Vec<String>>,
     /// Operating currencies.
     pub operating_currencies: Vec<String>,
     /// Ledger title. Emitted as JSON `null` when no title is set
@@ -114,55 +121,29 @@ pub struct LedgerOptions {
 /// `serde_json::Value` (untyped), this crate emits a typed enum.
 /// Unifying the source-of-truth is tracked by issue #1200 item 2.
 ///
-/// The host's [`rustledger_core::MetaValue`] is richer than the wire
-/// type — `Account`/`Currency`/`Tag`/`Link`/`Date`/`Number` all
-/// flatten to JSON strings here, matching FFI-WASI behavior. JS
-/// consumers that need the strong type info should query the host
-/// via a typed API; this enum is the lossy-but-portable view.
-///
-/// Untagged on the wire: `"hello"` serializes as a string,
-/// `true` as a boolean, `null` as null, and an [`AmountValue`]
-/// `{number,currency}` as a plain object. The TypeScript union is
-/// `Record<string, string | boolean | {number, currency} | null>` —
-/// no raw JSON number arm because `MetaValue::Number` (`Decimal`)
-/// stringifies to preserve precision. Issue #1168 proposed
-/// `string | number | boolean | null`; we substitute the
-/// `{number,currency}` shape for `number` so cost-bearing metadata
-/// round-trips cleanly and so JS numeric literals don't silently
-/// alias into the wire (see the `meta_value_json_rejects_raw_json_number`
-/// test).
+/// Numbers use an exact string inside a single-field object. Amounts also
+/// carry a currency. Plain strings, including numeric-looking text, stay strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "ts-export", ts(export, export_to = "bindings/"))]
 pub enum MetaValueJson {
-    /// String/Account/Currency/Tag/Link/Date/Number — anything the
-    /// host can represent as a string, including `rust_decimal::Decimal`
-    /// values stringified to preserve precision (JSON numbers can't
-    /// represent arbitrary-precision decimals losslessly).
+    /// Strings, dates and typed references.
     String(String),
     /// Boolean values.
     Bool(bool),
-    /// Amount values (`{number, currency}`) — the only structured
-    /// shape that survives the round-trip. Same `{number, currency}`
-    /// envelope as [`AmountValue`] so JS consumers can branch on
-    /// shape without a discriminator tag.
-    ///
-    /// **Deserialize note**: serde's untagged-enum matcher accepts
-    /// extra fields in a JSON object (`#[serde(deny_unknown_fields)]`
-    /// can't be applied per-variant on an untagged enum without
-    /// breaking the wider match). A JS client sending
-    /// `{number: "100", currency: "USD", extra: "x"}` deserializes as
-    /// `Amount { number: "100", currency: "USD" }` with `extra`
-    /// silently dropped. Output-side consumers (the production path)
-    /// are unaffected; treat `Deserialize` here as best-effort and
-    /// validate at the host boundary if you need stricter checks.
+    /// Amount with a currency. Match this before a bare number.
     Amount {
         /// The decimal quantity, stringified for precision.
         number: String,
         /// The currency code.
         currency: String,
+    },
+    /// Exact numeric metadata.
+    Number {
+        /// Decimal or reduced fraction in journal syntax.
+        number: String,
     },
     /// Absent / null metadata value. Deserializes from JSON `null`;
     /// serializes to JSON `null`. (Serde supports unit variants in
@@ -221,7 +202,7 @@ pub struct TypedValueJson {
         )
     )]
     pub value_type: String,
-    /// Variant payload (see [`MetaValueJson`] for the four shapes).
+    /// Variant payload (see [`MetaValueJson`]).
     pub value: MetaValueJson,
 }
 
@@ -785,10 +766,6 @@ pub enum CellValue {
     Null,
     /// String value.
     String(String),
-    /// Integer value. ts-rs defaults `i64` to `bigint`, but the JSON
-    /// wire emits it as a plain Number -- override to `number` so the
-    /// TS shape matches what JS consumers actually receive.
-    Integer(#[cfg_attr(feature = "ts-export", ts(type = "number"))] i64),
     /// Boolean value.
     Boolean(bool),
     /// Amount with number and currency.

@@ -5,8 +5,8 @@
 //! - Currency completions: show price history
 
 use lsp_types::{CompletionItem, Documentation, MarkupContent, MarkupKind};
-use rustledger_core::Decimal;
 use rustledger_core::Directive;
+use rustledger_core::Number;
 use rustledger_parser::Spanned;
 
 use super::utils::is_account_like;
@@ -141,7 +141,7 @@ fn resolve_currency_documentation(
     currency: &str,
     directives: &[Spanned<Directive>],
 ) -> (Documentation, Option<String>) {
-    let mut prices: Vec<(rustledger_core::NaiveDate, Decimal, String)> = Vec::new();
+    let mut prices: Vec<(rustledger_core::NaiveDate, Number, String)> = Vec::new();
     let mut usage_count = 0;
 
     for spanned in directives {
@@ -149,7 +149,7 @@ fn resolve_currency_documentation(
             Directive::Price(price) if price.currency.as_ref() == currency => {
                 prices.push((
                     price.date,
-                    price.amount.number,
+                    price.amount.number.clone(),
                     price.amount.currency.to_string(),
                 ));
             }

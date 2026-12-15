@@ -144,7 +144,6 @@ option "booking_method" "FIFO"
 | `booking_method`             | FIFO, LIFO, AVERAGE, etc.                         | STRICT                    |
 | `account_previous_balances`  | Opening-balances account, a leaf under `name_equity` | `Opening-Balances`     |
 | `account_current_earnings`   | Current earnings account, a leaf under `name_equity` | `Earnings:Current`     |
-| `inferred_tolerance_default` | Per-currency balance tolerance (e.g. `USD:0.005`) | (none)                    |
 
 ### Booking Methods
 

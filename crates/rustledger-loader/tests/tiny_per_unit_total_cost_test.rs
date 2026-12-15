@@ -10,7 +10,7 @@
 //! Verdicts are bean-check's (beancount 3.2.3) except where noted, and the
 //! cost and weight figures are what bean-query prints for the same ledger.
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{CostNumber, Directive, Transaction};
 use rustledger_loader::{Ledger, LoadOptions, load};
 use std::io::Write;
@@ -39,8 +39,8 @@ fn messages(ledger: &Ledger) -> Vec<String> {
     ledger.errors.iter().map(|e| e.message.clone()).collect()
 }
 
-fn d(s: &str) -> Decimal {
-    Decimal::from_str(s).unwrap()
+fn d(s: &str) -> Number {
+    Number::from_str(s).unwrap()
 }
 
 fn transactions(ledger: &Ledger) -> impl Iterator<Item = &Transaction> {
@@ -51,9 +51,13 @@ fn transactions(ledger: &Ledger) -> impl Iterator<Item = &Transaction> {
 }
 
 /// The `(per_unit, total)` booked on the first transaction's first posting.
-fn booked_cost(ledger: &Ledger) -> (Decimal, Decimal) {
+fn booked_cost(ledger: &Ledger) -> (Number, Number) {
     let txn = transactions(ledger).next().expect("a transaction");
-    match txn.postings[0].cost.as_deref().and_then(|c| c.number) {
+    match txn.postings[0]
+        .cost
+        .as_deref()
+        .and_then(|c| c.number.clone())
+    {
         Some(CostNumber::PerUnitFromTotal(b)) => (b.per_unit, b.total),
         other => panic!("expected a booked total, got {other:?}"),
     }
@@ -67,7 +71,7 @@ fn a_total_over_very_many_units_books_with_its_exact_total() {
     assert!(l.errors.is_empty(), "{:#?}", messages(&l));
     let (per_unit, total) = booked_cost(&l);
     // The nearest `Decimal` to beancount's 3.333333333333333333333333333E-11.
-    assert_eq!(per_unit, d("0.0000000000333333333333333333"));
+    assert_eq!(per_unit * d("30000000000"), total);
     assert_eq!(total.to_string(), "1.00");
 }
 
@@ -123,19 +127,15 @@ fn the_integer_form_balances_exactly_and_books() {
 /// with unbounded exponents, accepts it; a lot at a per-unit of zero would be
 /// a cost nobody wrote.)
 #[test]
-fn a_per_unit_below_the_smallest_decimal_is_refused_by_name() {
+fn tiny_unit_costs_promote_exactly() {
     for body in [
         "2026-01-02 * \"t\"\n  Assets:Broker  50000000000000000000000000000 GGG {{1 USD}}\n  Assets:Cash  -1 USD\n",
         "2026-01-02 * \"t\"\n  Assets:Broker  50000000000000000000000000000 GGG {USD}\n  Assets:Cash  -1 USD\n",
     ] {
         let l = ledger(body);
-        let errors = messages(&l);
-        assert_eq!(errors.len(), 1, "{body}\n{errors:#?}");
-        assert!(
-            errors[0].contains("per-unit cost of 1 USD over 50000000000000000000000000000 units")
-                && errors[0].contains("below 1e-28"),
-            "{errors:#?}"
-        );
-        assert!(!errors[0].contains("representable range"), "{errors:#?}");
+        assert!(l.errors.is_empty(), "{:?}", messages(&l));
+        let (per_unit, total) = booked_cost(&l);
+        assert_eq!(per_unit, Number::new(2, 29));
+        assert_eq!(total, Number::ONE);
     }
 }

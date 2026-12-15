@@ -115,14 +115,9 @@ fn test_price_column_and_implicit_prices_take_the_cost_currency() {
     );
 }
 
-/// With `infer_tolerance_from_cost`, the completed price widens the
-/// transaction's tolerance in the cost currency, as the same price written
-/// with its currency does: units quantum 0.05 times cost 0.1 plus price 0.2
-/// is 0.015 USD, which covers the -0.01 USD residual. Beancount 3.2.3 accepts
-/// this file (its balance check reads the booked price) and refuses it with
-/// the price removed (tolerance 0.005).
+/// Cost determines the exact transaction weight even with a price.
 #[test]
-fn test_completed_price_widens_the_inferred_tolerance() {
+fn test_completed_price_cannot_hide_a_difference() {
     let bin = common::rledger_binary();
     let check = |ledger: &str| {
         let mut f = tempfile::Builder::new()
@@ -146,17 +141,19 @@ fn test_completed_price_widens_the_inferred_tolerance() {
                Assets:C  -0.16 USD\n"
         )
     };
-    for price in [" @ 0.2", " @ 0.2 USD"] {
-        let out = check(&ledger(price));
-        assert!(
-            out.status.success(),
-            "`{price}` should balance within 0.015 USD: {}{}",
+    for price in ["", " @ 0.2", " @ 0.2 USD"] {
+        let journal = ledger(price);
+        let out = check(&journal);
+        let diagnostics = format!(
+            "{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        assert!(!out.status.success());
+        assert!(
+            diagnostics.contains("E3001") && diagnostics.contains("-0.01 USD"),
+            "{diagnostics}"
+        );
+        assert!(check(&journal.replace("-0.16", "-0.15")).status.success());
     }
-    assert!(
-        !check(&ledger("")).status.success(),
-        "without the price the tolerance is 0.005 USD and -0.01 USD is an imbalance"
-    );
 }

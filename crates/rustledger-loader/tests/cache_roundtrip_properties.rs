@@ -301,3 +301,23 @@ fn test_into_load_result_rederives_document_root_warning() {
     assert_eq!(hit.options.warnings, fresh.options.warnings);
     rustledger_loader::invalidate_cache_in(&file, &no_env());
 }
+
+#[test]
+fn archive_preserves_fractional_and_wide_amounts() {
+    use rustledger_core::{Directive, Number};
+    let temp = fixture_dir();
+    let file = temp.path().join("exact.bean");
+    std::fs::write(&file, "2024-01-01 * \"exact\"\n  Assets:A (100 / 3) EUR\n  Assets:B 987654321098765432109876543210.01 EUR\n").unwrap();
+    let cached = cache_round_trip(&file);
+    let Directive::Transaction(tx) = &cached.directives[0].value else {
+        panic!("expected transaction")
+    };
+    assert_eq!(
+        tx.postings[0].value.amount().unwrap().number,
+        Number::from(100) / 3
+    );
+    assert_eq!(
+        tx.postings[1].value.amount().unwrap().number.to_string(),
+        "987654321098765432109876543210.01"
+    );
+}

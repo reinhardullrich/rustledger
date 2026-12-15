@@ -304,7 +304,7 @@ mod tests {
         directives.push(Directive::Balance(Balance::new(
             "2024-01-03".parse().unwrap(),
             "Assets:Bank",
-            Amount::new(rust_decimal::Decimal::new(100, 0), "USD"),
+            Amount::new(rustledger_core::Number::new(100, 0), "USD"),
         )));
         let shape: Vec<String> = chronological(directives)
             .iter()

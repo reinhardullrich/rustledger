@@ -7,14 +7,14 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use rust_decimal::Decimal;
 use rustledger_booking::BookingEngine;
+use rustledger_core::Number;
 use rustledger_core::{
     Amount, BookedCost, BookingMethod, CostNumber, CostSpec, IncompleteAmount, NaiveDate, Posting,
     Transaction,
 };
 
-/// A decimal drawn from the whole of `Decimal`'s domain.
+/// A decimal drawn from the whole of `Number`'s domain.
 ///
 /// Every money value in this target used to come from `i32` cents and every
 /// unit count from a `u16`, so the largest quotient `total / |units|` it could
@@ -27,12 +27,12 @@ use rustledger_core::{
 /// the booking RULES badly -- lot matching, interpolation and tolerance need
 /// plausible ledgers -- so roughly one draw in eight comes from the edges and
 /// one in eight from anywhere in the domain.
-#[derive(Debug, Clone, Copy)]
-struct FuzzAmount(Decimal);
+#[derive(Debug, Clone)]
+struct FuzzAmount(Number);
 
 /// Values at and around the limits, where the arithmetic gives way.
 ///
-/// `Decimal::MAX`, its negation, the smallest representable magnitude, and the
+/// `Number::MAX`, its negation, the smallest representable magnitude, and the
 /// small integers that divide badly. A quotient of `MAX / 1e-28` is what an
 /// unchecked division panics on.
 ///
@@ -40,17 +40,17 @@ struct FuzzAmount(Decimal);
 /// needs a fallback for the parse, and a typo in one entry would then disable
 /// that edge silently and forever -- the generator would keep reporting a
 /// clean run it was no longer capable of dirtying.
-fn edge_values() -> [Decimal; 9] {
+fn edge_values() -> [Number; 9] {
     [
-        Decimal::MAX,
-        -Decimal::MAX,
-        Decimal::new(1, 28),
-        Decimal::new(-1, 28),
-        Decimal::ZERO,
-        Decimal::ONE,
-        Decimal::NEGATIVE_ONE,
-        Decimal::new(3, 0),
-        Decimal::new(1, 1),
+        Number::MAX,
+        -Number::MAX,
+        Number::new(1, 28),
+        Number::new(-1, 28),
+        Number::ZERO,
+        Number::ONE,
+        Number::NEGATIVE_ONE,
+        Number::new(3, 0),
+        Number::new(1, 1),
     ]
 }
 
@@ -63,7 +63,7 @@ impl<'a> Arbitrary<'a> for FuzzAmount {
             0 => {
                 let edges = edge_values();
                 let pick = usize::from(u8::arbitrary(u)?) % edges.len();
-                edges[pick]
+                edges[pick].clone()
             }
             // Anywhere in the domain: a full-width mantissa with any scale the
             // type allows. `try_from_i128_with_scale` rather than the
@@ -84,11 +84,11 @@ impl<'a> Arbitrary<'a> for FuzzAmount {
                     magnitude
                 };
                 let scale = u32::from(u8::arbitrary(u)?) % 29;
-                Decimal::try_from_i128_with_scale(mantissa, scale).unwrap_or(Decimal::ZERO)
+                Number::try_from_i128_with_scale(mantissa, scale).unwrap_or(Number::ZERO)
             }
             // Ordinary money, which is what the target generated exclusively
             // before and still needs for the rules that are not about limits.
-            _ => Decimal::new(i64::from(i32::arbitrary(u)?), 2),
+            _ => Number::new(i64::from(i32::arbitrary(u)?), 2),
         };
         Ok(Self(value))
     }
@@ -186,7 +186,7 @@ struct FuzzTransaction {
 /// A prior buy transaction to populate inventory before the main transaction.
 #[derive(Debug, Arbitrary)]
 struct FuzzPriorBuy {
-    /// Units to buy. A `Decimal`, not a `u16`: fractional lots are ordinary
+    /// Units to buy. A `Number`, not a `u16`: fractional lots are ordinary
     /// in real ledgers (`1.763 VIIIX {{300.00 USD}}`) and were unreachable
     /// here, so nothing involving them was ever generated (#2340).
     units: FuzzAmount,
@@ -230,19 +230,12 @@ fuzz_target!(|input: FuzzTransaction| {
 
     // Build prior inventory state with buy transactions
     for (i, buy) in input.prior_buys.iter().take(5).enumerate() {
-        let (units, cost) = (buy.units.0, buy.cost.0);
+        let (units, cost) = (buy.units.0.clone(), buy.cost.0.clone());
         if units.is_zero() || cost.is_zero() {
             continue;
         }
         let buy_date = make_date(buy.year_offset, 1, 1);
-        // Checked: the generator now reaches values whose product leaves the
-        // range, and a bare `*` PANICS there -- in the harness, which would be
-        // reported as a finding against the engine (#2340).
-        // Negation is safe -- `Decimal`'s range is symmetric, `MIN == -MAX` --
-        // so only the product needs checking.
-        let Some(counter_amount) = units.checked_mul(cost).map(|v| -v) else {
-            continue;
-        };
+        let counter_amount = -(&units * &cost);
 
         let posting = Posting::new("Assets:Stock", Amount::new(units, "CORP")).with_cost(
             CostSpec::empty()
@@ -280,7 +273,7 @@ fuzz_target!(|input: FuzzTransaction| {
                 Posting::with_incomplete(account, IncompleteAmount::CurrencyOnly(currency.into()));
             txn = txn.with_synthesized_posting(posting);
         } else {
-            let amount = Amount::new(fuzz_posting.amount.0, currency);
+            let amount = Amount::new(fuzz_posting.amount.0.clone(), currency);
             let mut posting = Posting::new(account, amount);
 
             if let Some(ref cost) = fuzz_posting.cost {
@@ -294,24 +287,29 @@ fuzz_target!(|input: FuzzTransaction| {
                     // that's intentional, to stress trust-boundary
                     // code in other crates that consume CostSpec.
                     let cn = match n {
-                        FuzzCostNumber::PerUnit { value } => {
-                            CostNumber::PerUnit { value: value.0 }
-                        }
-                        FuzzCostNumber::Total { value } => CostNumber::Total { value: value.0 },
+                        FuzzCostNumber::PerUnit { value } => CostNumber::PerUnit {
+                            value: value.0.clone(),
+                        },
+                        FuzzCostNumber::Total { value } => CostNumber::Total {
+                            value: value.0.clone(),
+                        },
                         FuzzCostNumber::PerUnitFromTotal { per_unit, total } => {
                             CostNumber::PerUnitFromTotal(
-                            // `from_fuzz_unchecked` exists specifically
-                            // for this case — the fuzzer deliberately
-                            // generates inconsistent (per_unit, total)
-                            // pairs to stress downstream consumers
-                            // (residual math, format rendering,
-                            // fingerprint hashing) that read
-                            // `b.per_unit` and `b.total` without
-                            // re-validating. Distinct from
-                            // `from_archive_bytes_trusted` so grep
-                            // tells trusted archive readers apart
-                            // from fuzz pathological-input generators.
-                            BookedCost::from_fuzz_unchecked(per_unit.0, total.0),
+                                // `from_fuzz_unchecked` exists specifically
+                                // for this case — the fuzzer deliberately
+                                // generates inconsistent (per_unit, total)
+                                // pairs to stress downstream consumers
+                                // (residual math, format rendering,
+                                // fingerprint hashing) that read
+                                // `b.per_unit` and `b.total` without
+                                // re-validating. Distinct from
+                                // `from_archive_bytes_trusted` so grep
+                                // tells trusted archive readers apart
+                                // from fuzz pathological-input generators.
+                                BookedCost::from_fuzz_unchecked(
+                                    per_unit.0.clone(),
+                                    total.0.clone(),
+                                ),
                             )
                         }
                     };

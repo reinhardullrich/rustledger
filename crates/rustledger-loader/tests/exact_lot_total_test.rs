@@ -19,15 +19,9 @@ fn load_source(source: &str) -> Ledger {
     load(f.path(), &LoadOptions::default()).expect("the ledger loads")
 }
 
-/// A whole sale of a compound-cost lot whose exact residual is `-0.005`,
-/// exactly the transaction's tolerance: balanced, as bean-check 3.2.3 finds
-/// it. The per-unit cost `95.13896103896103896103896104` is rounded up, and
-/// the balance weighed `19.25` of it, `1831.42500000000000000000000002`, so
-/// the residual went `2e-26` past the tolerance and rledger reported
-/// `E3001`. The sale now carries the lot's exact total, and the residual is
-/// computed exactly.
+/// The gain must include the last half cent of the compound lot's basis.
 #[test]
-fn a_whole_sale_of_a_compound_lot_balances_at_the_tolerance_edge() {
+fn a_whole_sale_of_a_compound_lot_balances_with_the_exact_gain() {
     let ledger = load_source(
         "2024-01-01 open Assets:Cash
 2024-01-01 open Income:Gains
@@ -45,10 +39,9 @@ fn a_whole_sale_of_a_compound_lot_balances_at_the_tolerance_edge() {
     assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
 }
 
-/// A residual just past the tolerance is still refused: the check is exact,
-/// not lax. The same sale with the gain stated a cent short is off by `0.015`.
+/// A stated gain that leaves 0.015 USD unbalanced must fail.
 #[test]
-fn an_exact_residual_past_the_tolerance_is_still_an_error() {
+fn a_stated_gain_that_leaves_a_residual_is_an_error() {
     let ledger = load_source(
         "2024-01-01 open Assets:Cash
 2024-01-01 open Income:Gains
@@ -73,7 +66,7 @@ fn an_exact_residual_past_the_tolerance_is_still_an_error() {
 /// `3527.24`. Beancount weighs its rounded per-unit cost, making the gain
 /// `3527.245000000000000000000001`, and books `3527.25`.
 #[test]
-fn an_interpolated_gain_at_a_half_cent_tie_rounds_the_exact_total() {
+fn an_interpolated_gain_preserves_a_half_cent() {
     let ledger = load_source(
         "2024-01-01 open Assets:Cash
 2024-01-01 open Income:Gains
@@ -87,7 +80,14 @@ fn an_interpolated_gain_at_a_half_cent_tie_rounds_the_exact_total() {
   Income:Gains
 ",
     );
-    assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
+    // The cash is 0.00125 below the quoted proceeds. Report the difference
+    // without modifying the exact gain inferred from the settlement.
+    let [warning] = ledger.errors.as_slice() else {
+        panic!("{:?}", ledger.errors)
+    };
+    assert_eq!(warning.code, "E3005");
+    assert_eq!(warning.severity, rustledger_loader::ErrorSeverity::Warning);
+    assert!(warning.message.contains("difference -0.00125 USD"));
     let gain = ledger
         .directives
         .iter()
@@ -103,5 +103,78 @@ fn an_interpolated_gain_at_a_half_cent_tie_rounds_the_exact_total() {
         })
         .and_then(|p| p.value.units.as_ref())
         .map(ToString::to_string);
-    assert_eq!(gain.as_deref(), Some("3527.24 USD"));
+    assert_eq!(
+        gain.unwrap()
+            .parse::<rustledger_core::Amount>()
+            .unwrap()
+            .number,
+        rustledger_core::Number::new(3527245, 3)
+    );
+}
+
+#[test]
+fn sale_warning_handles_covers_with_and_without_explicit_fees() {
+    for (cash, fee, warn) in [
+        ("-28", "", true),
+        ("-30", "", false),
+        ("-31", "  Expenses:Fee 1 USD", false),
+        ("-29", "  Expenses:Fee 1 USD", true),
+    ] {
+        let ledger = load_source(&format!(
+            r#"2024-01-01 open Assets:Cash
+2024-01-01 open Income:Gains
+2024-01-01 open Expenses:Fee
+2024-01-01 open Assets:Broker ABC "FIFO"
+2024-01-02 * "short"
+  Assets:Broker -2 ABC {{20 USD}}
+  Assets:Cash
+2024-01-03 * "cover"
+  Assets:Broker 2 ABC {{}} @@ 30 USD
+  Assets:Cash {cash} USD
+  Income:Gains
+{fee}
+"#
+        ));
+        if warn {
+            assert_eq!(ledger.errors.len(), 1, "{:?}", ledger.errors);
+            assert_eq!(ledger.errors[0].code, "E3005");
+            assert!(ledger.errors[0].message.contains("difference -2 USD"));
+        } else {
+            assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
+        }
+    }
+}
+
+#[test]
+fn priced_sale_reconciles_separate_expenses() {
+    for (cash, warning) in [(71, false), (59, true)] {
+        let ledger = load_source(&format!(
+            r#"2024-01-01 open Assets:Cash
+2024-01-01 open Income:Gains
+2024-01-01 open Expenses:Fees
+2024-01-01 open Assets:Broker ABC "FIFO"
+2024-01-02 * "first"
+  Assets:Broker 3 ABC {{10 EUR}}
+  Assets:Cash
+2024-01-03 * "second"
+  Assets:Broker 2 ABC {{20 EUR}}
+  Assets:Cash
+2024-01-04 * "sale"
+  Assets:Broker -4 ABC {{}} @ 18 EUR
+  Assets:Cash {cash} EUR
+  Expenses:Fees 1 EUR
+  Income:Gains
+"#
+        ));
+        assert_eq!(
+            ledger.errors.len(),
+            usize::from(warning),
+            "{:?}",
+            ledger.errors
+        );
+        if warning {
+            assert_eq!(ledger.errors[0].code, "E3005");
+            assert!(ledger.errors[0].message.contains("difference 12 EUR"));
+        }
+    }
 }

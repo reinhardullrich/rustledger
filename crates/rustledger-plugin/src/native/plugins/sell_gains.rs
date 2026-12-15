@@ -1,8 +1,7 @@
 //! Cross-check a sale's proceeds against its price.
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::PriceKind;
-use rustledger_core::decimal::add_python_scale;
 
 use crate::types::{
     DirectiveData, PluginError, PluginInput, PluginOp, PluginOutput, PostingData,
@@ -17,21 +16,13 @@ use super::utils::at_entry;
 ///
 /// For a transaction whose postings at cost all carry a price, the priced
 /// value of those postings (`-units × price`) must match, currency by
-/// currency and within twice the transaction's tolerance, the weight of its
+/// currency, exactly the weight of the
 /// postings to Assets, Liabilities, Equity and Expenses accounts (Income is
 /// left out: that is the gain the check lets you elide).
 ///
 /// This replaces a check of rledger's own (#2600) that only warned when a
 /// priced sale had no Income or Expenses posting at all, and so missed the
 /// typo in the proceeds this plugin exists to catch.
-///
-/// The tolerance is inferred as beancount infers it, with the ledger's
-/// `inferred_tolerance_default`, `tolerance_multiplier` and
-/// `infer_tolerance_from_cost` options, and leaving out a posting booking
-/// interpolated (its precision is booking's, not the ledger's): a cash leg
-/// booking computed as `40.00` allows no slack. Plugins were given neither
-/// the options nor the interpolation mark before #2653, so this used
-/// beancount's default options and counted that leg's precision.
 ///
 /// Amounts tied in beancount's print order (same-length currencies outside
 /// its list, equal numbers) print in the order the postings come in, which
@@ -48,12 +39,12 @@ pub struct SellGainsPlugin;
 /// beancount `Inventory` of plain amounts keeps them; a currency summing to
 /// zero is dropped, as the inventory drops an empty position.
 #[derive(Default, Clone)]
-struct Amounts(Vec<(String, Decimal)>);
+struct Amounts(Vec<(String, Number)>);
 
 impl Amounts {
-    fn add(&mut self, currency: &str, number: Decimal) {
+    fn add(&mut self, currency: &str, number: Number) {
         if let Some(i) = self.0.iter().position(|(c, _)| c == currency) {
-            let sum = add_python_scale(self.0[i].1, number);
+            let sum = &self.0[i].1 + &number;
             if sum.is_zero() {
                 self.0.remove(i);
             } else {
@@ -64,8 +55,11 @@ impl Amounts {
         }
     }
 
-    fn get(&self, currency: &str) -> Option<Decimal> {
-        self.0.iter().find(|(c, _)| c == currency).map(|(_, n)| *n)
+    fn get(&self, currency: &str) -> Option<Number> {
+        self.0
+            .iter()
+            .find(|(c, _)| c == currency)
+            .map(|(_, n)| n.clone())
     }
 }
 
@@ -79,7 +73,7 @@ impl std::fmt::Display for Amounts {
             .iter()
             .map(|(currency, number)| {
                 rustledger_core::Position::simple(rustledger_core::Amount::new(
-                    *number,
+                    number.clone(),
                     currency.as_str(),
                 ))
             })
@@ -88,12 +82,12 @@ impl std::fmt::Display for Amounts {
     }
 }
 
-fn number(text: &str) -> Option<Decimal> {
+fn number(text: &str) -> Option<Number> {
     text.parse().ok()
 }
 
 /// A posting's price as `(number, kind, currency)`, when complete.
-fn price_of(posting: &PostingData) -> Option<(Decimal, PriceKind, &str)> {
+fn price_of(posting: &PostingData) -> Option<(Number, PriceKind, &str)> {
     match posting.price.as_ref()?.view() {
         PriceAnnotationView::Unit(a) => Some((number(&a.number)?, PriceKind::Unit, &a.currency)),
         PriceAnnotationView::Total(a) => Some((number(&a.number)?, PriceKind::Total, &a.currency)),
@@ -113,8 +107,6 @@ impl NativePlugin for SellGainsPlugin {
     fn process(&self, input: PluginInput) -> PluginOutput {
         let roots = &input.options.account_types;
         let mut errors = Vec::new();
-        let tolerance_policy = super::utils::tolerance_policy(&input.options);
-        let tolerance_options = tolerance_policy.options();
 
         for wrapper in &input.directives {
             let DirectiveData::Transaction(txn) = &wrapper.data else {
@@ -141,29 +133,20 @@ impl NativePlugin for SellGainsPlugin {
                 if posting.cost.is_some() {
                     // The priced value of the lot sold: `-units × price`.
                     let (price, kind, currency) = price_of(posting).expect("checked above");
-                    let Some(weight) = rustledger_booking::price_weight(units_number, price, kind)
-                    else {
-                        readable = false;
-                        break;
-                    };
+                    let weight = rustledger_booking::price_weight(units_number, price, kind);
                     total_price.add(currency, -weight);
                 } else if !roots.is_income(&posting.account)
                     && (roots.is_balance_sheet(&posting.account)
                         || roots.is_expense(&posting.account))
                 {
                     // Otherwise the posting's weight, Income left out.
-                    let (weight, currency) = if let Some((price, kind, currency)) =
-                        price_of(posting)
-                    {
-                        let Some(w) = rustledger_booking::price_weight(units_number, price, kind)
-                        else {
-                            readable = false;
-                            break;
+                    let (weight, currency) =
+                        if let Some((price, kind, currency)) = price_of(posting) {
+                            let w = rustledger_booking::price_weight(units_number, price, kind);
+                            (w, currency)
+                        } else {
+                            (units_number, units.currency.as_str())
                         };
-                        (w, currency)
-                    } else {
-                        (units_number, units.currency.as_str())
-                    };
                     total_proceeds.add(currency, weight);
                 }
             }
@@ -171,32 +154,16 @@ impl NativePlugin for SellGainsPlugin {
                 continue;
             }
 
-            let tolerances = match crate::convert::wrapper_to_directive_with(
-                wrapper,
-                input.options.use_total_cost_lot_matching,
-            ) {
-                Ok(rustledger_core::Directive::Transaction(t)) => {
-                    rustledger_booking::transaction_tolerances(&t, &tolerance_options)
-                }
-                _ => continue,
-            };
             let mut remaining = total_proceeds.clone();
             let invalid = total_price.0.iter().any(|(currency, price_number)| {
-                // Twice the usual tolerance: rounding happens differently on
-                // the two sides, and satisfying both by hand is hard.
-                let tolerance = tolerances
-                    .get(currency.as_str())
-                    .copied()
-                    .unwrap_or(Decimal::ZERO)
-                    * Decimal::TWO;
-                let proceeds = remaining.get(currency).unwrap_or(Decimal::ZERO);
+                let proceeds = remaining.get(currency).unwrap_or(Number::ZERO);
                 remaining.0.retain(|(c, _)| c != currency);
-                (*price_number - proceeds).abs() > tolerance
+                *price_number != proceeds
             });
             if invalid || !remaining.0.is_empty() {
                 let mut difference = total_price.clone();
                 for (currency, number) in &total_proceeds.0 {
-                    difference.add(currency, -*number);
+                    difference.add(currency, -number.clone());
                 }
                 errors.push(at_entry(
                     PluginError::error(format!(

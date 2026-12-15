@@ -20,7 +20,7 @@
 //! verifiable subset and a prerequisite for any commutativity claim.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, PriceAnnotation, Transaction};
 use rustledger_plugin::{
     NativePluginRegistry, PluginInput, PluginOptions, PluginOutput, directives_to_wrappers,
@@ -75,12 +75,12 @@ const COMMODITIES: &[&str] = &["HOOL", "GOOG", "AAPL", "TSLA"];
 
 fn amount(currency: &'static str) -> impl Strategy<Value = Amount> {
     (1i64..1_000_000, 0u32..3)
-        .prop_map(move |(n, scale)| Amount::new(Decimal::new(n, scale), currency))
+        .prop_map(move |(n, scale)| Amount::new(Number::new(n, scale), currency))
 }
 
 fn commodity_amount() -> impl Strategy<Value = Amount> {
     (1i64..1_000_000, 0u32..3, 0usize..COMMODITIES.len())
-        .prop_map(|(n, scale, c)| Amount::new(Decimal::new(n, scale), COMMODITIES[c]))
+        .prop_map(|(n, scale, c)| Amount::new(Number::new(n, scale), COMMODITIES[c]))
 }
 
 /// A transaction with a priced posting (so `implicit_prices` has work to

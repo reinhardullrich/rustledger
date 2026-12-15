@@ -89,7 +89,7 @@ fn posting_amount_split(posting: &Posting, config: &FormatConfig) -> (Option<Str
         None => (None, String::new()),
         Some(IncompleteAmount::Complete(amount)) => (
             Some(super::render_number(
-                amount.number,
+                amount.number.clone(),
                 amount.currency.as_str(),
                 config,
             )),
@@ -106,19 +106,7 @@ fn posting_amount_split(posting: &Posting, config: &FormatConfig) -> (Option<Str
         if !rest.is_empty() {
             rest.push(' ');
         }
-        // Preserve the exact total if rebooking it reproduces the lot key.
-        // Partial reductions can carry a remainder at a different unit rate.
-        if let Some(crate::CostNumber::PerUnitFromTotal(b)) = cost.number
-            && let Some(units) = posting.amount()
-            && crate::checked_mul_exact(b.per_unit, units.number.abs()) != Some(b.total)
-            && crate::py_div(b.total, units.number.abs()) == Some(b.per_unit)
-        {
-            let mut exact = cost.clone();
-            exact.number = Some(crate::CostNumber::Total { value: b.total });
-            rest.push_str(&super::format_cost_spec(&exact, config));
-        } else {
-            rest.push_str(&super::format_cost_spec(cost, config));
-        }
+        rest.push_str(&super::format_cost_spec(cost, config));
     }
     if let Some(price) = &posting.price {
         if !rest.is_empty() {

@@ -1,11 +1,6 @@
 //! Selling a whole AVERAGE or `{*}` pool balances exactly (#2417).
 //!
-//! 1 X at 100 and 2 X at 200 average 166.66…, which `Decimal` rounds. Booking
-//! priced a sale of all three at `3 × 166.6666666666666666666666667`, which
-//! is 500.00…01, so a sale for `500 USD`, whose whole-dollar amounts infer no
-//! tolerance, failed to balance by 1E-26 USD. The lots cost exactly 500, and
-//! that is the basis a sale of all of them takes, in the balance and in the
-//! realized gain alike.
+//! The pooled price 500/3 is exact. Selling all three units must use the full 500.
 
 use rustledger_core::Directive;
 use rustledger_loader::{LoadOptions, load};
@@ -72,22 +67,24 @@ fn a_whole_pool_sale_balances_and_realizes_the_exact_basis() {
         let number = sale
             .cost
             .as_deref()
-            .and_then(|c| c.number)
+            .and_then(|c| c.number.clone())
             .expect("booked cost");
+        let per_unit = number.per_unit().expect("exact pool price");
+        assert_eq!(per_unit, rustledger_core::Number::from(500) / 3);
         assert_eq!(
-            number.total(),
-            Some(rustledger_core::Decimal::from(500)),
-            "{method} {spec}: the booked cost carries the exact total"
+            per_unit * sale.amount().unwrap().number.abs(),
+            rustledger_core::Number::from(500),
+            "{method} {spec}: exact total"
         );
 
         let basis: Vec<_> = ledger
             .capital_gains
             .iter()
-            .map(|g| g.cost_basis.number)
+            .map(|g| g.cost_basis.number.clone())
             .collect();
         assert_eq!(
             basis,
-            vec![rustledger_core::Decimal::from(500)],
+            vec![rustledger_core::Number::from(500)],
             "{method} {spec}: the realized basis is the exact total"
         );
     }
@@ -144,7 +141,7 @@ fn every_generated_whole_pool_sale_balances_and_realizes_its_exact_total() {
             -sign * units,
             sign * units * 1000
         ));
-        expected.insert(account, rustledger_core::Decimal::from(total));
+        expected.insert(account, rustledger_core::Number::from(total));
     }
 
     let ledger = load_source(&source);
@@ -164,7 +161,7 @@ fn every_generated_whole_pool_sale_balances_and_realizes_its_exact_total() {
             } else {
                 &g.cost_basis
             };
-            (g.account.to_string(), lot_value.number)
+            (g.account.to_string(), lot_value.number.clone())
         })
         .collect();
     assert_eq!(

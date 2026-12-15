@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 
 use crate::types::{
     AmountData, DirectiveData, DirectiveWrapper, PluginInput, PluginOp, PluginOutput, PriceData,
@@ -79,7 +79,7 @@ impl NativePlugin for GenerateBaseCcyPricesPlugin {
                     }
 
                     // Calculate price in base currency
-                    if let Ok(price_number) = price.amount.number.parse::<Decimal>() {
+                    if let Ok(price_number) = price.amount.number.parse::<Number>() {
                         let price_in_base = price_number * fx_rate;
 
                         additional_entries.push(DirectiveWrapper {
@@ -120,8 +120,8 @@ impl RegularPlugin for GenerateBaseCcyPricesPlugin {}
 /// Returns a map from (currency, `quote_currency`) to Vec<(date, rate)>
 fn build_price_map(
     directives: &[DirectiveWrapper],
-) -> HashMap<(String, String), Vec<(String, Decimal)>> {
-    let mut price_map: HashMap<(String, String), Vec<(String, Decimal)>> = HashMap::new();
+) -> HashMap<(String, String), Vec<(String, Number)>> {
+    let mut price_map: HashMap<(String, String), Vec<(String, Number)>> = HashMap::new();
 
     for directive in directives {
         if directive.directive_type != "price" {
@@ -129,7 +129,7 @@ fn build_price_map(
         }
 
         if let DirectiveData::Price(price) = &directive.data
-            && let Ok(rate) = price.amount.number.parse::<Decimal>()
+            && let Ok(rate) = price.amount.number.parse::<Number>()
         {
             let key = (price.currency.clone(), price.amount.currency.clone());
             price_map
@@ -158,10 +158,10 @@ fn build_price_map(
 /// The DECLARED direction is tried first, so a ledger stating both `A -> B`
 /// and `B -> A` keeps the rate it wrote rather than a reciprocal of the other.
 fn get_price(
-    price_map: &HashMap<(String, String), Vec<(String, Decimal)>>,
+    price_map: &HashMap<(String, String), Vec<(String, Number)>>,
     pair: &(String, String),
     date: &str,
-) -> Option<Decimal> {
+) -> Option<Number> {
     if let Some(rate) = lookup(price_map, pair, date) {
         return Some(rate);
     }
@@ -173,27 +173,27 @@ fn get_price(
     // `None` for a zero divisor, so an explicit `is_zero()` branch ahead of it
     // would be dead — verified, and removed for that reason. Bare `/` would
     // PANIC here, which is what the zero-rate test pins.
-    Decimal::ONE.checked_div(rate)
+    Number::ONE.checked_div(rate)
 }
 
 /// Lookup with no inversion: the declared direction only.
 fn lookup(
-    price_map: &HashMap<(String, String), Vec<(String, Decimal)>>,
+    price_map: &HashMap<(String, String), Vec<(String, Number)>>,
     pair: &(String, String),
     date: &str,
-) -> Option<Decimal> {
+) -> Option<Number> {
     let prices = price_map.get(pair)?;
 
     // Find exact date match or closest date before
-    let mut best_match: Option<(&str, Decimal)> = None;
+    let mut best_match: Option<(&str, Number)> = None;
 
     for (price_date, rate) in prices {
         if price_date.as_str() <= date {
             match &best_match {
-                None => best_match = Some((price_date.as_str(), *rate)),
+                None => best_match = Some((price_date.as_str(), rate.clone())),
                 Some((best_date, _)) => {
                     if price_date.as_str() > *best_date {
-                        best_match = Some((price_date.as_str(), *rate));
+                        best_match = Some((price_date.as_str(), rate.clone()));
                     }
                 }
             }
@@ -205,7 +205,7 @@ fn lookup(
 
 /// Check if a price already exists for the given pair on the given date.
 fn already_existing_price(
-    price_map: &HashMap<(String, String), Vec<(String, Decimal)>>,
+    price_map: &HashMap<(String, String), Vec<(String, Number)>>,
     pair: &(String, String),
     date: &str,
 ) -> bool {
@@ -220,7 +220,7 @@ fn already_existing_price(
 }
 
 /// Format a decimal number, trimming trailing zeros.
-fn format_decimal(d: Decimal) -> String {
+fn format_decimal(d: Number) -> String {
     let s = d.to_string();
     // If it has a decimal point, trim trailing zeros
     if s.contains('.') {

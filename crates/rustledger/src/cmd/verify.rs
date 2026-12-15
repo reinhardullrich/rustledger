@@ -166,7 +166,6 @@ pub(crate) fn verify_file(args: &Args) -> Result<Verified> {
     let mut options = VerifyOptions {
         date_tolerance_days: args.date_tolerance,
         account: args.account.clone(),
-        tolerance_multiplier: ledger.options.inferred_tolerance_multiplier,
     };
     let mut evidence: Vec<Result<StatementEvidence, String>> = index
         .statements
@@ -249,6 +248,31 @@ pub(crate) fn verify_file(args: &Args) -> Result<Verified> {
         feed.as_ref(),
         &options,
     );
+    // The statement sum alone cannot certify a period with a failed
+    // ledger assertion. Keep unrelated accounts and periods independent.
+    for account in &mut report.accounts {
+        for statement in &mut account.statements {
+            if !statement.would_settle {
+                continue;
+            }
+            if let Some(failure) = ledger.balance_discrepancies.iter().find(|failure| {
+                rustledger_core::is_subaccount_or_equal(failure.account.as_str(), &account.account)
+                    && failure.date >= statement.start
+                    && statement
+                        .end
+                        .tomorrow()
+                        .is_ok_and(|end| failure.date <= end)
+            }) {
+                statement.issues.push(format!(
+                    "failed balance assertion for {} on {} (difference {})",
+                    failure.account, failure.date, failure.amount
+                ));
+                statement.would_settle = false;
+                account.ok = false;
+                report.ok = false;
+            }
+        }
+    }
     fill_locations(&mut report, &ledger, file);
     check_pdfs(&mut report, &index, &ledger, &validation_options);
     report
@@ -736,11 +760,10 @@ fn write_statement<W: Write>(out: &mut W, s: &StatementReport) -> std::io::Resul
         } else {
             writeln!(
                 out,
-                "    balance: statement {} {c}, ledger {} {c}, difference {} {c} (tolerance {})",
+                "    balance: statement {} {c}, ledger {} {c}, difference {} {c}",
                 b.expected,
                 b.actual,
                 b.difference,
-                b.tolerance,
                 c = b.currency
             )?;
         }

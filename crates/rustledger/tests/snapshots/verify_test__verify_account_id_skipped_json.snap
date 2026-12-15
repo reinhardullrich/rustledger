@@ -52,7 +52,6 @@ expression: "account_json(\"Assets:Bank:Paper\", &[], 0)"
               "expected": "60.00",
               "actual": "60.00",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],

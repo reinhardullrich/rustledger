@@ -10,9 +10,8 @@
 use rustc_hash::FxHashMap;
 use rustledger_core::fast_paths::FastPath;
 use rustledger_core::{
-    AccountedBookingError, Amount, BookingDecision, BookingMethod, Cost, CostSpec, Decimal,
-    Directive, IncompleteAmount, Inventory, Position, Posting, Transaction, fills_decimal,
-    half_unit_in_last_place, written_allowance,
+    AccountedBookingError, Amount, BookingDecision, BookingMethod, Cost, CostSpec, Directive,
+    IncompleteAmount, Inventory, Number, Position, Posting, Transaction,
 };
 use smallvec::SmallVec;
 use thiserror::Error;
@@ -116,31 +115,6 @@ pub enum BookingError {
         cost: rustledger_core::Currency,
     },
 
-    /// A total cost spread over so many units that its per-unit cost is
-    /// below the smallest positive `Decimal`, `1e-28` (#2689).
-    ///
-    /// `{{1 USD}}` over `5e28` units costs `2e-29` a unit, which rounds to
-    /// zero, and a lot at zero cost would be a number nobody wrote. Named for
-    /// what it is: nothing in the ledger is out of range, only the per-unit
-    /// quotient is too small to hold. (It used to read as an amount past the
-    /// representable range.)
-    #[error(
-        "{account}: the per-unit cost of {total} {currency} over {units} units is below \
-         1e-28, the smallest number a decimal holds, so the lot cannot record it; \
-         denominate the commodity in larger units (thousands, millions) so there are fewer \
-         of them"
-    )]
-    PerUnitCostUnderflow {
-        /// The account receiving the lot.
-        account: rustledger_core::Account,
-        /// The cost currency.
-        currency: rustledger_core::Currency,
-        /// The total cost, as booked.
-        total: Decimal,
-        /// The units, unsigned.
-        units: Decimal,
-    },
-
     /// A posting of a transaction failed to apply after earlier postings of
     /// it had, and no undo log was open to take them back
     /// ([`BookingEngine::apply`]'s rollback guard answered "cannot fail").
@@ -194,8 +168,7 @@ impl BookingError {
             Self::Inventory(e) => Some(&e.account),
             Self::NotBooked { account }
             | Self::CostPriceCurrencyMismatch { account, .. }
-            | Self::NoLotInInferredCostCurrency { account, .. }
-            | Self::PerUnitCostUnderflow { account, .. } => Some(account),
+            | Self::NoLotInInferredCostCurrency { account, .. } => Some(account),
             Self::Interpolation(e) => e.account(),
             Self::PartiallyApplied { account, .. } => account.as_ref(),
         }
@@ -308,10 +281,8 @@ pub struct AppliedTransaction {
     pub gains: Vec<CapitalGain>,
     /// Whether interpolation found the booked transaction's residual exactly
     /// zero in every currency, having written nothing to it
-    /// ([`crate::Rollback::residual_zero`]): the balance check's fast tier,
-    /// already answered. A transaction booked by the simple fast path skips
-    /// interpolation, which would write nothing to it, and answers the same
-    /// question directly: [`crate::calculate_residual`] all zero.
+    /// ([`crate::Rollback::residual_zero`]). The simple path skips interpolation
+    /// and checks the same exact sum directly.
     pub residual_zero: bool,
     /// The reductions without a sale price that are not transfers but whose
     /// gain could not be attributed (#3358): reported, never silently left
@@ -344,7 +315,7 @@ pub struct CapitalGain {
     /// The currency of the asset.
     pub currency: rustledger_core::Currency,
     /// Units of this lot disposed of (always positive).
-    pub units: Decimal,
+    pub units: Number,
     /// Cost basis of this lot (units × per-unit cost), in the lot's cost currency.
     pub cost_basis: Amount,
     /// Sale proceeds attributable to this lot, in the sale-price currency, which is
@@ -375,19 +346,10 @@ pub struct CapitalGain {
 /// account through here, so it has one shape on each of them, before and
 /// after a sale. Booking is not changed: the dated lots, and their exact
 /// totals, stay underneath for whatever needs them (`report capgains`).
-///
-/// # Errors
-///
-/// [`rustledger_core::OverflowError`] when a pool sums outside `Decimal`'s
-/// range.
-pub fn present_inventory(
-    method: BookingMethod,
-    inventory: &mut Inventory,
-) -> Result<(), rustledger_core::OverflowError> {
+pub fn present_inventory(method: BookingMethod, inventory: &mut Inventory) {
     if method == BookingMethod::Average {
-        inventory.merge_average()?;
+        inventory.merge_average();
     }
-    Ok(())
 }
 
 /// Booking engine that tracks inventory across transactions.
@@ -413,21 +375,10 @@ pub struct BookingEngine {
     /// Per-account booking method overrides (from `open` directives).
     /// Looked up first, falling back to `booking_method` if absent.
     account_methods: FxHashMap<rustledger_core::Account, BookingMethod>,
-    /// Tolerance knobs used to quantize interpolated amounts. Defaults to
-    /// beancount's defaults; the loader overrides it from the ledger's
-    /// `option` directives via [`Self::with_tolerance_policy`].
-    tolerance: crate::TolerancePolicy,
     /// Whether booking marks each posting it interpolates with
     /// [`rustledger_core::AUTOMATIC_META`]. Off by default; see
     /// [`Self::with_interpolated_marks`].
     mark_interpolated: bool,
-    /// An upper bound on the magnitude of every running total and lot in
-    /// `inventories`: the saturating sum of the integer mantissas of every
-    /// units number [`Self::augment_posting`] and [`Self::reduce_posting`]
-    /// have applied to an inventory this engine keeps (a skipped account's,
-    /// [`Self::with_unread_inventories`], is bounded ledger-wide instead).
-    /// See [`Self::overflow_is_possible`], which reads it.
-    applied_magnitude: u128,
     /// Whether a total-only reduction (`{{T}}`) names its lot at the precision
     /// `T` is written to: the experimental `use_total_cost_lot_matching`
     /// option (beancount#1055). Off by default; see
@@ -455,31 +406,12 @@ pub struct BookingEngine {
     /// does not keep ([`Self::with_unread_inventories`]). `None`, the default:
     /// every account's inventory is kept.
     unread: Option<std::sync::Arc<crate::UnreadInventories>>,
-    /// When the drift guards run ([`Self::checking`]): the inventories
-    /// `unread` skips, kept anyway, so every `add` the skip leaves out is
-    /// checked to succeed (the overflow half of the drift guard;
-    /// [`Self::held`] is the read half). Empty otherwise.
+    /// Verification mode replays skipped additions in shadow inventories.
     unread_shadow: FxHashMap<rustledger_core::Account, Inventory>,
     /// The ledger's account roots (`option "name_*"`), which tell a sale
     /// without a sale price where its realized gain went
     /// ([`Self::with_account_types`], #3358).
     account_types: rustledger_core::AccountTypes,
-}
-
-/// [`BookingEngine::applied_magnitude`] below which no running total or lot
-/// can reach the magnitudes where `Inventory::add` fails: its `checked_add`s
-/// fail only past `Decimal::MAX` (~7.9e28), and its exact near-ceiling check
-/// starts at `1e28` (`Inventory::is_near_ceiling`). Ten times below the
-/// latter.
-pub const MAGNITUDE_SAFE_BELOW: u128 = 10_u128.pow(27);
-
-/// An upper bound on `|number|`: its integer mantissa, which `number` is
-/// divided by `10^scale` (at least 1) to give. Exact for an integer, and an
-/// over-estimate for a fraction, which is the safe direction for
-/// [`BookingEngine::applied_magnitude`]. An integer add per posting, where an
-/// exact `Decimal` sum would align scales on every one.
-pub const fn magnitude_bound(number: rustledger_core::Decimal) -> u128 {
-    number.mantissa().unsigned_abs()
 }
 
 impl Default for BookingEngine {
@@ -489,6 +421,77 @@ impl Default for BookingEngine {
 }
 
 impl BookingEngine {
+    /// Only compare a single priced disposal (possibly split across lots) with
+    /// one settlement, its income and separate same-currency expenses.
+    #[must_use]
+    pub fn gain_discrepancy(
+        &self,
+        txn: &Transaction,
+        applied: &AppliedTransaction,
+    ) -> Option<String> {
+        use rustledger_core::AccountTypeKind;
+        let gains = &applied.gains;
+        let types = &self.account_types;
+        if !applied.unclassified.is_empty() {
+            return None;
+        }
+        let first = gains.first()?;
+        let currency = &first.proceeds.currency;
+        if gains.iter().any(|g| {
+            g.cost_basis.currency != *currency
+                || g.proceeds.currency != *currency
+                || g.short_sale != first.short_sale
+        }) {
+            return None;
+        }
+        let mut cash = false;
+        let mut income = None;
+        for posting in &txn.postings {
+            let amount = posting.amount()?;
+            if posting.cost.is_some() {
+                if posting.booking != BookingDecision::Reduce
+                    || posting.account != first.account
+                    || amount.currency != first.currency
+                    || posting.price.as_ref()?.amount()?.currency != *currency
+                {
+                    return None;
+                }
+            } else {
+                if posting.price.is_some() || amount.currency != *currency {
+                    return None;
+                }
+                match types.kind(&posting.account)? {
+                    AccountTypeKind::Income if income.is_none() => {
+                        income = Some(-amount.number.clone())
+                    }
+                    // Separate expenses already reduce cash. The income leg is gross.
+                    AccountTypeKind::Expenses => {}
+                    AccountTypeKind::Assets | AccountTypeKind::Liabilities if !cash => cash = true,
+                    _ => return None,
+                }
+            }
+        }
+        if !cash {
+            return None;
+        }
+        let booked = income.unwrap_or(Number::ZERO);
+        let quoted: Number = gains
+            .iter()
+            .map(|g| &g.proceeds.number - &g.cost_basis.number)
+            .sum();
+        // A residual is an E3001 error. Only calculate it for an apparent
+        // mismatch when interpolation has not already proved equality.
+        if quoted == booked || (!applied.residual_zero && !crate::residual_is_zero(txn)) {
+            return None;
+        }
+        Some(format!(
+            "{} {}: priced gain {quoted} {currency}, booked gain {booked} {currency}, difference {} {currency}. Check the sale price, settlement and any missing fee.",
+            txn.date,
+            first.account,
+            &quoted - &booked
+        ))
+    }
+
     /// Create a new booking engine with default FIFO booking.
     #[must_use]
     pub fn new() -> Self {
@@ -507,9 +510,7 @@ impl BookingEngine {
             inventories: FxHashMap::default(),
             booking_method: method,
             account_methods: FxHashMap::default(),
-            tolerance: crate::TolerancePolicy::default(),
             mark_interpolated: false,
-            applied_magnitude: 0,
             total_cost_lot_matching: false,
             general_path_only: !fast_paths::on(FastPath::BookingSimple),
             scratch_sessions: fast_paths::on(FastPath::StrictScratch),
@@ -536,55 +537,16 @@ impl BookingEngine {
         self
     }
 
-    /// Set the tolerance knobs used to quantize interpolated amounts.
-    ///
-    /// Interpolation rounds a solved number to the transaction's own balance
-    /// tolerance, so a ledger that sets `tolerance_multiplier`,
-    /// `infer_tolerance_from_cost` or `inferred_tolerance_default` must pass
-    /// them here. Skipping this leaves the engine on beancount's defaults,
-    /// which would round against a tolerance the balance validator is not
-    /// using.
-    #[must_use]
-    pub fn with_tolerance_policy(mut self, policy: crate::TolerancePolicy) -> Self {
-        self.tolerance = policy;
-        self
-    }
-
-    /// Mark every posting booking interpolates with
-    /// [`rustledger_core::AUTOMATIC_META`] `= TRUE`, as beancount's booking
-    /// does: a posting whose units, per-unit or total cost, or price number
-    /// was solved from the transaction's residual (#2653). Splitting an
-    /// elided posting across currencies marks every split; a lot matched by
-    /// a reduction is not interpolation and is not marked.
-    ///
-    /// Plugins need the mark (beancount's `sellgains` leaves an interpolated
-    /// posting's precision out of its tolerance), and nothing else should
-    /// see it, so only the loader turns this on, when plugins will run, and
-    /// removes the marks with [`clear_interpolated_marks`] once they have.
-    /// A transaction that fails to book is left without marks, as written.
+    /// Mark interpolated postings for plugins that track the origin of amounts.
     #[must_use]
     pub const fn with_interpolated_marks(mut self, on: bool) -> Self {
         self.mark_interpolated = on;
         self
     }
 
-    /// Book total-only reductions as the experimental
-    /// `use_total_cost_lot_matching` option asks (beancount#1055).
-    ///
-    /// A reduction written with a total and nothing per unit (`{{T}}`, or
-    /// `{# T}`) on an account booked STRICT, `STRICT_WITH_SIZE`, FIFO, LIFO or
-    /// HIFO then names its lot at the precision `T` is written to: a lot
-    /// matches when its per-unit cost times the units sold comes to `T` within
-    /// one unit in `T`'s last place ([`rustledger_core::matches_stated_total`]),
-    /// and of several, the one closest to `T / |units|` is kept, a tie going
-    /// to the booking method ([`Inventory::stated_total_lot_costs`]). A
-    /// reduction that takes a single lot keeps `T` as its weight, beside the
-    /// lot's per-unit cost, which stays its identity.
-    ///
-    /// Off by default, and then booking is exactly what it was without the
-    /// option: a `{{T}}` reduction matches the lot booked at `T / |units|` per
-    /// unit, exactly. The loader turns it on from the option; every other
-    /// caller books as before.
+    /// Preserve an exact stated total on a single-lot reduction.
+    /// Regardless of this setting, the cost times units must equal the total.
+    /// A rounded amount can never identify a different lot.
     #[must_use]
     pub const fn with_total_cost_lot_matching(mut self, on: bool) -> Self {
         self.total_cost_lot_matching = on;
@@ -628,9 +590,7 @@ impl BookingEngine {
     }
 
     /// `account`'s inventory, for booking to read. Every read booking makes of
-    /// an account's inventory comes through here (or through
-    /// [`Self::overflow_is_possible`], which answers for a skipped account
-    /// from the ledger-wide bound instead), so this is where debug builds
+    /// an account passes through here. Debug builds
     /// assert the read is of an account [`crate::UnreadInventories`] keeps:
     /// the drift guard between its predicate and the readers.
     fn held(&self, account: &rustledger_core::Account) -> Option<&Inventory> {
@@ -651,12 +611,7 @@ impl BookingEngine {
         }
     }
 
-    /// When the drift guards run ([`Self::checking`]): add a posting the
-    /// engine skipped to its shadow inventory, asserting the `add` succeeds,
-    /// as the bound [`crate::UnreadInventories::of`] checked promises. A
-    /// failed transaction's skipped postings stay added: the shadow only ever
-    /// holds more than the real inventory would, so the check is stricter,
-    /// not looser.
+    /// Verify that skipped additions also succeed on the general path.
     #[cold]
     #[inline(never)]
     fn debug_shadow_add(
@@ -676,8 +631,7 @@ impl BookingEngine {
         rustledger_core::verify_assert!(
             FastPath::UnreadInventories,
             result.is_ok(),
-            "an add skipped on {} would have failed ({result:?}): \
-             UnreadInventories' magnitude bound is unsound",
+            "a skipped addition on {} failed ({result:?})",
             posting.account
         );
     }
@@ -698,7 +652,7 @@ impl BookingEngine {
         spec: &CostSpec,
         units: &rustledger_core::Amount,
         method: BookingMethod,
-    ) -> Option<Decimal> {
+    ) -> Option<Number> {
         if !self.total_cost_lot_matching
             || spec.merge
             || units.number.is_zero()
@@ -882,15 +836,8 @@ impl BookingEngine {
     /// raw realization lists separate lots before the first sale and a pool
     /// after it (#2543). Callers that need the dated lots underneath, such
     /// as a gains computation, read [`into_inventories`](Self::into_inventories).
-    ///
-    /// # Errors
-    ///
-    /// [`rustledger_core::OverflowError`] when a pool sums outside `Decimal`'s
-    /// range; a presented total must not be a clamped one (#1863).
-    pub fn into_presented_inventories(
-        self,
-    ) -> Result<FxHashMap<rustledger_core::Account, Inventory>, rustledger_core::OverflowError>
-    {
+    #[must_use]
+    pub fn into_presented_inventories(self) -> FxHashMap<rustledger_core::Account, Inventory> {
         let methods: FxHashMap<rustledger_core::Account, BookingMethod> = self
             .inventories
             .keys()
@@ -898,9 +845,9 @@ impl BookingEngine {
             .collect();
         let mut inventories = self.into_inventories();
         for (account, inventory) in &mut inventories {
-            present_inventory(methods[account], inventory)?;
+            present_inventory(methods[account], inventory);
         }
-        Ok(inventories)
+        inventories
     }
 
     /// The booking method `account` books with: its `open`'s, else the
@@ -1263,63 +1210,25 @@ impl BookingEngine {
                 // Compound form deliberately exposes neither component as
                 // an effective value. Combined total N*a + b is preserved
                 // exactly for residual math, same as the {{T}} conversion.
-                // As written, for the `{*}` check below: normalizing folds a
-                // compound cost into one total and loses the precision each
-                // part was written to (#2398).
-                let written_number = cost_spec.number;
-                let normalized_compound: Option<CostSpec> = match cost_spec.number {
+                // Keep the written form for merge claims and stated totals.
+                let written_number = cost_spec.number.clone();
+                let normalized_compound: Option<CostSpec> = match cost_spec.number.clone() {
                     Some(rustledger_core::CostNumber::Compound { per_unit, total })
                         if !units.number.is_zero() =>
                     {
-                        // Checked (#1863): `N*a + b` for a compound cost is a
-                        // product of two user-supplied numbers, so it leaves
-                        // `Decimal`'s range on inputs well inside it. This is
-                        // the ONE reachable site the first pass of the fix
-                        // missed — the sweep that was supposed to catch it ran
-                        // against a wrongly-assigned binary path and silently
-                        // tested nothing.
-                        let combined = units
-                            .number
-                            .abs()
-                            .checked_mul(per_unit)
-                            .and_then(|v| v.checked_add(total))
-                            .ok_or_else(|| {
-                                cost_overflow(&posting.account, cost_spec.currency.as_ref(), units)
-                            })?;
-                        // The per-unit from the shared `a + b/N`, NOT
-                        // `combined / N`. `combined` is fine as the total it
-                        // is — a final value, correctly rounded — but as the
-                        // dividend of a per-unit it is an intermediate product
-                        // `checked_mul` rounded to 28 places without failing:
-                        // `1e-11` units at `{1e-18 # 0}` made it zero and
-                        // booked a per-unit cost of `0` for `1e-18` (#2351).
-                        // This site was a copy of `CostSpec::resolve`'s logic
-                        // that had drifted into the unsafe form.
-                        let combined_per_unit = rustledger_core::CostNumber::compound_per_unit(
-                            per_unit,
-                            total,
-                            units.number,
-                        )
-                        .ok_or_else(|| {
-                            per_unit_failure(
-                                &posting.account,
-                                cost_spec.currency.as_ref(),
-                                units,
-                                combined,
-                            )
-                        })?;
-                        // `try_new`, not `new`: see the underflow case at
-                        // the head of this file's sibling site in
-                        // `interpolate.rs` (#2340) — a successful division
-                        // can still produce a per-unit that cannot
-                        // reproduce the total.
+                        let quantity = units.number.abs();
+                        let combined = &quantity * per_unit + total;
+                        let combined_per_unit = &combined / quantity;
                         let booked = rustledger_core::BookedCost::try_new(
                             combined_per_unit,
                             combined,
-                            units.number,
+                            units.number.clone(),
                         )
                         .map_err(|_| {
-                            cost_overflow(&posting.account, cost_spec.currency.as_ref(), units)
+                            convert_core_booking_error(
+                                rustledger_core::BookingError::InvalidLotTotal,
+                                &posting.account,
+                            )
                         })?;
                         Some(CostSpec {
                             number: Some(rustledger_core::CostNumber::PerUnitFromTotal(booked)),
@@ -1394,7 +1303,11 @@ impl BookingEngine {
                     // either: the own-side rule never applies to one, and `{}`
                     // is how most sales are written, so it must stay cheap.
                     let classify_as = if cost_spec.currency.is_some()
-                        || cost_spec.number.and_then(|n| n.per_unit()).is_none()
+                        || cost_spec
+                            .number
+                            .clone()
+                            .and_then(|n| n.per_unit())
+                            .is_none()
                     {
                         cost_spec
                     } else {
@@ -1462,33 +1375,20 @@ impl BookingEngine {
                         // does not have: left as-is the spec matches any lot in the currency,
                         // and a wrong total books silently (#2325). The date stays a filter.
                         let total_filter;
-                        let match_spec: &CostSpec = match cost_spec.number {
+                        let match_spec: &CostSpec = match cost_spec.number.clone() {
                             Some(rustledger_core::CostNumber::Total { value: total })
                                 if !units.number.is_zero() =>
                             {
-                                // Divided as the augmentation below divides
-                                // it (`py_div`, #2652), so the filter names
-                                // the per-unit the lot was booked at.
-                                let per_unit = rustledger_core::py_div(total, units.number.abs())
-                                    .ok_or_else(|| {
-                                    per_unit_failure(
-                                        &posting.account,
-                                        cost_spec.currency.as_ref(),
-                                        units,
-                                        total,
-                                    )
-                                })?;
-                                // `try_new`, not `new` (#2340).
+                                let per_unit = &total / units.number.abs();
                                 let booked = rustledger_core::BookedCost::try_new(
                                     per_unit,
                                     total,
-                                    units.number,
+                                    units.number.clone(),
                                 )
                                 .map_err(|_| {
-                                    cost_overflow(
+                                    convert_core_booking_error(
+                                        rustledger_core::BookingError::InvalidLotTotal,
                                         &posting.account,
-                                        cost_spec.currency.as_ref(),
-                                        units,
                                     )
                                 })?;
                                 total_filter = CostSpec {
@@ -1515,29 +1415,22 @@ impl BookingEngine {
                         // summed exactly before the sale changes it (#2603).
                         // `{*}` states its claim in `check_merge_spec` below.
                         let average_claim = written_number
+                            .clone()
                             .filter(|_| method == BookingMethod::Average && !cost_spec.merge);
-                        let average_pool = average_claim.and_then(|_| {
+                        let average_pool = average_claim.clone().and_then(|_| {
                             working_inventories
                                 .get(&posting.account)
                                 .or_else(|| self.held(&posting.account))
                                 .and_then(|inv| inv.reduction_pool_exact(units))
                         });
-                        // `use_total_cost_lot_matching` (experimental,
-                        // beancount#1055): a total-only reduction names its
-                        // lot at the precision its total is written to, the
-                        // closest of several, and the method picks among a
-                        // tie. Narrowed to those lots' costs rather than to
-                        // `match_spec`'s exact `T / |units|`, which a total
-                        // rounded to the cent over fractional units need not
-                        // equal. `None` when the option is off: nothing here
-                        // runs, and the reduction books as it always has.
+                        // Preserve the exact stated total if the sale takes a single lot.
                         let stated_total =
-                            self.stated_total(written_number, cost_spec, units, method);
+                            self.stated_total(written_number.clone(), cost_spec, units, method);
                         // The spec without its number (the costs narrow the
                         // number; its currency, date and label still filter),
                         // and the costs of the lots it may draw from.
-                        let stated: Option<(CostSpec, SmallVec<[Decimal; 2]>)> =
-                            stated_total.map(|total| {
+                        let stated: Option<(CostSpec, SmallVec<[Number; 2]>)> =
+                            stated_total.clone().map(|total| {
                                 let spec = CostSpec {
                                     number: None,
                                     ..cost_spec.clone()
@@ -1581,30 +1474,32 @@ impl BookingEngine {
                             ) if working_inventories
                                 .get(&posting.account)
                                 .or_else(|| self.held(&posting.account))
-                                .is_some_and(|inv| match stated_total.zip(stated.as_ref()) {
-                                    None => {
-                                        let wildcard = CostSpec {
-                                            currency: None,
-                                            ..match_spec.clone()
-                                        };
-                                        inv.try_reduce(units, Some(&wildcard), method).is_ok()
-                                    }
-                                    Some((total, (spec, _))) => {
-                                        let wildcard = CostSpec {
-                                            currency: None,
-                                            ..spec.clone()
-                                        };
-                                        let costs =
-                                            inv.stated_total_lot_costs(units, &wildcard, total);
-                                        !costs.is_empty()
-                                            && inv
-                                                .try_reduce_among(
-                                                    units,
-                                                    Some(&wildcard),
-                                                    method,
-                                                    &costs,
-                                                )
-                                                .is_ok()
+                                .is_some_and(|inv| {
+                                    match stated_total.clone().zip(stated.as_ref()) {
+                                        None => {
+                                            let wildcard = CostSpec {
+                                                currency: None,
+                                                ..match_spec.clone()
+                                            };
+                                            inv.try_reduce(units, Some(&wildcard), method).is_ok()
+                                        }
+                                        Some((total, (spec, _))) => {
+                                            let wildcard = CostSpec {
+                                                currency: None,
+                                                ..spec.clone()
+                                            };
+                                            let costs =
+                                                inv.stated_total_lot_costs(units, &wildcard, total);
+                                            !costs.is_empty()
+                                                && inv
+                                                    .try_reduce_among(
+                                                        units,
+                                                        Some(&wildcard),
+                                                        method,
+                                                        &costs,
+                                                    )
+                                                    .is_ok()
+                                        }
                                     }
                                 }) =>
                             {
@@ -1667,33 +1562,21 @@ impl BookingEngine {
                             // Check if multiple lots were matched
                             if booking_result.matched.len() > 1 {
                                 // Expand single posting into multiple postings
-                                let mut expanded = Vec::new();
-                                for (lot, matched_pos) in booking_result.matched.iter().enumerate()
-                                {
+                                // Divide a total by all units sold once, before splitting the posting.
+                                let split_price =
+                                    split_posting_price(posting.price.as_deref(), &units.number);
+                                let mut expanded = Vec::with_capacity(booking_result.matched.len());
+                                for matched_pos in &booking_result.matched {
                                     let mut new_posting = posting.clone();
                                     // Set units to the matched portion with NEGATED sign
                                     // (matched_pos.units has the inventory sign, but we need
                                     // the reduction sign which is opposite)
                                     let expanded_units = rustledger_core::Amount::new(
-                                        -matched_pos.units.number, // Negate: inventory→reduction
+                                        -matched_pos.units.number.clone(), // Negate: inventory→reduction
                                         matched_pos.units.currency.clone(),
                                     );
-                                    // A total price (`@@`) is what the WHOLE sale
-                                    // fetched, so a split posting must not keep it:
-                                    // each would claim the whole total, and dividing
-                                    // it by the split's own units later (in
-                                    // `normalize_prices`) gives `total / lot units`,
-                                    // twice the price for a sale split in two
-                                    // (#2569). Beancount turns `@@` into a per-unit
-                                    // price in its parser, before booking splits the
-                                    // posting, so every split carries `total /
-                                    // |units sold|`.
-                                    if let Some(price) = split_posting_price(
-                                        posting.price.as_deref(),
-                                        units.number,
-                                        matched_pos.units.number,
-                                    ) {
-                                        new_posting.price = Some(Box::new(price));
+                                    if let Some(price) = &split_price {
+                                        new_posting.price = Some(Box::new(price.clone()));
                                     }
                                     new_posting.units =
                                         Some(IncompleteAmount::Complete(expanded_units));
@@ -1701,15 +1584,9 @@ impl BookingEngine {
                                     // Set cost from the matched lot
                                     if let Some(cost) = &matched_pos.cost {
                                         new_posting.cost = Some(Box::new(CostSpec {
-                                            number: Some(booked_cost_number(
-                                                cost.number,
-                                                booking_result
-                                                    .matched_basis
-                                                    .get(lot)
-                                                    .copied()
-                                                    .flatten(),
-                                                -matched_pos.units.number,
-                                            )),
+                                            number: Some(rustledger_core::CostNumber::PerUnit {
+                                                value: cost.number.clone(),
+                                            }),
                                             currency: Some(cost.currency.clone()),
                                             date: cost.date,
                                             label: cost.label.clone(),
@@ -1741,17 +1618,7 @@ impl BookingEngine {
                                 booked_indices.push(idx);
                             } else if let Some(cost_basis) = &booking_result.cost_basis {
                                 // Single lot match - update posting in place.
-                                // Prefer the matched lot's exact stored cost to avoid
-                                // rounding loss from `(take * c) / take` on full-precision
-                                // total-cost lots (#2048).
                                 let matched_pos = booking_result.matched.first();
-                                // The `else` is reached when the matched position
-                                // carries no cost of its own, and the quotient there
-                                // is checked like the other three (#2327): it can
-                                // leave `Decimal`'s range even though the basis and
-                                // the units each sit inside it. `unwrap_or_else`
-                                // cannot carry the error out of its closure, which is
-                                // why this is an `if let` rather than that.
                                 let matched_cost = if let Some(cost) =
                                     matched_pos.and_then(|p| p.cost.as_ref()).cloned()
                                 {
@@ -1761,13 +1628,14 @@ impl BookingEngine {
                                         .number
                                         .checked_div(units.number.abs())
                                         .ok_or_else(|| {
-                                            cost_overflow(
+                                            convert_core_booking_error(
+                                                rustledger_core::BookingError::ZeroQuantity {
+                                                    currency: cost_basis.currency.clone(),
+                                                },
                                                 &posting.account,
-                                                Some(&cost_basis.currency),
-                                                units,
                                             )
                                         })?;
-                                    Cost::new_calculated(per_unit, cost_basis.currency.clone())
+                                    Cost::new(per_unit, cost_basis.currency.clone())
                                 };
 
                                 // Update posting with filled cost. Carry the
@@ -1789,20 +1657,16 @@ impl BookingEngine {
                                 // lots keeps none, as there).
                                 let booked_number = stated_total
                                     .and_then(|total| {
-                                        rustledger_core::BookedCost::try_new_stated(
-                                            matched_cost.number,
+                                        rustledger_core::BookedCost::try_new(
+                                            matched_cost.number.clone(),
                                             total,
-                                            units.number,
+                                            units.number.clone(),
                                         )
                                         .ok()
                                     })
                                     .map_or_else(
-                                        || {
-                                            booked_cost_number(
-                                                matched_cost.number,
-                                                Some(cost_basis.number),
-                                                units.number,
-                                            )
+                                        || rustledger_core::CostNumber::PerUnit {
+                                            value: matched_cost.number.clone(),
                                         },
                                         rustledger_core::CostNumber::PerUnitFromTotal,
                                     );
@@ -1850,7 +1714,7 @@ impl BookingEngine {
                         });
                         if !units.number.is_zero() {
                             let total_units = units.number.abs();
-                            for (lot, m) in booking_result.matched.iter().enumerate() {
+                            for m in &booking_result.matched {
                                 // A matched cost-bearing lot always carries a cost; skip a
                                 // (defensive) cost-less one since it has no basis. The
                                 // sale and cost currencies agree by now: a reduction
@@ -1858,32 +1722,7 @@ impl BookingEngine {
                                 // refused above (#2571).
                                 let Some(cost) = &m.cost else { continue };
                                 let lot_units = m.units.number.abs();
-                                // The lot's cost value (in the cost currency).
-                                // Checked like every other product here (#1863,
-                                // #2327): both factors are user-supplied, so
-                                // their product can leave the range where a bare
-                                // `*` PANICS. The fuzzer reaches these now (#2340).
-                                // The lot's basis as core computed it: exact
-                                // when the sale empties a lot or pool whose
-                                // total the inventory keeps (#2417, #2425),
-                                // `units × per-unit` otherwise.
-                                let lot_value = match booking_result
-                                    .matched_basis
-                                    .get(lot)
-                                    .copied()
-                                    .flatten()
-                                {
-                                    Some(basis) => basis,
-                                    None => {
-                                        lot_units.checked_mul(cost.number).ok_or_else(|| {
-                                            cost_overflow(
-                                                &posting.account,
-                                                Some(&cost.currency),
-                                                units,
-                                            )
-                                        })?
-                                    }
-                                };
+                                let lot_value = &lot_units * &cost.number;
                                 // Closing a SHORT (matched lot has negative units) inverts
                                 // the roles: the lot's cost is the price the units were SOLD
                                 // at when the short was opened (the proceeds), and the
@@ -1901,39 +1740,13 @@ impl BookingEngine {
                                     });
                                     continue;
                                 };
-                                // The reduction's sale value (in the sale-price currency).
-                                // A `Unit` (`@`) price is exact per unit. A `Total` (`@@`)
-                                // price is the EXACT pro-rata share `total × units /
-                                // total_units` (multiply before divide, so a single lot and
-                                // evenly-dividing splits are exact). It is deliberately NOT
-                                // rounded here: rounding a money split to a clean per-lot
-                                // figure is a presentation concern that needs the currency's
-                                // precision (the report's `DisplayContext`), and rounding in
-                                // the booking layer to the total's own scale both distorts
-                                // round-dollar totals and can drive the last lot negative.
-                                // The exact fractions match Python beancount.
-                                let overflow =
-                                    || cost_overflow(&posting.account, Some(&amt.currency), units);
+                                // Split a total price across lots by their exact proportions.
+                                // A unit price applies to every matched unit.
                                 let sale_value = match kind {
-                                    rustledger_core::PriceKind::Unit => {
-                                        amt.number.checked_mul(lot_units).ok_or_else(overflow)?
+                                    rustledger_core::PriceKind::Unit => &amt.number * &lot_units,
+                                    rustledger_core::PriceKind::Total => {
+                                        &amt.number * &lot_units / &total_units
                                     }
-                                    rustledger_core::PriceKind::Total if !total_units.is_zero() => {
-                                        // `prorate`, not a bare
-                                        // multiply-then-divide: the product
-                                        // leaves `Decimal`'s range long before
-                                        // the SHARE does, so a total price of
-                                        // 5e14 over 1e15 of 1e15 units has an
-                                        // ordinary answer of 5e14 and an
-                                        // intermediate of 5e29. This was a bare
-                                        // `*` that panicked until #2344 made it
-                                        // checked, and checked still refused a
-                                        // figure that is perfectly
-                                        // representable (#2346).
-                                        crate::prorate(amt.number, lot_units, total_units)
-                                            .ok_or_else(overflow)?
-                                    }
-                                    rustledger_core::PriceKind::Total => Decimal::ZERO,
                                 };
                                 let (proceeds, cost_basis) = if short_sale {
                                     (
@@ -1987,41 +1800,24 @@ impl BookingEngine {
                 let is_booked = booked_indices.last() == Some(&idx);
                 if !is_booked
                     && let Some(rustledger_core::CostNumber::Total { value: total }) =
-                        cost_spec.number
+                        cost_spec.number.clone()
                 {
-                    // Augmentation with total cost — convert to the
-                    // post-booking `PerUnitFromTotal` shape:
-                    //   `1.763 VIIIX {{300.00 USD}}` → derived per-unit
-                    //   170.165… with total 300.00 preserved.
-                    // The preserved total is load-bearing for
-                    // precision-preserving residual math (#1026) —
-                    // division-then-multiplication at the
-                    // `rust_decimal` 28-digit ceiling loses precision.
+                    // Preserve both the exact per-unit cost and the written total.
                     if let Some(currency) = &cost_spec.currency
                         && !units.number.is_zero()
                     {
-                        // beancount's `total / |units|` to the digit
-                        // (`py_div`, #2652): `{{10 USD}}` over 4 is `2.5`,
-                        // over 3 is `3.333333333333333333333333333`. The total
-                        // itself is kept exactly, beside it.
-                        let per_unit = rustledger_core::py_div(total, units.number.abs())
-                            .ok_or_else(|| {
-                                per_unit_failure(&posting.account, Some(currency), units, total)
-                            })?;
-                        // `try_new`, not `new` (#2340). It accepts a per-unit
-                        // as close as a `Decimal` gets to the quotient, which for
-                        // a tiny one over very many units is fewer than 28
-                        // significant digits (#2689); the exact total beside it
-                        // is what weighs the posting. Deliberate divergence:
-                        // `30000000000 X {{1 USD}}` against `-1 USD` balances
-                        // here, where bean-check reports `(-1E-28 USD)` from its
-                        // own per-unit times the units. See `BookedCost`'s
-                        // `check_invariant` in rustledger-core.
-                        let booked =
-                            rustledger_core::BookedCost::try_new(per_unit, total, units.number)
-                                .map_err(|_| {
-                                    cost_overflow(&posting.account, Some(currency), units)
-                                })?;
+                        let per_unit = &total / units.number.abs();
+                        let booked = rustledger_core::BookedCost::try_new(
+                            per_unit,
+                            total,
+                            units.number.clone(),
+                        )
+                        .map_err(|_| {
+                            convert_core_booking_error(
+                                rustledger_core::BookingError::InvalidLotTotal,
+                                &posting.account,
+                            )
+                        })?;
                         result.postings[idx].cost = Some(Box::new(CostSpec {
                             number: Some(rustledger_core::CostNumber::PerUnitFromTotal(booked)),
                             currency: Some(currency.clone()),
@@ -2058,7 +1854,7 @@ impl BookingEngine {
                     // Only update if we actually inferred something
                     if inferred_currency.is_some() || inferred_date.is_some() {
                         result.postings[idx].cost = Some(Box::new(CostSpec {
-                            number: cost_spec.number,
+                            number: cost_spec.number.clone(),
                             currency: inferred_currency.or_else(|| cost_spec.currency.clone()),
                             date: inferred_date.or(cost_spec.date),
                             label: cost_spec.label.clone(),
@@ -2162,7 +1958,7 @@ impl BookingEngine {
         }
         let (Some(units), Some(expected_number), Some(expected_currency)) = (
             posting.amount(),
-            spec.number.and_then(|n| n.per_unit()),
+            spec.number.clone().and_then(|n| n.per_unit()),
             spec.currency.clone(),
         ) else {
             return Ok(());
@@ -2178,7 +1974,7 @@ impl BookingEngine {
         //
         // This also keeps `apply`'s rollback guard sound: every posting this
         // can reject is a cost-bearing reduction, which is exactly what
-        // `has_reduction` counts, so the undo log is open whenever the check
+        // `rollback_needed` counts, so the undo log is open whenever the check
         // reports. Without the gate, a positive-units `{*}` posting could fail
         // where `rollback_needed` said failure was impossible, leaving the
         // transaction half applied (`BookingError::PartiallyApplied`; an
@@ -2317,11 +2113,6 @@ impl BookingEngine {
         if self.checking {
             self.check_kept(&posting.account, "reduced");
         }
-        // Before the mutation, so the bound covers a reduction that fails
-        // partway and is rolled back (over-counting is the safe direction).
-        self.applied_magnitude = self
-            .applied_magnitude
-            .saturating_add(magnitude_bound(units.number));
         // `make_mut` copies only when a caller is holding a snapshot of this
         // account. Booking on its own never is, so this is a plain `&mut`.
         // Looked up by reference first: `entry` takes its key owned, and
@@ -2488,9 +2279,7 @@ impl BookingEngine {
         //
         // An account booking never reads has no entry, ever, so it is asked
         // about only on the miss: a kept account pays nothing for the skip.
-        // Its `add` is left out, and cannot have failed: see
-        // `crate::UnreadInventories` for the bound (debug builds still make
-        // it, on a shadow, and assert that).
+        // Verification mode still applies skipped postings to a shadow inventory.
         let inv = match self.inventories.get_mut(&posting.account) {
             Some(inv) => inv,
             // `unread` by field, not `Self::skips`: the guard runs while the
@@ -2507,13 +2296,6 @@ impl BookingEngine {
             }
             None => self.inventories.entry(posting.account.clone()).or_default(),
         };
-        // Before the mutation, as in `reduce_posting`. A skipped account's
-        // posting is not counted (it returned above): the bound is of the
-        // inventories this engine keeps, and the skipped accounts' running
-        // totals have their own, ledger-wide one (`crate::UnreadInventories`).
-        self.applied_magnitude = self
-            .applied_magnitude
-            .saturating_add(magnitude_bound(units.number));
         let inv = std::sync::Arc::make_mut(inv);
         // Add to inventory via the canonical cost-resolve shared with the Late
         // validator, `build_balances`, and the query engine (see
@@ -2524,54 +2306,8 @@ impl BookingEngine {
             Position::from_posting(units, posting.cost.as_deref(), date),
             posting_lot_total(posting, units),
         )
-        .map_err(|e| {
-            convert_core_booking_error(rustledger_core::BookingError::Overflow(e), &posting.account)
-        })?;
+        .map_err(|e| convert_core_booking_error(e, &posting.account))?;
         Ok(())
-    }
-
-    /// Whether any `Inventory::add` this transaction performs could overflow.
-    ///
-    /// Conservative: `true` means "cannot prove otherwise", never "will". A
-    /// `false` lets [`Self::apply`] skip the rollback snapshot, which is pure
-    /// cost for the overwhelming majority of transactions (#1897).
-    ///
-    /// Sound because `add` is the ONLY operation whose failure `apply` rolls
-    /// back — `reduce` reports a missing lot, a caller precondition violation
-    /// that is deliberately non-fatal, never `Overflow`.
-    ///
-    /// The headroom offered to each account is the absolute magnitude of the
-    /// WHOLE transaction, not of that account's own postings. That over-states
-    /// what any one account can consume, which is the safe direction, and it
-    /// avoids grouping postings by account and currency — an allocation, which
-    /// is the thing being removed.
-    /// Whether `apply` must snapshot before mutating.
-    ///
-    /// Two reasons a posting can fail partway through, and both now abort the
-    /// transaction, so both need the earlier postings rolled back:
-    ///
-    /// * an `add` that overflows (#1863) — [`Self::overflow_is_possible`];
-    /// * a `reduce` with no matching lot, which since #1987 is an error rather
-    ///   than something to ignore.
-    ///
-    /// The reduction half is checked separately because `overflow_is_possible`
-    /// is about magnitudes and answers `true` for an unfilled posting only by
-    /// coincidence. Relying on that coincidence would leave a filled-but-
-    /// unbookable transaction (an ambiguous STRICT match with explicit
-    /// amounts) mutating half its accounts and then returning `Err`.
-    ///
-    /// Kept as two predicates rather than folded into one so the #1897
-    /// perf reasoning stays legible: snapshotting EVERY transaction cost 2.4x
-    /// heap churn and 6% CPU, which is why neither half is unconditional.
-    /// Reductions are a minority of transactions in a real ledger, so this
-    /// widens the gate without reopening that regression.
-    fn rollback_needed(&self, txn: &Transaction) -> bool {
-        // The reduction half first: it reads the postings and, for a
-        // cost-bearing one only, the account's method, where the overflow
-        // half looks up every posting's inventory and asks it for headroom.
-        // Both are pure, so the order changes only what a transaction that
-        // reduces pays: nothing for the overflow half it no longer needs.
-        self.has_reduction(txn) || self.overflow_is_possible(txn)
     }
 
     /// Whether any posting could fail the way a reduction fails.
@@ -2581,7 +2317,7 @@ impl BookingEngine {
     /// transaction that has not been applied yet, and the inline comment below
     /// records the panic that reading current state caused. The header used to
     /// claim the opposite — it predates #2067's rewrite.
-    fn has_reduction(&self, txn: &Transaction) -> bool {
+    fn rollback_needed(&self, txn: &Transaction) -> bool {
         txn.postings.iter().any(|posting| {
             let Some(units) = posting.amount() else {
                 // Unfilled: booking did not complete, so this transaction is
@@ -2652,69 +2388,6 @@ impl BookingEngine {
         })
     }
 
-    fn overflow_is_possible(&self, txn: &Transaction) -> bool {
-        let mut sum_abs = rustledger_core::Decimal::ZERO;
-        let mut txn_magnitude = 0_u128;
-        for posting in &txn.postings {
-            let Some(units) = posting.amount() else {
-                // An unfilled posting means booking did not complete; do not
-                // reason about arithmetic that has not been determined yet.
-                return true;
-            };
-            match sum_abs.checked_add(units.number.abs()) {
-                Some(next) => sum_abs = next,
-                // The magnitudes alone exceed the range — exactly the case the
-                // snapshot exists for.
-                None => return true,
-            }
-            txn_magnitude = txn_magnitude.saturating_add(magnitude_bound(units.number));
-        }
-        // Nothing the engine holds, and nothing this transaction adds to it,
-        // can reach `Decimal`'s range: every running total and every lot is
-        // a sum of applied units numbers, so its magnitude is at most
-        // `applied_magnitude`, and this transaction moves it by at most
-        // `txn_magnitude`. Below `1e27` neither `add`'s `checked_add`s nor
-        // its near-ceiling check (`1e28` and up) can fire, which is every
-        // way an `add` fails. That answers almost every transaction without
-        // looking up each posting's inventory and its headroom below, which
-        // cost two hashes per posting (6M instructions of `rledger check` on
-        // the 10,000-transaction `metadata` shape) to prove what this proves
-        // from two integers. A ledger with numbers that large takes the exact
-        // per-account test below, as before.
-        if self.applied_magnitude.saturating_add(txn_magnitude) < MAGNITUDE_SAFE_BELOW {
-            return false;
-        }
-        // `checked_add` rounds rather than failing, so `MAX + 0.3` came back
-        // as `MAX` and an account with no inventory read as safe -- while
-        // `add` checks the exact total near the ceiling and refuses it, which
-        // is `apply`'s "the guard is unsound" assertion (#2554 review).
-        if rustledger_core::Inventory::is_near_ceiling(sum_abs) {
-            return true;
-        }
-
-        !txn.postings.iter().all(|posting| {
-            let Some(units) = posting.amount() else {
-                return false;
-            };
-            // An account with no inventory yet starts from zero, so only the
-            // transaction's own magnitudes matter, and `sum_abs` is in range.
-            //
-            // An account the engine skips (`Self::with_unread_inventories`)
-            // has no inventory either, and answers "room" here too, which
-            // may be what its real inventory would have answered or not:
-            // either way no `add` on it can fail (`crate::UnreadInventories`
-            // bounds its every running total below `1e27`), and every kept
-            // account is still asked of its own inventory. So whether this
-            // transaction records its undo logs can change (as can the fast
-            // tier's answer above, since `applied_magnitude` no longer counts
-            // skipped postings), but only for a transaction no `add` of
-            // which fails, where the logs are never used.
-            self.inventories
-                .get(&posting.account)
-                .is_none_or(|inv| inv.add_headroom_for(&units.currency, sum_abs))
-        })
-    }
-
     /// Apply a transaction's postings to the running inventories (update
     /// balances).
     ///
@@ -2731,45 +2404,15 @@ impl BookingEngine {
     ///
     /// # Errors
     ///
-    /// [`BookingError`] for arithmetic overflow (#1863) or for a reduction
-    /// that finds no matching lot (#1987). Either way the transaction is rolled
-    /// back whole: no posting of a failing transaction stays applied.
+    /// If a reduction or merge cannot be applied, restore all touched accounts.
     ///
     /// The reduction case used to be `debug_assert!`-then-ignore, which made
     /// the two build profiles disagree about a user's ledger — debug panicked,
     /// release silently over-stated the holding. Reporting it is what lets a
     /// caller decide, which is the whole point of the precondition.
     pub fn apply(&mut self, txn: &Transaction) -> Result<(), BookingError> {
-        // Snapshot every account this transaction touches, so an overflow
-        // partway through cannot leave the earlier postings applied.
-        //
-        // Without this, a transaction the loader then DROPS (`run_booking`'s
-        // `failed_indices`) still moved the running balances, and every later
-        // transaction booked against the corruption — silently wrong reports
-        // and lot matching, which is the outcome this whole change exists to
-        // prevent. `Inventory`'s positions are an `imbl::Vector`, so each
-        // clone is O(1) structural sharing.
-        //
-        // `None` records an account that did not exist yet, which must be
-        // REMOVED rather than restored to an empty inventory: `apply` is the
-        // only thing that creates entries here, and leaving a phantom empty
-        // one changes `into_inventories`' output.
-        // ...but only when overflow is actually possible. `imbl::Vector`'s clone
-        // is O(1), yet it leaves the chunks SHARED, so the next `Inventory::add`
-        // pays `Arc::make_mut` and copies a 64-`Position` chunk. Snapshotting
-        // every transaction cost 2.4x heap churn and 6% CPU on the nightly
-        // profile to guard a case needing values near 7.9e28 (#1897).
-        // Record what changes rather than copying what exists.
-        //
-        // This used to clone every touched account's `Inventory`, justified by
-        // a comment saying the positions were an `imbl::Vector` whose clone is
-        // O(1). That stopped being true at #2056, when booking's backing became
-        // owned — so the guard silently turned into an O(lots) copy per touched
-        // account per transaction, and grew into the largest superlinear term
-        // left in the pipeline. Ablating it was worth 56% of a
-        // 20,000-transaction `investment` run and took the curve from 19.4x to
-        // 9.9x per 10x of input.
-        //
+        // A reduction can fail even after earlier postings changed the accounts.
+        // Keep the undo log for those transactions. Exact additions always fit.
         // A reduction touches one or two lots; the undo log is proportional to
         // that rather than to what the account holds.
         //
@@ -2999,7 +2642,7 @@ impl BookingEngine {
     ///
     /// What it leaves out of `apply` is what such a transaction cannot use:
     ///
-    /// * the reduction half of `rollback_needed` ([`Self::has_reduction`]):
+    /// * the rollback check:
     ///   it answers `false` for a transaction with every posting filled and
     ///   none carrying a cost spec, which is what `is_simple` checks;
     /// * the walk's classification ([`Self::walk_step`]): a posting with no
@@ -3009,12 +2652,6 @@ impl BookingEngine {
     ///   asks for;
     /// * the commit pass, which runs only when an undo log was opened.
     ///
-    /// The overflow half is still asked ([`Self::overflow_is_possible`]),
-    /// and a transaction it cannot clear goes to `apply` itself, which opens
-    /// the undo logs. So an `add` cannot fail here, as in `apply` when it
-    /// records nothing; one that fails anyway is reported as
-    /// [`BookingError::PartiallyApplied`], as there.
-    ///
     /// Keep in step with `apply`: a change to how it adds a cost-less posting
     /// is a change here. In debug builds every call also runs `apply` on a
     /// copy of the accounts it touches and asserts the same inventories
@@ -3022,16 +2659,13 @@ impl BookingEngine {
     /// holds the two against each other in release builds.
     fn apply_simple(&mut self, txn: &Transaction) -> Result<(), BookingError> {
         debug_assert!(
-            !self.has_reduction(txn),
+            !self.rollback_needed(txn),
             "is_simple admitted a transaction apply would treat as reducing: {txn:?}"
         );
         // Every posting on an account whose inventory this engine skips
-        // (`Self::with_unread_inventories`): `apply` would add nothing, count
-        // nothing toward `applied_magnitude`, and could not fail (each skipped
-        // `add` is bounded ledger-wide), so there is nothing to ask or do. On
-        // a ledger with nothing at cost and nothing elided that is every
-        // transaction. When the drift guards run, each posting is still added
-        // to its shadow inventory, which checks the bound, and `apply` is
+        // needs no inventory changes. When the drift guards run, add each
+        // posting to its shadow inventory and compare with general apply.
+        // The general result is
         // compared. A fast path of its own (`FastPath::SimpleEarlyExit`):
         // switched off, such a transaction takes the adds below, each of
         // which skips its account.
@@ -3052,9 +2686,6 @@ impl BookingEngine {
             }
             return Ok(());
         }
-        if self.overflow_is_possible(txn) {
-            return self.apply(txn);
-        }
         if self.checking {
             let general = self.debug_general_apply(txn);
             self.augment_simple(txn)?;
@@ -3065,8 +2696,7 @@ impl BookingEngine {
         }
     }
 
-    /// [`Self::apply_simple`]'s adds: every posting of `txn` to its account,
-    /// which `overflow_is_possible` has shown cannot fail.
+    /// Add each posting to its account.
     ///
     /// # Errors
     ///
@@ -3076,9 +2706,7 @@ impl BookingEngine {
     fn augment_simple(&mut self, txn: &Transaction) -> Result<(), BookingError> {
         for posting in &txn.postings {
             if let Err(error) = self.augment_posting(posting, txn.date) {
-                // `overflow_is_possible` answered "cannot fail", so no log is
-                // open: reported as `apply` reports a hole in its own guard
-                // (#3260), not a panic.
+                // Simple additions have no undo log.
                 return Err(BookingError::partially_applied(error));
             }
         }
@@ -3096,8 +2724,6 @@ impl BookingEngine {
             account_methods: FxHashMap::default(),
             ..Self::with_method(self.booking_method)
         };
-        general.applied_magnitude = self.applied_magnitude;
-        general.tolerance = self.tolerance.clone();
         general.mark_interpolated = self.mark_interpolated;
         general.total_cost_lot_matching = self.total_cost_lot_matching;
         // Skipping the same accounts, so both leave a skipped one without an
@@ -3123,8 +2749,7 @@ impl BookingEngine {
     /// The drift guard's second half: after [`Self::apply_simple`], every
     /// account `txn` touches holds exactly what `apply` left in the copy,
     /// positions and per-currency totals alike, scale included (`Debug`
-    /// prints a decimal's scale; `==` on one ignores it), and the magnitude
-    /// bound moved the same. `path` is the fast path that took `txn`.
+    /// prints the scale).
     #[cold]
     #[inline(never)]
     fn debug_assert_apply_agrees(
@@ -3137,13 +2762,6 @@ impl BookingEngine {
             path,
             result.is_ok(),
             "apply refused a transaction the simple path applied: {result:?}\n{}",
-            describe_transaction(txn)
-        );
-        rustledger_core::verify_assert_eq!(
-            path,
-            self.applied_magnitude,
-            general.applied_magnitude,
-            "the simple path and apply moved the magnitude bound differently: {}",
             describe_transaction(txn)
         );
         for posting in &txn.postings {
@@ -3172,32 +2790,10 @@ impl BookingEngine {
         }
     }
 
-    /// What [`Self::book_and_interpolate_with_gains`] needs before it books
-    /// `txn`: its tolerances, `txn` with any currency-less units number given
-    /// its currency (`None` when there is none, which is almost always), and
-    /// the currencies of its cost specs written without one (#2571).
-    /// [`Self::book_interpolate_apply`] takes the same two steps in the same
-    /// order: `pre_book_with` computes the tolerances of a transaction it
-    /// interpolates (possibly on another thread), and
-    /// [`Self::book_interpolate_apply_pre_booked`] those of every other one,
-    /// then the resolution. Change all three together.
-    ///
-    /// The order is the point. Tolerances come from the transaction AS
-    /// WRITTEN, matching beancount's `booking_full.book`, which infers them
-    /// from `entry.postings` before resolving any `{}` and before such a
-    /// posting gets its currency. Deriving them after booking would feed the
-    /// lot's 26-digit per-unit cost into the tolerance and silently disable
-    /// quantization (see `interpolate_with_tolerance_map`); deriving them
-    /// after resolving let the posting's own precision loosen its currency,
-    /// so an auto-posting beside `42.5` booked `-32.400 USD` where beancount
-    /// books `-32.377 USD` (#2465).
+    /// Resolve missing currencies before matching lots.
     fn prepare(&self, txn: &Transaction) -> Result<Prepared, InterpolationError> {
-        // The balance check's tolerances, rounded down, and the grid
-        // interpolation rounds to, rounded to nearest (#2582 review).
-        let tolerances = crate::interpolation_tolerances(txn, &self.tolerance.options());
         let (resolved, cost_currencies) = self.resolve_elided_currencies(txn)?;
         Ok(Prepared {
-            tolerances,
             resolved,
             cost_currencies,
         })
@@ -3241,7 +2837,7 @@ impl BookingEngine {
         let mut txn = txn.clone();
         for (idx, currency) in units {
             let posting = &mut txn.postings[idx];
-            if let Some(IncompleteAmount::NumberOnly(number)) = posting.units {
+            if let Some(IncompleteAmount::NumberOnly(number)) = posting.units.clone() {
                 posting.units = Some(IncompleteAmount::Complete(Amount::new(number, currency)));
             }
         }
@@ -3293,7 +2889,6 @@ impl BookingEngine {
     fn with_solved_units(
         txn: &Transaction,
         booked: &Transaction,
-        tolerances: &crate::InterpolationTolerances,
     ) -> Result<Option<Transaction>, BookingError> {
         let in_booked: smallvec::SmallVec<[usize; 2]> = booked
             .postings
@@ -3305,8 +2900,7 @@ impl BookingEngine {
         if in_booked.is_empty() {
             return Ok(None);
         }
-        let solved =
-            crate::interpolate::interpolate_with_interpolation_tolerances(booked, tolerances)?;
+        let solved = crate::interpolate(booked)?;
         let mut written = txn.clone();
         let targets = written
             .postings
@@ -3367,7 +2961,6 @@ impl BookingEngine {
     ) -> Result<AppliedTransaction, BookingError> {
         let stage = pre_book_with(
             txn,
-            &self.tolerance.options(),
             self.mark_interpolated,
             self.general_path_only,
             self.checking,
@@ -3375,13 +2968,10 @@ impl BookingEngine {
         self.finish_booking(txn, stage)
     }
 
-    /// The part of booking that reads no running balance, as a
-    /// [`PreBooker`]: this engine's tolerance knobs and marking switch,
-    /// owned, so it can pre-book on other threads while the engine books.
+    /// Prepare interpolation for transactions that need no inventory access.
     #[must_use]
     pub fn pre_booker(&self) -> PreBooker {
         PreBooker {
-            tolerance: self.tolerance.clone(),
             mark_interpolated: self.mark_interpolated,
             general_path_only: self.general_path_only,
             checking: self.checking,
@@ -3417,14 +3007,8 @@ impl BookingEngine {
         txn: &mut Transaction,
         stage: PreBookStage<crate::interpolate::Rollback>,
     ) -> Result<AppliedTransaction, BookingError> {
-        let tolerances = match stage {
-            PreBookStage::Deferred => {
-                // The balance check's tolerances, rounded down, and the grid
-                // interpolation rounds to, rounded to nearest (#2582 review),
-                // from the transaction as written, as `pre_book_with` computes
-                // them for the transactions it interpolates.
-                crate::interpolation_tolerances(txn, &self.tolerance.options())
-            }
+        match stage {
+            PreBookStage::Deferred => {}
             PreBookStage::Interpolated { undo, marked } => {
                 // `book_interpolate_apply_with`'s fast path past its
                 // interpolation, with `book_interpolate_apply_marked`'s
@@ -3460,51 +3044,43 @@ impl BookingEngine {
         // only once everything has succeeded (#2465).
         let (resolved, cost_currencies) = self.resolve_elided_currencies(txn)?;
         if let Some(mut resolved) = resolved {
-            let applied =
-                self.book_interpolate_apply_marked(&mut resolved, &tolerances, &cost_currencies)?;
+            let applied = self.book_interpolate_apply_marked(&mut resolved, &cost_currencies)?;
             *txn = resolved;
             return Ok(applied);
         }
-        self.book_interpolate_apply_marked(txn, &tolerances, &cost_currencies)
+        self.book_interpolate_apply_marked(txn, &cost_currencies)
     }
 
     /// [`Self::book_interpolate_apply_with`], marking the postings it
     /// interpolates when [`Self::with_interpolated_marks`] is on.
     ///
-    /// The marks go on after `prepare` has computed the tolerances, which
-    /// must not see them (the tolerance leaves a marked posting out), and
-    /// come off again if booking fails, so a failed transaction reads as
-    /// written: no marked posting exists before booking, as a ledger cannot
-    /// write the key.
+    /// Remove the marks on failure.
     fn book_interpolate_apply_marked(
         &mut self,
         txn: &mut Transaction,
-        tolerances: &crate::InterpolationTolerances,
         cost_currencies: &crate::interpolate::ElidedCosts,
     ) -> Result<AppliedTransaction, BookingError> {
         if !self.mark_interpolated {
-            return self.book_interpolate_apply_with(txn, tolerances, cost_currencies);
+            return self.book_interpolate_apply_with(txn, cost_currencies);
         }
         let marked = mark_unsolved_numbers(txn);
-        let result = self.book_interpolate_apply_with(txn, tolerances, cost_currencies);
+        let result = self.book_interpolate_apply_with(txn, cost_currencies);
         if result.is_err() && marked {
             clear_interpolated_marks(txn);
         }
         result
     }
 
-    /// [`Self::book_interpolate_apply`] with the tolerances already computed
-    /// from the transaction as written.
+    /// Book after resolving elided currencies.
     fn book_interpolate_apply_with(
         &mut self,
         txn: &mut Transaction,
-        tolerances: &crate::InterpolationTolerances,
         cost_currencies: &crate::interpolate::ElidedCosts,
     ) -> Result<AppliedTransaction, BookingError> {
         // Fast path, as in `book_and_interpolate_with_gains`: with no cost
         // specs `book` is an identity, so interpolate the transaction itself.
         if !txn.postings.iter().any(|p| p.cost.is_some()) {
-            let undo = crate::interpolate::interpolate_in_place_undoable_with(txn, tolerances)?;
+            let undo = crate::interpolate::interpolate_in_place_undoable_with(txn)?;
             let residual_zero = undo.residual_zero();
             if let Err(e) = self.apply(txn) {
                 undo.restore(txn);
@@ -3520,7 +3096,7 @@ impl BookingEngine {
         // that and commit only once apply has succeeded. Nothing needs undoing
         // — `txn` is not touched until the end.
         let mut booked = self.book_with_live(txn, cost_currencies)?;
-        if let Some(written) = Self::with_solved_units(txn, &booked.transaction, tolerances)? {
+        if let Some(written) = Self::with_solved_units(txn, &booked.transaction)? {
             booked = self.book_with_live(&written, cost_currencies)?;
         }
         let mut candidate = booked.transaction;
@@ -3530,8 +3106,7 @@ impl BookingEngine {
         // The verdict is of `candidate` as interpolated, which is what `txn`
         // becomes: nothing writes to it after this.
         let residual_zero =
-            crate::interpolate::interpolate_in_place_undoable_with(&mut candidate, tolerances)?
-                .residual_zero();
+            crate::interpolate::interpolate_in_place_undoable_with(&mut candidate)?.residual_zero();
         self.apply(&candidate)?;
         // The reductions without a sale price, now that interpolation has
         // solved the rest of the transaction: sales, transfers, or neither
@@ -3569,7 +3144,6 @@ impl BookingEngine {
         txn: &Transaction,
     ) -> Result<(InterpolationResult, Vec<CapitalGain>), BookingError> {
         let Prepared {
-            tolerances,
             resolved,
             cost_currencies,
         } = self.prepare(txn)?;
@@ -3593,23 +3167,17 @@ impl BookingEngine {
         // directly, skip the clone, and return no gains (an empty `Vec` does not
         // allocate).
         if !txn.postings.iter().any(|p| p.cost.is_some()) {
-            return Ok((
-                crate::interpolate::interpolate_with_interpolation_tolerances(txn, &tolerances)?,
-                Vec::new(),
-            ));
+            return Ok((crate::interpolate(txn)?, Vec::new()));
         }
         // First book (fill in costs + compute gains), then interpolate amounts.
         let mut booked = self.book_with(txn, &cost_currencies)?;
-        if let Some(written) = Self::with_solved_units(txn, &booked.transaction, &tolerances)? {
+        if let Some(written) = Self::with_solved_units(txn, &booked.transaction)? {
             booked = self.book_with(&written, &cost_currencies)?;
         }
         if self.mark_interpolated {
             mark_unsolved_costs(&mut booked.transaction);
         }
-        let result = crate::interpolate::interpolate_with_interpolation_tolerances(
-            &booked.transaction,
-            &tolerances,
-        )?;
+        let result = crate::interpolate(&booked.transaction)?;
         // Sales without a sale price, as `book_interpolate_apply` classifies
         // them (#3358). One it cannot attribute is left out here: this entry
         // point has no place to report it, and the booking pipeline does.
@@ -3628,17 +3196,6 @@ impl BookingEngine {
 /// Every account's inventory, sorted by account: what [`account_balances`]
 /// returns.
 pub type Balances = std::collections::BTreeMap<rustledger_core::Account, Inventory>;
-
-/// Why [`account_balances`] could not realize a ledger.
-#[derive(Debug, Clone, Error)]
-pub enum RealizeError {
-    /// Replaying a booked transaction failed.
-    #[error(transparent)]
-    Booking(#[from] BookingError),
-    /// Presenting an AVERAGE account's pool left `Decimal`'s range.
-    #[error(transparent)]
-    Overflow(#[from] rustledger_core::OverflowError),
-}
 
 /// Every account's inventory after the booked `directives`, as reports show it.
 ///
@@ -3671,22 +3228,18 @@ pub enum RealizeError {
 ///
 /// # Errors
 ///
-/// [`RealizeError::Booking`] when replaying a transaction fails (a running
-/// balance leaving `Decimal`'s range included), [`RealizeError::Overflow`]
-/// when an AVERAGE pool does (#1863): a report prints these inventories as
-/// exact totals, so an unrepresentable one must abort rather than render a
-/// clamped figure.
+/// Returns the booking error if transaction replay fails.
 pub fn account_balances(
     directives: &[Directive],
     booking_method: BookingMethod,
-) -> Result<Balances, RealizeError> {
+) -> Result<Balances, BookingError> {
     let mut engine = BookingEngine::for_ledger(booking_method, directives);
     for directive in directives {
         if let Directive::Transaction(txn) = directive {
             engine.apply(txn)?;
         }
     }
-    Ok(engine.into_presented_inventories()?.into_iter().collect())
+    Ok(engine.into_presented_inventories().into_iter().collect())
 }
 
 /// Whether interpolation must solve the units number of `posting`: they are
@@ -3767,8 +3320,6 @@ pub fn clear_interpolated_marks(txn: &mut Transaction) {
 ///
 /// What a transaction's booking reads besides the transaction itself:
 ///
-/// - its tolerances: only the transaction as written and the ledger's
-///   tolerance options, which this holds (`interpolation_tolerances`);
 /// - the currency of a units number or cost spec written without one: the
 ///   running balances, so it is left to the engine;
 /// - the lots a reduction matches (`book_with`), and the costs interpolation
@@ -3778,11 +3329,9 @@ pub fn clear_interpolated_marks(txn: &mut Transaction) {
 ///
 /// So a transaction with no cost spec and no currency-less units number,
 /// which is nearly every transaction of most ledgers, is interpolated here
-/// in full, from itself and its tolerances; every other one is left whole
-/// to the engine.
+/// in full. All others wait for the running inventory.
 #[derive(Debug, Clone)]
 pub struct PreBooker {
-    tolerance: crate::TolerancePolicy,
     mark_interpolated: bool,
     general_path_only: bool,
     /// The engine's [`BookingEngine::checking`].
@@ -3798,7 +3347,6 @@ impl PreBooker {
         PreBooked(
             pre_book_with(
                 txn,
-                &self.tolerance.options(),
                 self.mark_interpolated,
                 self.general_path_only,
                 self.checking,
@@ -3823,9 +3371,6 @@ pub struct PreBooked(PreBookStage<Box<crate::interpolate::Rollback>>);
 enum PreBookStage<U> {
     /// Nothing done: the transaction reads running balances (it has a cost
     /// spec or a currency-less units number), so the engine books all of it.
-    /// Its tolerances alone could be computed ahead, but they are a small
-    /// share of such a booking, and handing their maps from one thread to
-    /// another cost more than computing them in place (`investment` profile).
     Deferred,
     /// Interpolated in place (a transaction with no cost spec and no
     /// currency-less units number), with what undoes it, and whether its
@@ -3834,7 +3379,7 @@ enum PreBookStage<U> {
     /// Nothing to do but `apply` ([`is_simple`]): every number is written and
     /// no posting carries a cost spec, so interpolation would write nothing
     /// and the transaction is as written. `residual_zero` is the balance
-    /// check's fast tier on it ([`crate::residual_is_zero`]), what
+    /// check on it ([`crate::residual_is_zero`]), what
     /// interpolation's [`crate::Rollback::residual_zero`] would have said.
     /// No undo record, so nothing to box across threads either.
     Simple { residual_zero: bool },
@@ -3873,17 +3418,9 @@ impl PreBookStage<Box<crate::interpolate::Rollback>> {
 /// [`PreBooker::pre_book`] with its knobs borrowed, which is how
 /// [`BookingEngine::book_interpolate_apply`] runs it.
 ///
-/// Every step here is the one `book_interpolate_apply` ran, in its order:
-/// the tolerances from the transaction as written, then the marks, then the
-/// fast path's interpolation. `resolve_elided_currencies` came between the
-/// tolerances and the marks there; for a transaction this interpolates it
-/// resolves nothing and reads nothing (it has neither a cost spec nor a
-/// currency-less units number), so skipping it changes nothing.
-///
-/// A transaction [`is_simple`] admits skips all three: see there.
+/// The simple path skips marking and interpolation when all values are supplied.
 fn pre_book_with(
     txn: &mut Transaction,
-    tolerance: &crate::ToleranceOptions<'_>,
     mark_interpolated: bool,
     general_path_only: bool,
     checking: bool,
@@ -3891,11 +3428,11 @@ fn pre_book_with(
     if !general_path_only && is_simple(txn) {
         let residual_zero = crate::residual_is_zero(txn);
         if checking {
-            debug_assert_pre_book_agrees(txn, tolerance, mark_interpolated, residual_zero);
+            debug_assert_pre_book_agrees(txn, mark_interpolated, residual_zero);
         }
         return PreBookStage::Simple { residual_zero };
     }
-    pre_book_general(txn, tolerance, mark_interpolated)
+    pre_book_general(txn, mark_interpolated)
 }
 
 /// Whether `txn` books by the simple fast path: every posting's units are
@@ -3905,8 +3442,6 @@ fn pre_book_with(
 ///
 /// For such a transaction the general path does nothing that shows:
 ///
-/// - **Tolerances** feed only interpolation's grid, for the numbers it
-///   solves, and there are none. Not computed.
 /// - **Marks** go only on a posting with a units or price number to solve
 ///   (`mark_unsolved_numbers`): none.
 /// - **Interpolation** writes nothing: nothing is missing, no `{}` cost to
@@ -3946,16 +3481,11 @@ fn is_simple(txn: &Transaction) -> bool {
 /// the drift guards run (debug builds, and verify mode).
 #[cold]
 #[inline(never)]
-fn debug_assert_pre_book_agrees(
-    txn: &Transaction,
-    tolerance: &crate::ToleranceOptions<'_>,
-    mark_interpolated: bool,
-    residual_zero: bool,
-) {
+fn debug_assert_pre_book_agrees(txn: &Transaction, mark_interpolated: bool, residual_zero: bool) {
     use rustledger_core::fast_paths::diverged;
     let path = FastPath::BookingSimple;
     let mut general = txn.clone();
-    match pre_book_general(&mut general, tolerance, mark_interpolated) {
+    match pre_book_general(&mut general, mark_interpolated) {
         PreBookStage::Interpolated { undo, marked } => {
             rustledger_core::verify_assert!(
                 path,
@@ -4035,7 +3565,6 @@ fn describe_transaction(txn: &Transaction) -> String {
 /// [`pre_book_with`] without the simple fast path: the general pre-booking.
 fn pre_book_general(
     txn: &mut Transaction,
-    tolerance: &crate::ToleranceOptions<'_>,
     mark_interpolated: bool,
 ) -> PreBookStage<crate::interpolate::Rollback> {
     let reads_balances = txn
@@ -4045,9 +3574,8 @@ fn pre_book_general(
     if reads_balances {
         return PreBookStage::Deferred;
     }
-    let tolerances = crate::interpolation_tolerances(txn, tolerance);
     let marked = mark_interpolated && mark_unsolved_numbers(txn);
-    match crate::interpolate::interpolate_in_place_undoable_with(txn, &tolerances) {
+    match crate::interpolate::interpolate_in_place_undoable_with(txn) {
         Ok(undo) => PreBookStage::Interpolated { undo, marked },
         Err(e) => {
             if marked {
@@ -4060,8 +3588,6 @@ fn pre_book_general(
 
 /// What [`BookingEngine::prepare`] computes from a transaction as written.
 struct Prepared {
-    /// Its tolerances: the balance check's, and interpolation's grid.
-    tolerances: crate::InterpolationTolerances,
     /// The transaction with its currency-less units numbers resolved, or
     /// `None` when it has none.
     resolved: Option<Transaction>,
@@ -4070,24 +3596,11 @@ struct Prepared {
     cost_currencies: crate::interpolate::ElidedCosts,
 }
 
-/// The price a split posting carries when a reduction priced `price` sells
-/// `units_sold` (the written posting's units) across several lots, and this
-/// split takes `lot_units` of them (#2569). `None` keeps the price as written.
-///
-/// A per-unit price (`@`) already is the whole sale's, and an incomplete one
-/// has no number to divide, so both are kept. A complete total (`@@ T`)
-/// becomes `@ T / |units_sold|` through [`rustledger_core::per_unit_price`], the rule
-/// `normalize_prices` applies to an unsplit posting, so a sale shows one price
-/// whether or not booking split it, rounded once. When that quotient is not
-/// representable (it leaves `Decimal`'s range, or underflows to zero), each
-/// split keeps a total of its own instead: its exact pro-rata share
-/// `T × lot_units / |units_sold|`, so the splits' totals still add up to
-/// what the sale fetched. `normalize_prices` then leaves a share it cannot
-/// divide as written, the way it leaves an unsplit `@@` it cannot divide.
+/// Convert a complete total to the exact price shared by every lot (#2569).
+/// Keep the original annotation for unit prices, incomplete prices or zero units.
 fn split_posting_price(
     price: Option<&rustledger_core::PriceAnnotation>,
-    units_sold: Decimal,
-    lot_units: Decimal,
+    units_sold: &Number,
 ) -> Option<rustledger_core::PriceAnnotation> {
     use rustledger_core::{PriceAnnotation, PriceKind};
     let price = price?;
@@ -4095,49 +3608,11 @@ fn split_posting_price(
         return None;
     }
     let total = price.amount.as_ref()?.as_amount()?;
-    if let Some(per_unit) = rustledger_core::per_unit_price(total.number, units_sold) {
-        return Some(PriceAnnotation::unit(Amount::new(
-            per_unit,
-            &total.currency,
-        )));
-    }
-    let share = crate::prorate(total.number, lot_units.abs(), units_sold.abs())?;
-    Some(PriceAnnotation::total(Amount::new(share, &total.currency)))
-}
-
-/// The cost number to book for taking `units` (the posting's, signed) from a
-/// lot at `per_unit` whose share cost `basis` (#2417, #2425).
-///
-/// `PerUnitFromTotal` when the basis is not `|units| × per_unit`: a sale that
-/// empties a `{{500 USD}}` lot of 3, or a whole pool, takes the lot's exact
-/// total, which the rounded per-unit cost cannot reproduce. Carrying it the
-/// way a `{{T}}` augmentation already does (#1026) is what lets the balance
-/// weigh it exactly. `PerUnit` otherwise, so every other booked cost, and its
-/// `meta.hash`, is unchanged.
-///
-/// The product is compared EXACTLY. `Decimal`'s `checked_mul` rounds a
-/// product past its 28 digits and returns it anyway, so a whole sale of
-/// `19.25 VTI {94.94 # 3.83 USD}` (per-unit `95.13896103896103896103896104`,
-/// rounded up) compared `1831.425` against the basis `1831.425`, found them
-/// equal, and booked `PerUnit`; the precise residual then weighed the exact
-/// product `1831.42500000000000000000000002`, and a sale balanced to the
-/// tolerance's edge (residual exactly `-0.005`, tolerance `0.005`) was
-/// reported unbalanced, where beancount accepts it.
-fn booked_cost_number(
-    per_unit: Decimal,
-    basis: Option<Decimal>,
-    units: Decimal,
-) -> rustledger_core::CostNumber {
-    let exact = basis
-        .filter(|b| {
-            rustledger_core::to_bigdecimal(units.abs()) * rustledger_core::to_bigdecimal(per_unit)
-                != rustledger_core::to_bigdecimal(*b)
-        })
-        .and_then(|b| rustledger_core::BookedCost::try_new(per_unit, b, units).ok());
-    match exact {
-        Some(booked) => rustledger_core::CostNumber::PerUnitFromTotal(booked),
-        None => rustledger_core::CostNumber::PerUnit { value: per_unit },
-    }
+    let per_unit = rustledger_core::per_unit_price(total.number.clone(), units_sold.clone())?;
+    Some(PriceAnnotation::unit(Amount::new(
+        per_unit,
+        &total.currency,
+    )))
 }
 
 /// The exact total a booked posting's lot cost, signed like its units.
@@ -4151,11 +3626,11 @@ fn booked_cost_number(
 /// postings passes it the same way, or the inventory keeps only the rounded
 /// per-unit cost (BQL's `sum(position)`, #2430).
 #[must_use]
-pub fn posting_lot_total(posting: &Posting, units: &rustledger_core::Amount) -> Option<Decimal> {
+pub fn posting_lot_total(posting: &Posting, units: &rustledger_core::Amount) -> Option<Number> {
     // Signed like `units × per-unit`: the written total times the units'
     // sign. Not `abs`: a negative cost's total (E4005, still booked) keeps
     // its sign, or its sale's gain comes out flipped.
-    let total = posting.cost.as_deref()?.number?.total()?;
+    let total = posting.cost.as_deref()?.number.as_ref()?.total()?;
     Some(if units.number.is_sign_negative() {
         -total
     } else {
@@ -4185,30 +3660,6 @@ fn convert_core_booking_error(
 /// merge builds one undated, unlabeled lot. Beancount has no merge to compare
 /// with (`Cost merging is not supported yet`), so this is the reading that
 /// keeps the number the ledger wrote from being thrown away silently.
-///
-/// A stated cost holds when it IS the pool's cost at the precision written.
-/// The pool is a quotient and seldom has a finite decimal a ledger could
-/// write: `{*, 106.67 USD}` for a pool of 106.666… is the pool, to cents. So
-/// the allowance is half a unit in the last place written, and for a compound
-/// cost the sum of both parts' (the per-unit part's times the units). It is
-/// not the ledger's balance tolerance: that bounds how far two sides of a
-/// transaction may disagree, and this compares one number with itself.
-///
-/// Both sides carry rounding once the stated number is as long as `Decimal`
-/// holds, which only an expression produces (`{{*, 1604500/66 USD}}`). The
-/// stated side is then held to the place before its last digit
-/// ([`written_allowance`]), since how often an expression rounded depends on
-/// how it was written. The pool's side adds its own ([`rounding_bound`]): a
-/// total is checked against `units × pool`, and a rounded pool is off by up
-/// to half a unit in its last place, once per unit. Without these, 32 of 150
-/// generated correct totals were refused, and one of 200 summed from parts.
-///
-/// A mismatch reports the pool rounded to the places the spec writes, which
-/// reads as the number the author should have written; being more than half a
-/// unit away, it can never round to the stated one.
-///
-/// Cost-less lots degrade `{*}` to AVERAGE with no pool cost; there is nothing
-/// to hold a stated cost against, so only the date and label are checked.
 fn check_merge_spec(
     spec: &CostSpec,
     written: Option<rustledger_core::CostNumber>,
@@ -4220,11 +3671,6 @@ fn check_merge_spec(
         currency: units.currency.clone(),
         detail,
     };
-    let overflow = |currency: &rustledger_core::Currency| {
-        B::Overflow(rustledger_core::OverflowError {
-            currency: currency.clone(),
-        })
-    };
     if let Some(pool) = result.matched.first().and_then(|p| p.cost.as_ref()) {
         let currency = &pool.currency;
         if let Some(stated) = &spec.currency
@@ -4235,56 +3681,23 @@ fn check_merge_spec(
                 pool: currency.clone(),
             }));
         }
-        let reduction = units.number.abs();
-        let pool_total = || {
-            reduction
-                .checked_mul(pool.number)
-                .ok_or_else(|| overflow(currency))
-        };
-        let (stated_total, allowance) = match written {
-            None => (None, Decimal::ZERO),
-            Some(CostNumber::PerUnit { value }) => {
-                let allowance = written_allowance(value)
-                    .checked_add(rounding_bound(pool.number))
-                    .ok_or_else(|| overflow(currency))?;
-                if differ(pool.number, value, allowance) {
-                    return Err(mismatch(M::PerUnit {
-                        stated: Amount::new(value, currency.clone()),
-                        pool: Amount::new(pool.number.round_dp(value.scale()), currency.clone()),
-                    }));
+        if let Some(claim) = written {
+            let count = units.number.abs();
+            let (stated, expected, total) = match claim {
+                CostNumber::PerUnit { value } => (value, pool.number.clone(), false),
+                CostNumber::Total { value } => (value, &count * &pool.number, true),
+                CostNumber::PerUnitFromTotal(b) => (b.total, &count * &pool.number, true),
+                CostNumber::Compound { per_unit, total } => {
+                    (per_unit * &count + total, &count * &pool.number, true)
                 }
-                (None, Decimal::ZERO)
-            }
-            Some(CostNumber::Total { value }) => (Some(value), written_allowance(value)),
-            // Not something a ledger writes; booking's own output.
-            Some(CostNumber::PerUnitFromTotal(booked)) => {
-                (Some(booked.total), written_allowance(booked.total))
-            }
-            Some(CostNumber::Compound { per_unit, total }) => {
-                let combined = reduction
-                    .checked_mul(per_unit)
-                    .and_then(|v| v.checked_add(total))
-                    .ok_or_else(|| overflow(currency))?;
-                let allowance = reduction
-                    .checked_mul(written_allowance(per_unit))
-                    .and_then(|v| v.checked_add(written_allowance(total)))
-                    .ok_or_else(|| overflow(currency))?;
-                (Some(combined), allowance)
-            }
-        };
-        if let Some(stated) = stated_total {
-            let got = pool_total()?;
-            // The pool side is `units × pool`: the pool's own rounding,
-            // once per unit, then the product's.
-            let allowance = reduction
-                .checked_mul(rounding_bound(pool.number))
-                .and_then(|v| v.checked_add(rounding_bound(got)))
-                .and_then(|v| v.checked_add(allowance))
-                .ok_or_else(|| overflow(currency))?;
-            if differ(got, stated, allowance) {
-                return Err(mismatch(M::Total {
-                    stated: Amount::new(stated, currency.clone()),
-                    pool: Amount::new(got.round_dp(stated.scale()), currency.clone()),
+            };
+            if stated != expected {
+                let stated = Amount::new(stated, currency.clone());
+                let pool = Amount::new(expected, currency.clone());
+                return Err(mismatch(if total {
+                    M::Total { stated, pool }
+                } else {
+                    M::PerUnit { stated, pool }
                 }));
             }
         }
@@ -4302,161 +3715,23 @@ fn check_merge_spec(
     Ok(())
 }
 
-/// Check the cost an AVERAGE sale states against the pool it sells from
-/// (#2603).
-///
-/// An AVERAGE sale books at the pool's average, so a cost written on it is a
-/// claim about that average. Under every other method a written cost is a
-/// filter, and one no lot matches is an error; dropping it here booked
-/// `-1 X {99.00 EUR}` at a pool of 11.00 EUR without a word. Beancount has no
-/// AVERAGE booking (it refuses the method), so this is rledger's definition,
-/// and it is the one a `{*}` claim follows ([`check_merge_spec`], #2398): a
-/// claim holds when it is a correct rounding of the pool's exact value at the
-/// precision written, inclusive of the half-way case.
-///
-/// * A per-unit cost `{v}`: `|v - average| <= w(v)`, where `w` is half a unit
-///   in `v`'s last written place ([`written_allowance`]). `{106.67 USD}` and
-///   `{107 USD}` both hold for 106.666…; `{106.66 USD}` does not.
-/// * A total `{{T}}` is compared as a total, not divided first:
-///   `|T - average × units sold| <= w(T)`.
-/// * A compound `{a # b}` states a total, `a × units + b`, written in two
-///   parts each rounded to its own places, so the allowance is each part's:
-///   `|a × units + b - average × units| <= units × w(a) + w(b)`, as for
-///   `{*, a # b}`.
-///
-/// The rule depends only on the claim and the pool, never on the
-/// transaction's other postings or its tolerance options (robcohen's
-/// decision on #2603): a correct rounding is correct beside cash written to
-/// any number of places.
-///
-/// The comparison is [`rustledger_core::average_claim_mismatch`], which
-/// [`Inventory::is_booking_reduction`] also asks (#2958): `pool` is the exact
-/// `(units, total)` [`rustledger_core::Inventory::reduction_pool_exact`] sums,
-/// and the average is never rounded. A total's exact pool total is what #2427
-/// keeps on the lots, so `{{500.00 USD}}` for 3 X bought at 100, 200 and 200
-/// holds exactly. This adds only the message.
+/// Validate the exact cost stated on an average-cost reduction.
 fn check_average_spec(
     written: rustledger_core::CostNumber,
     units: &rustledger_core::Amount,
-    pool: &(bigdecimal::BigDecimal, bigdecimal::BigDecimal),
+    pool: &(rustledger_core::Number, rustledger_core::Number),
     currency: &rustledger_core::Currency,
 ) -> Result<(), rustledger_core::BookingError> {
-    let Some(miss) = rustledger_core::average_claim_mismatch(written, units.number, pool) else {
+    let Some(miss) = rustledger_core::average_claim_mismatch(written, units.number.clone(), pool)
+    else {
         return Ok(());
     };
     Err(rustledger_core::BookingError::AverageSpecMismatch {
         currency: units.currency.clone(),
         stated: Amount::new(miss.stated, currency.clone()),
-        pool: Amount::new(
-            distinguishing_round(&miss.exact, miss.stated),
-            currency.clone(),
-        ),
+        pool: Amount::new(miss.exact, currency.clone()),
         total: miss.total,
     })
-}
-
-/// `exact` rounded to the places `stated` is written to, which reads as the
-/// number the author should have written. A refused claim is more than half a
-/// unit away there, so it cannot round to the stated number; the loop to more
-/// places is a guard that the message never reads "costs 166.67, not the
-/// 166.67 stated" whatever the allowance. At most 28 places, and fewer when
-/// the integer part leaves no room for them.
-fn distinguishing_round(exact: &bigdecimal::BigDecimal, stated: Decimal) -> Decimal {
-    let parse = |places: u32| {
-        exact
-            .with_scale_round(i64::from(places), bigdecimal::RoundingMode::HalfEven)
-            .to_string()
-            .parse::<Decimal>()
-            .ok()
-    };
-    let mut best = None;
-    for places in stated.scale()..=28 {
-        match parse(places) {
-            Some(rounded) => {
-                best = Some(rounded);
-                if rounded != stated {
-                    break;
-                }
-            }
-            None => break,
-        }
-    }
-    best.unwrap_or(stated)
-}
-
-/// Whether `a` and `b` are more than `allowance` apart. Checked, since a
-/// stated cost is ledger input and `a - b` can leave `Decimal`'s range (a
-/// panic in `rust_decimal`); numbers that far apart differ by any allowance.
-fn differ(a: Decimal, b: Decimal, allowance: Decimal) -> bool {
-    a.checked_sub(b).is_none_or(|d| d.abs() > allowance)
-}
-
-/// How far a computed `number` may be from the value it stands for.
-///
-/// `Decimal` rounds a result that needs more digits than it holds, and such a
-/// result fills them: 28 or 29 significant digits (106.666… is
-/// `106.66666666666666666666666667`). One that fills them is treated as
-/// rounded, off by up to half a unit in its last place; any shorter one is
-/// exact, and gets no allowance, so an exact pool of 110.00 still refuses a
-/// stated 110.01. An exact result that happens to be 28 digits long gets a
-/// half unit it does not need, at the 28th digit.
-fn rounding_bound(number: Decimal) -> Decimal {
-    if fills_decimal(number) {
-        half_unit_in_last_place(number)
-    } else {
-        Decimal::ZERO
-    }
-}
-
-/// The error for a cost whose per-unit value cannot be represented.
-///
-/// `total / |units|` leaves `Decimal`'s range (~7.9e28) when the total is large
-/// and the unit count small -- `79000000000000000000000000000 W {{...}}` over
-/// `0.0000000001` units needs 7.9e38. `rust_decimal`'s `Div` PANICS there, so
-/// an absurd but parseable ledger took the process down, and any host embedding
-/// the engine with it (#2327).
-///
-/// #1863 made the multiplication at one of these sites checked and left the
-/// division beside it bare; this names the currency the same way that fix does.
-fn cost_overflow(
-    account: &rustledger_core::Account,
-    cost_currency: Option<&rustledger_core::Currency>,
-    units: &rustledger_core::Amount,
-) -> BookingError {
-    convert_core_booking_error(
-        rustledger_core::BookingError::Overflow(rustledger_core::OverflowError {
-            currency: cost_currency
-                .cloned()
-                .unwrap_or_else(|| units.currency.clone()),
-        }),
-        account,
-    )
-}
-
-/// Why a total cost's per-unit quotient (`py_div`, `compound_per_unit`)
-/// could not be represented, as the error to report (#2689).
-///
-/// A quotient fails at either end of the range: below `1e-28` it would round
-/// to a zero nobody wrote, past `Decimal::MAX` it does not fit at all. Which
-/// end is decided by the operands: `|total| < |units|` is a quotient below
-/// one, which cannot overflow, and the converse cannot underflow.
-fn per_unit_failure(
-    account: &rustledger_core::Account,
-    cost_currency: Option<&rustledger_core::Currency>,
-    units: &rustledger_core::Amount,
-    total: Decimal,
-) -> BookingError {
-    match cost_currency {
-        Some(currency) if !total.is_zero() && total.abs() < units.number.abs() => {
-            BookingError::PerUnitCostUnderflow {
-                account: account.clone(),
-                currency: currency.clone(),
-                total,
-                units: units.number.abs(),
-            }
-        }
-        _ => cost_overflow(account, cost_currency, units),
-    }
 }
 
 /// Book and interpolate a list of transactions.
@@ -4595,9 +3870,12 @@ fn sell_undated_lots_after_their_dated_twins<P: std::ops::Deref<Target = Posting
     expanded: &mut Vec<P>,
 ) {
     let cost_of = |p: &Posting| {
-        p.cost
-            .as_deref()
-            .map(|c| (c.number.and_then(|n| n.per_unit()), c.currency.clone()))
+        p.cost.as_deref().map(|c| {
+            (
+                c.number.clone().and_then(|n| n.per_unit()),
+                c.currency.clone(),
+            )
+        })
     };
     let undated = |p: &Posting| p.cost.as_deref().is_some_and(|c| c.date.is_none());
     let mut i = 0;
@@ -4725,12 +4003,7 @@ impl TransactionReplay<'_, '_> {
                     Position::from_posting(units, posting.cost.as_deref(), self.txn.date),
                     posting_lot_total(posting, units),
                 )
-                .map_err(|e| {
-                    convert_core_booking_error(
-                        rustledger_core::BookingError::Overflow(e),
-                        &posting.account,
-                    )
-                })?;
+                .map_err(|e| convert_core_booking_error(e, &posting.account))?;
             }
         }
         Ok(Some(std::sync::Arc::new(inv)))
@@ -4758,7 +4031,7 @@ impl TransactionReplay<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{NaiveDate, Posting, PriceAnnotation};
 
     /// The `{:#}`-style chain: the message, then each `source()` in turn.
@@ -4788,22 +4061,6 @@ mod tests {
         assert_eq!(chained, e.to_string(), "the message is the whole chain");
         assert_eq!(chained.matches(&inner_text).count(), 1, "{chained}");
         assert!(chained.starts_with("interpolation failed: "), "{chained}");
-    }
-
-    #[test]
-    fn rounding_bound_is_zero_for_an_exact_quotient() {
-        use super::rounding_bound;
-        let d = |s: &str| s.parse::<rust_decimal::Decimal>().unwrap();
-        // Exact: 2200/20. No allowance, so a stated 110.01 still differs.
-        assert_eq!(rounding_bound(d("2200") / d("20")), d("0"));
-        // Rounded: 1600/15 fills the digits; half a unit in the last place.
-        let pool = d("1600") / d("15");
-        assert_eq!(pool.to_string(), "106.66666666666666666666666667");
-        assert_eq!(rounding_bound(pool), d("0.000000000000000000000000005"));
-        // Exactly 28 digits counts too: 1/3 is rounded at the 28th place.
-        let third = d("1") / d("3");
-        assert_eq!(third.mantissa().to_string().len(), 28);
-        assert_eq!(rounding_bound(third), rust_decimal::Decimal::new(1, 28));
     }
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
@@ -4856,7 +4113,7 @@ mod tests {
             ..CostSpec::default()
         };
         let leg = |n: i64, spec: CostSpec| {
-            Posting::new("Assets:Stock", Amount::new(Decimal::from(n), "X")).with_cost(spec)
+            Posting::new("Assets:Stock", Amount::new(Number::from(n), "X")).with_cost(spec)
         };
         let mut run = |day: u32, legs: Vec<Posting>| {
             let txn = legs.into_iter().fold(
@@ -4889,10 +4146,10 @@ mod tests {
     #[test]
     fn undated_lots_move_only_past_a_dated_twin() {
         let lot = |n: i64, cost: i64, day: Option<u32>| {
-            let mut p = Posting::new("Assets:Stock", Amount::new(Decimal::from(n), "X"));
+            let mut p = Posting::new("Assets:Stock", Amount::new(Number::from(n), "X"));
             p.cost = Some(Box::new(CostSpec {
                 number: Some(rustledger_core::CostNumber::PerUnit {
-                    value: Decimal::from(cost),
+                    value: Number::from(cost),
                 }),
                 currency: Some("USD".into()),
                 date: day.map(|d| date(2020, 1, d)),
@@ -4906,7 +4163,16 @@ mod tests {
                 .map(|p| {
                     let c = p.cost.as_deref().unwrap();
                     (
-                        i64::try_from(c.number.unwrap().per_unit().unwrap().mantissa()).unwrap(),
+                        i64::try_from(
+                            c.number
+                                .clone()
+                                .unwrap()
+                                .per_unit()
+                                .unwrap()
+                                .coefficient()
+                                .unwrap(),
+                        )
+                        .unwrap(),
                         c.date.is_some(),
                     )
                 })
@@ -4953,7 +4219,7 @@ mod tests {
                 Amount::new(dec!(-1500.00), "USD"),
             ));
 
-        engine.apply(&buy).expect("fixture fits in Decimal");
+        engine.apply(&buy).expect("fixture fits in Number");
 
         // Check inventory
         let inv = engine.inventory(&"Assets:Stock".into()).unwrap();
@@ -4981,12 +4247,8 @@ mod tests {
                     Amount::new(dec!(-100), "USD"),
                 ))
         };
-        engine
-            .apply(&buy("lot-a"))
-            .expect("fixture fits in Decimal");
-        engine
-            .apply(&buy("lot-b"))
-            .expect("fixture fits in Decimal");
+        engine.apply(&buy("lot-a")).expect("fixture fits in Number");
+        engine.apply(&buy("lot-b")).expect("fixture fits in Number");
 
         // Sell 5 X explicitly from lot-b.
         let mut sell_cost = CostSpec::empty()
@@ -5033,7 +4295,7 @@ mod tests {
                 Amount::new(dec!(-1500.00), "USD"),
             ));
 
-        engine.apply(&buy).expect("fixture fits in Decimal");
+        engine.apply(&buy).expect("fixture fits in Number");
 
         // Sell 5 AAPL at $175 with empty cost (needs lot matching)
         let sell = Transaction::new(date(2024, 6, 15), "Sell stock")
@@ -5068,7 +4330,10 @@ mod tests {
         );
         let gain = &booked.gains[0];
         // Gain = 5 * (175 - 150) = 125
-        assert_eq!((gain.proceeds.number - gain.cost_basis.number), dec!(125));
+        assert_eq!(
+            (gain.proceeds.number.clone() - gain.cost_basis.number.clone()),
+            dec!(125)
+        );
     }
 
     #[test]
@@ -5091,7 +4356,7 @@ mod tests {
                 Amount::new(dec!(-300.00), "USD"),
             ));
 
-        engine.apply(&buy).expect("fixture fits in Decimal");
+        engine.apply(&buy).expect("fixture fits in Number");
 
         // Check inventory
         let inv = engine.inventory(&"Assets:Stock".into()).unwrap();
@@ -5104,48 +4369,38 @@ mod tests {
         eprintln!("Position cost: {:?}", pos.cost);
     }
 
-    /// The compound site (`{a # b}`) reaches the same underflow by a
-    /// different route: it sums `|units| * a + b` and divides that by
-    /// `|units|`, so `{0 # 2.55 USD}` over `Decimal::MAX` units lands on the
-    /// identical unusable quotient (#2340).
     #[test]
-    fn an_augmenting_compound_cost_that_underflows_to_zero_is_reported() {
+    fn a_tiny_compound_cost_reproduces_the_total() {
         let engine = BookingEngine::new();
 
         let cost = CostSpec::empty()
             .with_number(rustledger_core::CostNumber::Compound {
-                per_unit: Decimal::ZERO,
+                per_unit: Number::ZERO,
                 total: dec!(2.55),
             })
             .with_currency("USD");
         let buy = Transaction::new(date(2024, 1, 15), "compound cost over enormous units")
             .with_synthesized_posting(
-                Posting::new("Assets:Shares", Amount::new(Decimal::MAX, "SHARES")).with_cost(cost),
+                Posting::new("Assets:Shares", Amount::new(Number::MAX, "SHARES")).with_cost(cost),
             )
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-2.55), "USD")));
 
-        let err = engine
-            .book(&buy)
-            .expect_err("a compound cost that cannot be represented must not be booked");
-        // On the VARIANT, not on a substring of the message. A message match
-        // is satisfied by any error that happens to use the word, including
-        // ones from a different failure entirely, and AGENTS.md names that
-        // exact shape as a guard a future divergence cannot trip.
-        assert!(
-            matches!(
-                &err,
-                BookingError::PerUnitCostUnderflow { currency, total, units, .. }
-                    if currency.as_str() == "USD" && *total == dec!(2.55) && *units == Decimal::MAX
-            ),
-            "expected the per-unit underflow, named as such (#2689), got {err:?}"
-        );
+        let booked = engine.book(&buy).unwrap();
+        let p = &booked.transaction.postings[0];
+        let cost = p
+            .cost
+            .as_ref()
+            .unwrap()
+            .number
+            .as_ref()
+            .unwrap()
+            .per_unit()
+            .unwrap();
+        assert_eq!(cost * p.amount().unwrap().number.abs(), dec!(2.55));
     }
 
-    /// And the reduction filter: a `{{total}}` on a SALE is turned into a
-    /// per-unit lot-match filter before any lot is looked at, so the same
-    /// underflow is reachable with nothing in the inventory at all (#2340).
     #[test]
-    fn a_reducing_total_cost_that_underflows_to_zero_is_reported() {
+    fn a_reducing_tiny_cost_reproduces_the_total() {
         let engine = BookingEngine::new();
 
         let cost = CostSpec::empty()
@@ -5153,30 +4408,26 @@ mod tests {
             .with_currency("USD");
         let sell = Transaction::new(date(2024, 1, 15), "sell enormous units at a total cost")
             .with_synthesized_posting(
-                Posting::new("Assets:Shares", Amount::new(-Decimal::MAX, "SHARES")).with_cost(cost),
+                Posting::new("Assets:Shares", Amount::new(-Number::MAX, "SHARES")).with_cost(cost),
             )
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(2.55), "USD")));
 
-        let err = engine
-            .book(&sell)
-            .expect_err("a lot filter that cannot be represented must not be built");
-        assert!(
-            matches!(
-                &err,
-                BookingError::PerUnitCostUnderflow { currency, total, units, .. }
-                    if currency.as_str() == "USD" && *total == dec!(2.55) && *units == Decimal::MAX
-            ),
-            "expected the per-unit underflow, named as such (#2689), got {err:?}"
-        );
+        let booked = engine.book(&sell).unwrap();
+        let p = &booked.transaction.postings[0];
+        let cost = p
+            .cost
+            .as_ref()
+            .unwrap()
+            .number
+            .as_ref()
+            .unwrap()
+            .per_unit()
+            .unwrap();
+        assert_eq!(cost * p.amount().unwrap().number.abs(), dec!(2.55));
     }
 
-    /// The augmentation site shares the underflow the fuzzer found on the
-    /// interpolation site (#2340): `{{2.55 USD}}` over `Decimal::MAX` units
-    /// derives a per-unit of 0, which cannot reproduce the 2.55 total.
-    /// `checked_div` sees nothing wrong — the quotient underflowed rather
-    /// than overflowed — so the construction itself has to be checked.
     #[test]
-    fn an_augmenting_total_cost_that_underflows_to_zero_is_reported() {
+    fn an_augmenting_tiny_cost_reproduces_the_total() {
         let engine = BookingEngine::new();
 
         let cost = CostSpec::empty()
@@ -5184,21 +4435,22 @@ mod tests {
             .with_currency("USD");
         let buy = Transaction::new(date(2024, 1, 15), "total cost over enormous units")
             .with_synthesized_posting(
-                Posting::new("Assets:Shares", Amount::new(Decimal::MAX, "SHARES")).with_cost(cost),
+                Posting::new("Assets:Shares", Amount::new(Number::MAX, "SHARES")).with_cost(cost),
             )
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-2.55), "USD")));
 
-        let err = engine
-            .book(&buy)
-            .expect_err("a per-unit that cannot reproduce its total must not be booked");
-        assert!(
-            matches!(
-                &err,
-                BookingError::PerUnitCostUnderflow { currency, total, units, .. }
-                    if currency.as_str() == "USD" && *total == dec!(2.55) && *units == Decimal::MAX
-            ),
-            "expected the per-unit underflow, named as such (#2689), got {err:?}"
-        );
+        let booked = engine.book(&buy).unwrap();
+        let p = &booked.transaction.postings[0];
+        let cost = p
+            .cost
+            .as_ref()
+            .unwrap()
+            .number
+            .as_ref()
+            .unwrap()
+            .per_unit()
+            .unwrap();
+        assert_eq!(cost * p.amount().unwrap().number.abs(), dec!(2.55));
     }
 
     #[test]
@@ -5225,7 +4477,7 @@ mod tests {
                 Amount::new(dec!(-590645.78), "CLP"),
             ));
 
-        engine.apply(&buy).expect("buy fits in Decimal");
+        engine.apply(&buy).expect("buy fits in Number");
 
         // Partial sell 1: -0.02 ETH {} (failed on base: E4001 NoMatchingLot)
         let sell1 = Transaction::new(date(2017, 12, 29), "partial sell 1")
@@ -5300,7 +4552,7 @@ mod tests {
         let booked_buy = engine.book(&buy).unwrap();
         engine
             .apply(&booked_buy.transaction)
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
 
         // Check that per-unit cost was calculated (300/1.763)
         let buy_posting = &booked_buy.transaction.postings[0];
@@ -5338,7 +4590,7 @@ mod tests {
         // Sale: 1.763 * 191 = 336.733, Cost: 300.00, Gain ≈ 36.73
         eprintln!(
             "Capital gain: {:?}",
-            gain.proceeds.number - gain.cost_basis.number
+            gain.proceeds.number.clone() - gain.cost_basis.number.clone()
         );
     }
 
@@ -5395,7 +4647,7 @@ mod tests {
         engine.apply(&booked_sell.transaction).unwrap();
     }
 
-    fn tc_total_cost(total: Decimal, on: Option<NaiveDate>) -> CostSpec {
+    fn tc_total_cost(total: Number, on: Option<NaiveDate>) -> CostSpec {
         CostSpec {
             number: Some(rustledger_core::CostNumber::Total { value: total }),
             currency: Some("USD".into()),
@@ -5405,7 +4657,7 @@ mod tests {
         }
     }
 
-    fn tc_per_unit_cost(value: Decimal) -> CostSpec {
+    fn tc_per_unit_cost(value: Number) -> CostSpec {
         CostSpec {
             number: Some(rustledger_core::CostNumber::PerUnit { value }),
             currency: Some("USD".into()),
@@ -5418,10 +4670,10 @@ mod tests {
     fn tc_trade(
         on: NaiveDate,
         account: &str,
-        units: Decimal,
+        units: Number,
         commodity: &str,
         cost: CostSpec,
-        cash: Decimal,
+        cash: Number,
     ) -> Transaction {
         Transaction::new(on, "trade")
             .with_synthesized_posting(
@@ -5564,8 +4816,8 @@ mod tests {
         engine.apply(&booked.transaction).unwrap();
         let left = engine
             .inventory(&"Assets:Fifo".into())
-            .map_or(Decimal::ZERO, |inv| inv.units("W3"));
-        assert_eq!(left, Decimal::ZERO);
+            .map_or(Number::ZERO, |inv| inv.units("W3"));
+        assert_eq!(left, Number::ZERO);
     }
 
     /// The total names the lot: `{{60}}` takes the dear lot and leaves the
@@ -5580,7 +4832,7 @@ mod tests {
                     "Assets:Pick",
                     dec!(1),
                     "W4",
-                    tc_per_unit_cost(cost),
+                    tc_per_unit_cost(cost.clone()),
                     -cost,
                 );
                 let booked = engine.book(&buy).unwrap();
@@ -5592,7 +4844,7 @@ mod tests {
                 "Assets:Pick",
                 dec!(-1),
                 "W4",
-                tc_total_cost(total, None),
+                tc_total_cost(total.clone(), None),
                 total,
             );
             let booked = engine
@@ -5600,12 +4852,12 @@ mod tests {
                 .unwrap_or_else(|e| panic!("the total names one lot: {e:?}"));
             engine.apply(&booked.transaction).unwrap();
 
-            let left: Vec<Decimal> = engine
+            let left: Vec<Number> = engine
                 .inventory(&"Assets:Pick".into())
                 .expect("the account still holds the other lot")
                 .positions()
                 .filter(|p| p.units.currency == "W4")
-                .filter_map(|p| p.cost.as_ref().map(|c| c.number))
+                .filter_map(|p| p.cost.as_ref().map(|c| c.number.clone()))
                 .collect();
             assert_eq!(
                 left,
@@ -5660,8 +4912,8 @@ mod tests {
         engine.apply(&booked.transaction).unwrap();
         let left = engine
             .inventory(&"Assets:Short".into())
-            .map_or(Decimal::ZERO, |inv| inv.units("W5"));
-        assert_eq!(left, Decimal::ZERO);
+            .map_or(Number::ZERO, |inv| inv.units("W5"));
+        assert_eq!(left, Number::ZERO);
     }
 
     /// A total far larger than the unit count makes `total / |units|` leave
@@ -5669,38 +4921,45 @@ mod tests {
     /// it had been made checked (#1863), so an absurd-but-parseable ledger
     /// panicked the process instead of being diagnosed (#2327).
     ///
-    /// `7.9e28` is just under `Decimal::MAX`; over `1e-10` units it needs
+    /// `7.9e28` is just under `Number::MAX`; over `1e-10` units it needs
     /// `7.9e38`, which does not fit.
-    fn tc_huge_total() -> Decimal {
-        Decimal::from_str_exact("79000000000000000000000000000").expect("fits in Decimal")
+    fn tc_huge_total() -> Number {
+        Number::from_str_exact("79000000000000000000000000000").expect("fits in Number")
     }
 
     #[test]
-    fn test_book_augmentation_with_unrepresentable_per_unit_errors() {
+    fn test_book_augmentation_with_wide_unit_cost() {
         let engine = BookingEngine::new();
         let buy = tc_trade(
             date(2026, 1, 1),
             "Assets:Tiny",
-            Decimal::from_str_exact("0.0000000001").expect("fits"),
+            Number::from_str_exact("0.0000000001").expect("fits"),
             "W7",
             tc_total_cost(tc_huge_total(), None),
             dec!(-1.00),
         );
-        let result = engine.book(&buy);
-        assert!(
-            result.is_err(),
-            "an unrepresentable per-unit cost must be reported, not panicked on"
-        );
+        let booked = engine.book(&buy).unwrap();
+        let p = &booked.transaction.postings[0];
+        let cost = p
+            .cost
+            .as_ref()
+            .unwrap()
+            .number
+            .as_ref()
+            .unwrap()
+            .per_unit()
+            .unwrap();
+        assert_eq!(cost * p.amount().unwrap().number.abs(), tc_huge_total());
     }
 
     #[test]
     fn test_book_total_cost_reduction_with_unrepresentable_per_unit_errors() {
         let mut engine = BookingEngine::new();
-        let tiny = Decimal::from_str_exact("0.0000000001").expect("fits");
+        let tiny = Number::from_str_exact("0.0000000001").expect("fits");
         let buy = tc_trade(
             date(2026, 1, 1),
             "Assets:Tiny",
-            tiny,
+            tiny.clone(),
             "W8",
             tc_total_cost(dec!(1.00), None),
             dec!(-1.00),
@@ -5724,7 +4983,7 @@ mod tests {
     }
 
     #[test]
-    fn test_book_compound_cost_with_unrepresentable_per_unit_errors() {
+    fn test_book_compound_cost_with_wide_unit_cost() {
         let engine = BookingEngine::new();
         let mut spec = tc_total_cost(dec!(0), None);
         spec.number = Some(rustledger_core::CostNumber::Compound {
@@ -5734,16 +4993,23 @@ mod tests {
         let buy = tc_trade(
             date(2026, 1, 1),
             "Assets:Tiny",
-            Decimal::from_str_exact("0.0000000001").expect("fits"),
+            Number::from_str_exact("0.0000000001").expect("fits"),
             "W9",
             spec,
             dec!(-1.00),
         );
-        let result = engine.book(&buy);
-        assert!(
-            result.is_err(),
-            "an unrepresentable compound per-unit must be reported, not panicked on"
-        );
+        let booked = engine.book(&buy).unwrap();
+        let p = &booked.transaction.postings[0];
+        let cost = p
+            .cost
+            .as_ref()
+            .unwrap()
+            .number
+            .as_ref()
+            .unwrap()
+            .per_unit()
+            .unwrap();
+        assert_eq!(cost * p.amount().unwrap().number.abs(), tc_huge_total());
     }
 
     #[test]
@@ -5773,7 +5039,7 @@ mod tests {
             .expect("booking should succeed");
         engine
             .apply(&booked.transaction)
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
 
         let inv = engine.inventory(&"Assets:Stock".into()).unwrap();
 
@@ -5820,7 +5086,7 @@ mod tests {
                 Amount::new(dec!(-1500.00), "USD"),
             ));
 
-        engine.apply(&buy).expect("fixture fits in Decimal");
+        engine.apply(&buy).expect("fixture fits in Number");
 
         // Sell 5 AAPL with total price annotation (not per-unit)
         // Total price = $875 for 5 shares = $175/share
@@ -5842,7 +5108,10 @@ mod tests {
         // Gain = 875 - (5 * 150) = 875 - 750 = 125
         assert_eq!(booked.gains.len(), 1, "Expected 1 gain");
         let gain = &booked.gains[0];
-        assert_eq!((gain.proceeds.number - gain.cost_basis.number), dec!(125));
+        assert_eq!(
+            (gain.proceeds.number.clone() - gain.cost_basis.number.clone()),
+            dec!(125)
+        );
     }
 
     #[test]
@@ -5957,7 +5226,7 @@ mod tests {
                 Amount::new(dec!(-1500.00), "USD"),
             ));
 
-        engine.apply(&buy).expect("fixture fits in Decimal");
+        engine.apply(&buy).expect("fixture fits in Number");
 
         // Now try to book another buy (augmentation, not reduction)
         // This has empty cost but same sign as inventory, so it's not a reduction
@@ -6010,7 +5279,7 @@ mod tests {
     #[test]
     fn test_book_booked_indices_in_posting_order() {
         let mut engine = BookingEngine::new();
-        let lot = |account: &str, units: Decimal, currency: &str| {
+        let lot = |account: &str, units: Number, currency: &str| {
             Posting::new(account, Amount::new(units, currency)).with_cost(
                 CostSpec::empty()
                     .with_number(rustledger_core::CostNumber::PerUnit { value: dec!(10) })
@@ -6021,7 +5290,7 @@ mod tests {
             .with_synthesized_posting(lot("Assets:A", dec!(5), "AAA"))
             .with_synthesized_posting(lot("Assets:B", dec!(5), "BBB"))
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-100), "USD")));
-        engine.apply(&buy).expect("fixture fits in Decimal");
+        engine.apply(&buy).expect("fixture fits in Number");
 
         // Two reductions on different accounts, around a cash posting and
         // followed by a `{{T}}` augmentation: each one booked, in order.
@@ -6065,7 +5334,7 @@ mod tests {
                 Amount::new(dec!(-1500.00), "USD"),
             ));
 
-        engine.apply(&buy).expect("fixture fits in Decimal");
+        engine.apply(&buy).expect("fixture fits in Number");
 
         // Sell at same price - zero gain
         let sell = Transaction::new(date(2024, 6, 15), "Sell stock")
@@ -6088,7 +5357,7 @@ mod tests {
         assert_eq!(booked.gains.len(), 1, "the disposal is recorded");
         let g = &booked.gains[0];
         assert_eq!(
-            (g.proceeds.number - g.cost_basis.number),
+            (g.proceeds.number.clone() - g.cost_basis.number.clone()),
             dec!(0),
             "zero gain"
         );
@@ -6104,12 +5373,14 @@ mod tests {
     #[test]
     fn test_book_gain_across_multiple_lots() {
         let mut engine = BookingEngine::new(); // FIFO
-        let lot = |d, n, cost| {
+        let lot = |d, n: Number, cost: Number| {
             Transaction::new(d, "buy")
                 .with_synthesized_posting(
-                    Posting::new("Assets:Stock", Amount::new(n, "AAPL")).with_cost(
+                    Posting::new("Assets:Stock", Amount::new(n.clone(), "AAPL")).with_cost(
                         CostSpec::empty()
-                            .with_number(rustledger_core::CostNumber::PerUnit { value: cost })
+                            .with_number(rustledger_core::CostNumber::PerUnit {
+                                value: cost.clone(),
+                            })
                             .with_currency("USD"),
                     ),
                 )
@@ -6120,10 +5391,10 @@ mod tests {
         };
         engine
             .apply(&lot(date(2020, 1, 1), dec!(5), dec!(100)))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         engine
             .apply(&lot(date(2020, 6, 1), dec!(5), dec!(120)))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
 
         // Sell 8 @ 150: FIFO takes 5 from lot 1 (@100) then 3 from lot 2 (@120).
         let sell = Transaction::new(date(2021, 1, 1), "sell")
@@ -6141,13 +5412,19 @@ mod tests {
         assert_eq!(g[0].acquired_date, Some(date(2020, 1, 1)));
         assert_eq!(g[0].cost_basis.number, dec!(500));
         assert_eq!(g[0].proceeds.number, dec!(750));
-        assert_eq!((g[0].proceeds.number - g[0].cost_basis.number), dec!(250));
+        assert_eq!(
+            (g[0].proceeds.number.clone() - g[0].cost_basis.number.clone()),
+            dec!(250)
+        );
         // Lot 2: 3 units, acquired 2020-06-01, basis 360, proceeds 450, gain 90.
         assert_eq!(g[1].units, dec!(3));
         assert_eq!(g[1].acquired_date, Some(date(2020, 6, 1)));
         assert_eq!(g[1].cost_basis.number, dec!(360));
         assert_eq!(g[1].proceeds.number, dec!(450));
-        assert_eq!((g[1].proceeds.number - g[1].cost_basis.number), dec!(90));
+        assert_eq!(
+            (g[1].proceeds.number.clone() - g[1].cost_basis.number.clone()),
+            dec!(90)
+        );
     }
 
     /// A single-lot `@@` (total) sale records the stated total as proceeds
@@ -6174,7 +5451,7 @@ mod tests {
                         Amount::new(dec!(-90), "USD"),
                     )),
             )
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         // Sell all 3 for a TOTAL of $100 (100 / 3 does not terminate).
         let sell = Transaction::new(date(2024, 6, 1), "sell")
             .with_synthesized_posting(
@@ -6188,7 +5465,10 @@ mod tests {
         // Exact — NOT 99.9999…28dp — because the last (only) lot takes the remainder.
         assert_eq!(g[0].proceeds.number, dec!(100));
         assert_eq!(g[0].cost_basis.number, dec!(90));
-        assert_eq!((g[0].proceeds.number - g[0].cost_basis.number), dec!(10));
+        assert_eq!(
+            (g[0].proceeds.number.clone() - g[0].cost_basis.number.clone()),
+            dec!(10)
+        );
     }
 
     /// A multi-lot `@@` (total) sale pro-rates the stated total across lots so the
@@ -6196,12 +5476,14 @@ mod tests {
     #[test]
     fn test_book_total_price_multi_lot_sums_to_total() {
         let mut engine = BookingEngine::new(); // FIFO
-        let lot = |d, n, cost| {
+        let lot = |d, n: Number, cost: Number| {
             Transaction::new(d, "buy")
                 .with_synthesized_posting(
-                    Posting::new("Assets:Stock", Amount::new(n, "AAPL")).with_cost(
+                    Posting::new("Assets:Stock", Amount::new(n.clone(), "AAPL")).with_cost(
                         CostSpec::empty()
-                            .with_number(rustledger_core::CostNumber::PerUnit { value: cost })
+                            .with_number(rustledger_core::CostNumber::PerUnit {
+                                value: cost.clone(),
+                            })
                             .with_currency("USD"),
                     ),
                 )
@@ -6212,10 +5494,10 @@ mod tests {
         };
         engine
             .apply(&lot(date(2020, 1, 1), dec!(5), dec!(100)))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         engine
             .apply(&lot(date(2020, 6, 1), dec!(5), dec!(120)))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         // Sell 8 for a TOTAL of $1200: FIFO 5 from lot 1, 3 from lot 2.
         let sell = Transaction::new(date(2021, 1, 1), "sell")
             .with_synthesized_posting(
@@ -6229,7 +5511,7 @@ mod tests {
         assert_eq!(g[0].proceeds.number, dec!(750)); // 1200 × 5/8
         assert_eq!(g[1].proceeds.number, dec!(450)); // remainder: 1200 − 750
         assert_eq!(
-            g[0].proceeds.number + g[1].proceeds.number,
+            g[0].proceeds.number.clone() + g[1].proceeds.number.clone(),
             dec!(1200),
             "per-lot proceeds sum exactly to the stated total"
         );
@@ -6243,12 +5525,14 @@ mod tests {
     #[test]
     fn test_book_total_price_uneven_split_is_exact_prorata() {
         let mut engine = BookingEngine::new(); // FIFO
-        let lot = |d, n, cost| {
+        let lot = |d, n: Number, cost: Number| {
             Transaction::new(d, "buy")
                 .with_synthesized_posting(
-                    Posting::new("Assets:Stock", Amount::new(n, "AAPL")).with_cost(
+                    Posting::new("Assets:Stock", Amount::new(n.clone(), "AAPL")).with_cost(
                         CostSpec::empty()
-                            .with_number(rustledger_core::CostNumber::PerUnit { value: cost })
+                            .with_number(rustledger_core::CostNumber::PerUnit {
+                                value: cost.clone(),
+                            })
                             .with_currency("USD"),
                     ),
                 )
@@ -6259,10 +5543,10 @@ mod tests {
         };
         engine
             .apply(&lot(date(2020, 1, 1), dec!(1), dec!(10)))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         engine
             .apply(&lot(date(2020, 6, 1), dec!(2), dec!(10)))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         // Sell 3 for a round-dollar TOTAL of 100 (scale 0): FIFO 1 + 2. 100/3 does
         // not terminate — the shares must NOT be rounded to whole dollars.
         let sell = Transaction::new(date(2021, 1, 1), "sell")
@@ -6277,14 +5561,11 @@ mod tests {
         // Exact pro-rata: 100 × 1/3 and 100 × 2/3 (NOT 33 and 67 whole-dollar).
         assert_eq!(g[0].proceeds.number, dec!(100) * dec!(1) / dec!(3));
         assert_eq!(g[1].proceeds.number, dec!(100) * dec!(2) / dec!(3));
-        // Positive (never a negative last-lot remainder), rounding to the true cents.
+        // Every split is positive and the sum is exact.
         assert!(g[0].proceeds.number > dec!(0) && g[1].proceeds.number > dec!(0));
-        assert_eq!(g[0].proceeds.number.round_dp(2), dec!(33.33));
-        assert_eq!(g[1].proceeds.number.round_dp(2), dec!(66.67));
         assert_eq!(
-            (g[0].proceeds.number + g[1].proceeds.number).round_dp(2),
-            dec!(100.00),
-            "shares sum to the stated total at cent precision"
+            g[0].proceeds.number.clone() + g[1].proceeds.number.clone(),
+            dec!(100)
         );
     }
 
@@ -6295,10 +5576,10 @@ mod tests {
     #[test]
     fn test_book_total_price_coarse_scale_never_negative() {
         let mut engine = BookingEngine::new(); // FIFO
-        let lot = |d, n: Decimal| {
+        let lot = |d, n: Number| {
             Transaction::new(d, "buy")
                 .with_synthesized_posting(
-                    Posting::new("Assets:Stock", Amount::new(n, "AAPL")).with_cost(
+                    Posting::new("Assets:Stock", Amount::new(n.clone(), "AAPL")).with_cost(
                         CostSpec::empty()
                             .with_number(rustledger_core::CostNumber::PerUnit { value: dec!(1) })
                             .with_currency("USD"),
@@ -6308,16 +5589,16 @@ mod tests {
         };
         engine
             .apply(&lot(date(2020, 1, 1), dec!(3)))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         engine
             .apply(&lot(date(2020, 2, 1), dec!(3)))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         engine
             .apply(&lot(date(2020, 3, 1), dec!(3)))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         engine
             .apply(&lot(date(2020, 4, 1), dec!(1)))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         // Sell all 10 for a round-dollar total of 2 (scale 0), FIFO 3+3+3+1.
         let sell = Transaction::new(date(2021, 1, 1), "sell")
             .with_synthesized_posting(
@@ -6331,10 +5612,12 @@ mod tests {
         assert!(
             g.iter().all(|x| x.proceeds.number >= dec!(0)),
             "no lot has negative proceeds: {:?}",
-            g.iter().map(|x| x.proceeds.number).collect::<Vec<_>>()
+            g.iter()
+                .map(|x| x.proceeds.number.clone())
+                .collect::<Vec<_>>()
         );
-        let total: Decimal = g.iter().map(|x| x.proceeds.number).sum();
-        assert_eq!(total.round_dp(2), dec!(2.00), "shares sum to the total");
+        let total: Number = g.iter().map(|x| x.proceeds.number.clone()).sum();
+        assert_eq!(total, dec!(2), "shares sum to the total");
     }
 
     /// A `{}` sale priced in another currency than its lot's cost takes the
@@ -6362,7 +5645,7 @@ mod tests {
                         Amount::new(dec!(-90), "USD"),
                     )),
             )
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         // Sell priced in EUR.
         let sell = Transaction::new(date(2024, 6, 1), "sell")
             .with_synthesized_posting(
@@ -6405,7 +5688,7 @@ mod tests {
                         Amount::new(dec!(-450), "EUR"),
                     )),
             )
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         engine
             .apply(
                 &Transaction::new(date(2021, 1, 1), "buy usd")
@@ -6423,7 +5706,7 @@ mod tests {
                         Amount::new(dec!(-500), "USD"),
                     )),
             )
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         let sell = |n| {
             Transaction::new(date(2023, 1, 1), "sell")
                 .with_synthesized_posting(
@@ -6470,7 +5753,7 @@ mod tests {
                         Amount::new(dec!(500), "USD"),
                     )),
             )
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         // Cover: buy 5 back at 80.
         let cover = Transaction::new(date(2020, 6, 1), "cover")
             .with_synthesized_posting(
@@ -6489,7 +5772,7 @@ mod tests {
         );
         assert_eq!(g[0].cost_basis.number, dec!(400), "cover cost is the basis");
         assert_eq!(
-            (g[0].proceeds.number - g[0].cost_basis.number),
+            (g[0].proceeds.number.clone() - g[0].cost_basis.number.clone()),
             dec!(100),
             "gain = proceeds - basis = +100"
         );
@@ -6524,7 +5807,7 @@ mod tests {
         let booked = engine.book(&open).unwrap();
         engine
             .apply(&booked.transaction)
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
 
         // Check that the cost spec was filled in with USD
         let cost_spec = booked.transaction.postings[0].cost.as_ref().unwrap();
@@ -6587,7 +5870,7 @@ mod tests {
                 ),
             )
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-50), "USD")));
-        engine.apply(&buy1).expect("fixture fits in Decimal");
+        engine.apply(&buy1).expect("fixture fits in Number");
 
         // Lot 2: 100 ADA at $0.52 (2022-05-19)
         let buy2 = Transaction::new(date(2022, 5, 19), "Buy lot 2")
@@ -6600,7 +5883,7 @@ mod tests {
                 ),
             )
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-52), "USD")));
-        engine.apply(&buy2).expect("fixture fits in Decimal");
+        engine.apply(&buy2).expect("fixture fits in Number");
 
         // Verify initial inventory: 200 ADA total
         let inv = engine.inventory(&"Assets:Crypto".into()).unwrap();
@@ -6616,7 +5899,7 @@ mod tests {
         let booked1 = engine.book(&sell1).unwrap();
         engine
             .apply(&booked1.transaction)
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
 
         // Verify: 150 ADA remaining (50 in lot 1, 100 in lot 2)
         let inv = engine.inventory(&"Assets:Crypto".into()).unwrap();
@@ -6650,7 +5933,7 @@ mod tests {
         // Apply and verify final inventory: 70 ADA remaining (all in lot 2)
         engine
             .apply(&booked2.unwrap().transaction)
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         let inv = engine.inventory(&"Assets:Crypto".into()).unwrap();
         assert_eq!(
             inv.units("ADA"),
@@ -6725,14 +6008,14 @@ mod tests {
                 ),
             )
             .with_synthesized_posting(Posting::new("Assets:Bank", Amount::new(dec!(-150), "EUR")));
-        engine.apply(&buy1).expect("fixture fits in Decimal");
+        engine.apply(&buy1).expect("fixture fits in Number");
         let sell = Transaction::new(date(2024, 1, 15), "Sell 25 HOOG without cost spec")
             .with_synthesized_posting(
                 Posting::new("Assets:Stocks", Amount::new(dec!(-25), "HOOG"))
                     .with_price(PriceAnnotation::unit(Amount::new(dec!(1.60), "EUR"))),
             )
             .with_synthesized_posting(Posting::new("Assets:Bank", Amount::new(dec!(40), "EUR")));
-        engine.apply(&sell).expect("fixture fits in Decimal");
+        engine.apply(&sell).expect("fixture fits in Number");
         let buy2 = Transaction::new(date(2024, 1, 20), "Buy 50 more HOOG")
             .with_synthesized_posting(
                 Posting::new("Assets:Stocks", Amount::new(dec!(50), "HOOG")).with_cost(
@@ -6925,14 +6208,6 @@ mod tests {
         );
     }
 
-    /// The snapshot is skipped for ordinary transactions and kept whenever
-    /// overflow cannot be ruled out (#1897).
-    ///
-    /// Both directions matter. Skipping when overflow IS possible is silent
-    /// corruption; keeping it always is the 2.4x heap churn this guard exists
-    /// to remove. The third case is the one a naive guard gets wrong: the
-    /// posting is tiny, but the account it lands in already sits at the
-    /// ceiling, so the add still overflows.
     /// Two reducing postings on the SAME account in one transaction: the
     /// second must see what the first took.
     ///
@@ -7002,7 +6277,7 @@ mod tests {
     /// sales that name one posting per lot and under FIFO.
     #[test]
     fn test_book_with_live_matches_the_copying_path() {
-        let per_unit = |cost: Decimal, day: u32| {
+        let per_unit = |cost: Number, day: u32| {
             CostSpec::empty()
                 .with_number(rustledger_core::CostNumber::PerUnit { value: cost })
                 .with_currency("USD")
@@ -7020,7 +6295,9 @@ mod tests {
                     .with_synthesized_posting(
                         Posting::new("Assets:Stocks", Amount::new(dec!(10), "AAPL")).with_cost(
                             CostSpec::empty()
-                                .with_number(rustledger_core::CostNumber::PerUnit { value: cost })
+                                .with_number(rustledger_core::CostNumber::PerUnit {
+                                    value: cost.clone(),
+                                })
                                 .with_currency("USD"),
                         ),
                     )
@@ -7030,9 +6307,9 @@ mod tests {
                     ));
                 engine.apply(&buy).expect("buy applies");
             }
-            let sell = |postings: &[(Decimal, Decimal, u32)]| {
+            let sell = |postings: &[(Number, Number, u32)]| {
                 let mut txn = Transaction::new(date(2024, 2, 1), "sell");
-                for &(units, cost, day) in postings {
+                for (units, cost, day) in postings.iter().cloned() {
                     txn = txn.with_synthesized_posting(
                         Posting::new("Assets:Stocks", Amount::new(-units, "AAPL"))
                             .with_cost(per_unit(cost, day)),
@@ -7085,157 +6362,67 @@ mod tests {
     }
 
     #[test]
-    fn the_snapshot_is_skipped_only_when_overflow_is_impossible() {
+    fn exact_augmentations_need_no_undo_log_at_any_magnitude() {
         let mut engine = BookingEngine::new();
-
-        let ordinary = Transaction::new(date(2024, 1, 1), "groceries")
-            .with_synthesized_posting(Posting::new(
-                "Assets:Bank",
-                Amount::new(dec!(-42.50), "USD"),
-            ))
-            .with_synthesized_posting(Posting::new(
-                "Expenses:Food",
-                Amount::new(dec!(42.50), "USD"),
-            ));
-        assert!(
-            !engine.overflow_is_possible(&ordinary),
-            "a two-posting transaction of ordinary magnitudes must take the \
-             fast path, or the guard buys nothing"
-        );
-        engine.apply(&ordinary).expect("applies");
-        assert!(
-            !engine.overflow_is_possible(&ordinary),
-            "and still does once the accounts hold a balance"
-        );
-
-        // Magnitudes alone exceed the range.
-        let huge = Transaction::new(date(2024, 1, 2), "huge")
-            .with_synthesized_posting(Posting::new("Assets:A", Amount::new(Decimal::MAX, "USD")))
-            .with_synthesized_posting(Posting::new("Assets:B", Amount::new(Decimal::MAX, "USD")));
-        assert!(engine.overflow_is_possible(&huge));
-
-        // The case that makes the guard non-trivial: a SMALL posting into an
-        // account already parked at the ceiling.
-        let park = Transaction::new(date(2024, 1, 3), "park").with_synthesized_posting(
-            Posting::new("Assets:Full", Amount::new(Decimal::MAX, "USD")),
-        );
-        engine.apply(&park).expect("one MAX position fits");
-        let small_but_doomed = Transaction::new(date(2024, 1, 4), "small")
-            .with_synthesized_posting(Posting::new("Assets:Full", Amount::new(dec!(1.00), "USD")));
-        assert!(
-            engine.overflow_is_possible(&small_but_doomed),
-            "the posting is tiny but the destination is at the ceiling — a \
-             guard that looked only at the transaction would miss this"
-        );
-        // ...and the currency it cannot reach is unaffected.
-        let other_currency = Transaction::new(date(2024, 1, 4), "eur")
-            .with_synthesized_posting(Posting::new("Assets:Full", Amount::new(dec!(1.00), "EUR")));
-        assert!(
-            !engine.overflow_is_possible(&other_currency),
-            "the ceiling is per currency; EUR has room"
-        );
-    }
-
-    #[test]
-    fn test_magnitude_bound_is_the_mantissa() {
-        assert_eq!(magnitude_bound(dec!(-123.45)), 12_345);
-        assert_eq!(magnitude_bound(dec!(7)), 7);
-        assert_eq!(magnitude_bound(Decimal::ZERO), 0);
-        assert_eq!(
-            magnitude_bound(Decimal::MAX),
-            Decimal::MAX.mantissa().unsigned_abs()
-        );
-    }
-
-    /// The engine-wide bound must count every posting it applies, so an
-    /// account walked up to the ceiling by many postings, none of them large
-    /// alone, still reaches the per-account headroom test.
-    #[test]
-    fn test_overflow_is_possible_after_many_small_postings_reach_the_ceiling() {
-        let mut engine = BookingEngine::new();
-        // 80 x 9.9e26 = 7.92e28, just under `Decimal::MAX` (~7.9228e28).
-        let step = Decimal::from_i128_with_scale(990_000_000_000_000_000_000_000_000, 0);
-        let fill = Transaction::new(date(2024, 1, 1), "fill")
-            .with_synthesized_posting(Posting::new("Assets:Full", Amount::new(step, "USD")));
-        for _ in 0..80 {
-            engine.apply(&fill).expect("still below the ceiling");
+        let wide = Number::MAX * Number::MAX;
+        let third = Number::ONE / Number::from(3);
+        for amount in [wide.clone(), third.clone(), -wide] {
+            let tx = Transaction::new(date(2024, 1, 1), "exact")
+                .with_synthesized_posting(Posting::new(
+                    "Assets:A",
+                    Amount::new(amount.clone(), "USD"),
+                ))
+                .with_synthesized_posting(Posting::new("Equity:E", Amount::new(-amount, "USD")));
+            assert!(!engine.rollback_needed(&tx));
+            engine.apply(&tx).unwrap();
         }
-        let small = Transaction::new(date(2024, 1, 2), "small")
-            .with_synthesized_posting(Posting::new("Assets:Full", Amount::new(dec!(1.00), "USD")));
-        assert!(
-            engine.overflow_is_possible(&small),
-            "the account sits at the ceiling, so a small posting into it \
-             cannot be proven safe"
+        assert_eq!(
+            engine.inventory(&"Assets:A".into()).unwrap().units("USD"),
+            third
         );
-        // An engine that has applied only ordinary magnitudes answers from
-        // the bound alone.
-        let mut ordinary = BookingEngine::new();
-        ordinary.apply(&small).expect("applies");
-        assert!(!ordinary.overflow_is_possible(&small));
+        assert_eq!(
+            engine.inventory(&"Equity:E".into()).unwrap().units("USD"),
+            -third
+        );
     }
 
-    /// A transaction whose `apply` overflows partway must leave the running
-    /// balances exactly as it found them.
-    ///
-    /// The loader DROPS such a transaction (`run_booking`'s `failed_indices`),
-    /// so any posting applied before the failing one is a mutation from an
-    /// entry the user is told was rejected. Every later transaction then books
-    /// against it — wrong lot matching and wrong balances, reported as fact.
-    /// Found in review of #1863; the pad path had the identical defect.
     #[test]
-    fn a_failed_apply_leaves_no_partial_mutation() {
+    fn apply_updates_both_accounts_across_promotion() {
         let mut engine = BookingEngine::new();
 
-        // Park an account at the ceiling so the SECOND posting overflows.
+        // The second posting promotes the running total beyond the compact range.
         let load = Transaction::new(date(2024, 1, 5), "load")
-            .with_synthesized_posting(Posting::new("Assets:B", Amount::new(Decimal::MAX, "USD")));
+            .with_synthesized_posting(Posting::new("Assets:B", Amount::new(Number::MAX, "USD")));
         engine.apply(&load).expect("one MAX position fits");
 
         let bad = Transaction::new(date(2024, 2, 1), "partial")
             .with_synthesized_posting(Posting::new("Assets:A", Amount::new(dec!(10.00), "USD")))
-            .with_synthesized_posting(Posting::new("Assets:B", Amount::new(Decimal::MAX, "USD")));
-        engine
-            .apply(&bad)
-            .expect_err("the second posting overflows");
-
+            .with_synthesized_posting(Posting::new("Assets:B", Amount::new(Number::MAX, "USD")));
+        engine.apply(&bad).unwrap();
         let inventories = engine.into_inventories();
-        assert!(
-            !inventories.contains_key(&rustledger_core::Account::from("Assets:A")),
-            "an account first seen in the failed transaction must not survive it"
+        assert_eq!(
+            inventories[&rustledger_core::Account::from("Assets:A")].units("USD"),
+            dec!(10)
         );
         assert_eq!(
-            inventories
-                .get(&rustledger_core::Account::from("Assets:B"))
-                .expect("Assets:B predates the failed transaction")
-                .units(&rustledger_core::Currency::from("USD")),
-            Decimal::MAX,
-            "an account that predates the failed transaction must be restored to \
-             its prior value, not left doubled or cleared"
+            inventories[&rustledger_core::Account::from("Assets:B")].units("USD"),
+            Number::MAX * 2
         );
     }
 
-    /// #2554, review round 5: `add` now refuses an exact total past `MAX`
-    /// near the ceiling, and `overflow_is_possible` summed the transaction
-    /// with a rounding `checked_add` (`MAX + 0.3 == MAX`) and called an
-    /// account with no inventory safe. So `apply` ran without its undo log,
-    /// the second add failed, and the "guard is unsound" `assert!` aborted --
-    /// in release too. It must be an error.
-    ///
-    /// The lot's total is `MAX × 1e-28`, so its per-unit cost is exactly
-    /// `1e-28`. It was `1e-28`, whose per-unit (`1e-28 / MAX`, about
-    /// `1.3e-57`) rounded to a zero the booker accepted; `py_div` now refuses
-    /// that zero (#2652), which would stop this transaction in booking before
-    /// `apply` is reached.
     #[test]
-    fn apply_near_the_ceiling_fails_cleanly() {
+    fn apply_near_the_ceiling_promotes() {
         use rustledger_core::{Amount, CostNumber, CostSpec, IncompleteAmount};
         let date = rustledger_core::naive_date(2020, 1, 2).unwrap();
         let txn = Transaction::new(date, "t")
             .with_synthesized_posting(
-                Posting::new("Assets:Stock", Amount::new(Decimal::MAX, "CORP")).with_cost(
+                Posting::new("Assets:Stock", Amount::new(Number::MAX, "CORP")).with_cost(
                     CostSpec::empty()
                         .with_number(CostNumber::Total {
-                            value: Decimal::from_i128_with_scale(Decimal::MAX.mantissa(), 28),
+                            value: Number::from_i128_with_scale(
+                                Number::MAX.coefficient().unwrap(),
+                                28,
+                            ),
                         })
                         .with_currency("USD"),
                 ),
@@ -7249,7 +6436,7 @@ mod tests {
         let mut engine = BookingEngine::new();
         let booked = engine.book_and_interpolate(&txn).expect("books");
         let r = engine.apply(&booked.transaction);
-        assert!(r.is_err(), "got {r:?}");
+        r.unwrap();
     }
 
     // ===== A refused transaction after the zero-fill prune (#3196) =====
@@ -7260,15 +6447,15 @@ mod tests {
         rustledger_core::Spanned::new(posting, rustledger_core::Span::new(start, start + 1))
     }
 
-    /// `5e28`: two of these are past `Decimal::MAX` (about `7.9e28`).
-    fn half_past_max() -> Decimal {
-        Decimal::from_i128_with_scale(50_000_000_000_000_000_000_000_000_000, 0)
+    /// `5e28`: two of these are past `Number::MAX` (about `7.9e28`).
+    fn half_past_max() -> Number {
+        Number::from_i128_with_scale(50_000_000_000_000_000_000_000_000_000, 0)
     }
 
     /// `units EUR @@ 0 USD` to `Assets:Fx`: no weight, so two of them leave a
     /// zero USD residual, while their units overflow the account's EUR
     /// inventory in `apply`.
-    fn free_eur(units: Decimal) -> Posting {
+    fn free_eur(units: Number) -> Posting {
         use rustledger_core::Amount;
         Posting::new("Assets:Fx", Amount::new(units, "EUR"))
             .with_price(PriceAnnotation::total(Amount::new(dec!(0), "USD")))
@@ -7293,45 +6480,44 @@ mod tests {
     /// Book `written` through both entry points — `book_interpolate_apply`,
     /// and the pre-booked path whose undo record crosses threads boxed —
     /// marks off and on, asserting each refuses it and leaves it as written.
-    fn assert_refused_as_written(written: &Transaction) {
+    fn assert_wide_booking_agrees(written: &Transaction) {
         for marks in [false, true] {
             let mut engine = BookingEngine::new().with_interpolated_marks(marks);
             let mut txn = written.clone();
             let r = engine.book_interpolate_apply(&mut txn);
-            assert!(r.is_err(), "the EUR sum is past Decimal::MAX: {r:?}");
-            assert_as_written(&txn, written);
+            r.unwrap();
+            let direct = txn;
+            let eur: Number = direct
+                .postings
+                .iter()
+                .filter_map(|p| p.amount())
+                .filter(|a| a.currency == "EUR")
+                .map(|a| &a.number)
+                .sum();
+            assert_eq!(eur, half_past_max() * 2); // Both EUR legs have a zero USD price.
 
             let mut engine = BookingEngine::new().with_interpolated_marks(marks);
             let mut txn = written.clone();
             let pre = engine.pre_booker().pre_book(&mut txn);
             let r = engine.book_interpolate_apply_pre_booked(&mut txn, pre);
-            assert!(r.is_err(), "pre-booked: {r:?}");
-            assert_as_written(&txn, written);
+            r.unwrap();
+            assert_as_written(&txn, &direct);
         }
     }
 
-    /// #3196: `apply` overflowing after interpolation pruned a zero fill
-    /// handed `Rollback::restore` a shorter posting vector, which tripped its
-    /// removal assertion in debug builds and, in release, wrote the saved
-    /// posting over another one, so the refused transaction lost a posting.
-    /// The elided posting at every position.
     #[test]
-    fn test_book_interpolate_apply_refused_after_prune_restores_as_written() {
+    fn wide_booking_agrees_after_prune() {
         for elided_at in 0..3 {
             let mut postings = vec![free_eur(half_past_max()), free_eur(half_past_max())];
             postings.insert(elided_at, Posting::auto("Equity:Plug"));
-            assert_refused_as_written(&spanned_txn(postings));
+            assert_wide_booking_agrees(&spanned_txn(postings));
         }
     }
 
-    /// The same with an append beside the prune: a currency-only `USD`
-    /// posting filled from the zero USD residual is pruned, while the elided
-    /// posting splits across GBP and CHF, appending one. The old restore's
-    /// truncate to the pre-append length cut a written posting here.
     #[test]
-    fn test_book_interpolate_apply_refused_after_prune_and_append_restores_as_written() {
+    fn wide_booking_agrees_after_prune_and_append() {
         use rustledger_core::{Amount, IncompleteAmount};
-        let postings = |second: Decimal| {
+        let postings = |second: Number| {
             vec![
                 Posting::with_incomplete(
                     "Assets:Usd",
@@ -7363,7 +6549,7 @@ mod tests {
             ]
         );
 
-        assert_refused_as_written(&spanned_txn(postings(half_past_max())));
+        assert_wide_booking_agrees(&spanned_txn(postings(half_past_max())));
     }
 
     // ===== Interpolation marks (#2653) =====
@@ -7389,7 +6575,7 @@ mod tests {
             .collect()
     }
 
-    fn usd(n: Decimal) -> Amount {
+    fn usd(n: Number) -> Amount {
         Amount::new(n, "USD")
     }
 
@@ -7535,31 +6721,9 @@ mod tests {
         assert!(marked(&booked).is_empty());
     }
 
-    /// A marked posting widens no tolerance, as in beancount's
-    /// `infer_tolerances`, which skips `__automatic__` postings: booking's
-    /// `40.0` gives USD no tolerance, the same `40.0` written gives 0.05.
-    #[test]
-    fn a_marked_posting_widens_no_tolerance() {
-        let policy = crate::TolerancePolicy::default();
-        let mut txn = Transaction::new(date(2024, 1, 5), "sale")
-            .with_synthesized_posting(Posting::new("Assets:Cash", usd(dec!(40.0))))
-            .with_synthesized_posting(Posting::new("Income:Gains", usd(dec!(-40))));
-        let usd_tolerance = |t: &Transaction| {
-            crate::transaction_tolerances(t, &policy.options())
-                .get(&rustledger_core::Currency::from("USD"))
-                .copied()
-        };
-        assert_eq!(usd_tolerance(&txn), Some(dec!(0.05)));
-        txn.postings[0].meta.insert(
-            rustledger_core::AUTOMATIC_META.to_string(),
-            rustledger_core::MetaValue::Bool(true),
-        );
-        assert_eq!(usd_tolerance(&txn), None);
-    }
-
     // --- Recorded booking decisions (#2390) --------------------------------
 
-    fn usd_lot(units: Decimal, cost: Decimal) -> Posting {
+    fn usd_lot(units: Number, cost: Number) -> Posting {
         Posting::new("Assets:Stock", Amount::new(units, "X")).with_cost(
             CostSpec::empty()
                 .with_number(rustledger_core::CostNumber::PerUnit { value: cost })
@@ -7567,9 +6731,9 @@ mod tests {
         )
     }
 
-    fn holding(lots: &[(Decimal, Decimal, NaiveDate)]) -> BookingEngine {
+    fn holding(lots: &[(Number, Number, NaiveDate)]) -> BookingEngine {
         let mut engine = BookingEngine::new();
-        for &(units, cost, on) in lots {
+        for (units, cost, on) in lots.iter().cloned() {
             let mut buy = Transaction::new(on, "buy")
                 .with_synthesized_posting(usd_lot(units, cost))
                 .with_synthesized_posting(Posting::auto("Assets:Cash"));
@@ -7667,13 +6831,13 @@ mod tests {
         (engine, txn)
     }
 
-    fn stock_lots(engine: &BookingEngine) -> Vec<Decimal> {
-        let mut lots: Vec<Decimal> = engine
+    fn stock_lots(engine: &BookingEngine) -> Vec<Number> {
+        let mut lots: Vec<Number> = engine
             .inventory(&"Assets:Stock".into())
             .map(|inv| {
                 inv.positions()
                     .filter(|p| !p.is_empty())
-                    .map(|p| p.units.number)
+                    .map(|p| p.units.number.clone())
                     .collect()
             })
             .unwrap_or_default();

@@ -184,15 +184,9 @@ Or use `rledger doctor missing-open` to generate them.
 1. Verify the expected amount
 1. Use `rledger doctor context` to see surrounding transactions
 
-### E2002: Balance Exceeds Tolerance
-
-**Cause**: A balance assertion written with an explicit tolerance (`2024-01-31 balance Assets:Bank  100.00 ~ 0.05 USD`) is off by more than that tolerance. An assertion without one that fails is `E2001`.
-
-**Fix**: Adjust the balance assertion or find the discrepancy.
-
 ### E2003: Pad Without Balance Assertion
 
-**Cause**: A `pad` directive never inserted padding (beancount's `Unused Pad entry`): no `balance` assertion follows it, the account already held the asserted amount (within the balance's tolerance), or a later `pad` on the same account superseded it. A balance uses only the latest pad before it, once per currency.
+**Cause**: A `pad` directive never inserted padding (beancount's `Unused Pad entry`): no `balance` assertion follows it, the account already held the asserted amount, or a later `pad` on the same account superseded it. A balance uses only the latest pad before it, once per currency.
 
 **Fix**: Add a balance assertion after the pad, or remove the pad.
 
@@ -259,6 +253,10 @@ Formerly "Multiple Pads for Same Balance". It is no longer reported: as in beanc
 
 **Fix**: Add a second posting to complete the transaction.
 
+### E3005: Quoted and Booked Gains Differ (Warning)
+
+For a priced sale or short cover, the gain from the quote differs from the gain booked against the settlement. The loader checks a single asset, one cash leg and at most one income posting in the same settlement currency. It includes separate expenses in that currency, such as brokerage fees. It skips transfers, FX and settlements with multiple cash or income legs. Check the quote, cash and fees. The warning changes no postings.
+
 ## Booking Errors (E4xxx)
 
 ### E4001: No Matching Lot
@@ -276,8 +274,7 @@ Formerly "Multiple Pads for Same Balance". It is no longer reported: as in beanc
 
 A `{*}` merge reports it too when the spec states something the merged pool is
 not. `{*}` computes the pool's cost, so a cost beside it is checked as a claim:
-it must be the pool's cost rounded to the decimal places written
-(`{*, 106.67 USD}` for a pool of 106.666… USD), a total or compound cost must
+it must equal the pool's exact cost. A total or compound cost must
 be what the units sold cost at that price, and a currency must be the pool's.
 A date or label is an error, because the merged lot has neither.
 
@@ -303,18 +300,11 @@ other method's sale must match a lot:
   Income:Gains
 ```
 
-The claim holds when it is a correct rounding of the pool's exact average at
-the precision written: no more than half a unit in its last written digit away,
-the half-way case included. That is the rule a `{*}` claim follows. For a pool
-of 106.666… USD, `{106.67 USD}` and `{107 USD}` hold and `{106.66 USD}` does
-not. The verdict depends only on the claim and the pool, never on the
-transaction's other postings or on `infer_tolerance_from_cost`. A total cost is
-compared as a total: it must round what the units sold cost at the average, to
-half a unit in the total's last digit. A compound `{a # b}` states the total
-`a × units + b`, and holds within the units sold times half a unit of `a`,
-plus half a unit of `b`, since each part is rounded to its own places. A spec that names no
-cost (`{}` or `{EUR}`) books at the pool as before. Beancount has no `AVERAGE`
-booking (it refuses the method), so this rule is rustledger's own.
+A stated per-unit cost must equal the exact average for both `AVERAGE` and
+`{*}`. For an average of `(320 / 3) USD`, both `106.67 USD` and `107 USD`
+fail. A total cost must equal the average times the units sold. A compound
+cost must give that total after adding the fixed amount to the per-unit
+component. Leave the cost unspecified with `{}` to use the pool's basis.
 
 A sale from an account booked `AVERAGE` reports it when its spec writes a date
 or label (`-1 X {2024-01-02}`, `-1 X {"lot-a"}`): the sale takes from the
@@ -336,32 +326,9 @@ Beancount has no `AVERAGE` booking to compare with
 
 **Fix**: Specify the exact lot using cost basis `{cost}` or date `{date}`.
 
-### E4004: Arithmetic Overflow
+### E4004: Zero Quantity
 
-**Cause**: An amount, or a running total built from amounts, exceeds the range
-of rledger's decimal type: about ±7.9×10²⁸, with at most 28-29 significant
-digits. Booking reports it when an account's inventory, a lot's cost basis or
-an interpolated posting amount cannot be represented. rledger reports the
-overflow rather than rounding or clamping the value, since a clamped figure
-would be printed as if it were exact. Python beancount has no such limit.
-
-**Example**:
-
-```beancount
-2024-01-01 open Assets:Stock
-2024-01-01 open Assets:Cash
-
-2024-01-02 * "buy"
-  Assets:Stock  50000000000000000000000000000 X {1 USD}
-  Assets:Cash
-
-2024-01-03 * "buy"
-  Assets:Stock  50000000000000000000000000000 X {1 USD}  ; the account would hold 1e29 X
-  Assets:Cash  -50000000000000000000000000000 USD
-```
-
-**Fix**: Split the transaction, denominate it in larger units (thousands,
-millions) so the numbers are smaller, or write fewer decimal places.
+Booking needs a per-unit cost but the quantity is zero. Check the quantity and cost specification. A division by zero has no defined result.
 
 ### BOOK: Cannot Infer Currency
 
@@ -369,7 +336,7 @@ millions) so the numbers are smaller, or write fewer decimal places.
 E4xxx code describes the failure: every interpolation failure, the ones below
 and the others that leave a posting's amount, cost or price undetermined. A
 lot-matching failure carries its E4xxx code instead (E4001, E4002, E4003, or
-E4004 for an overflow). `rledger check` and the editor (LSP) give a failure
+E4004 for division by zero units). `rledger check` and the editor (LSP) give a failure
 the same code, message and posting.
 
 **Cause**: A posting writes a number but no currency (`Assets:Cash  42.50`),
@@ -403,19 +370,6 @@ The currency the transaction is out of balance in is not used either.
 (`-5 {300 USD}`) can only take its commodity from the account, because the cost
 or price names its own currency, not the commodity being counted.
 
-### BOOK: Per-Unit Cost Below 1e-28
-
-**Cause**: A total cost spread over so many units that its per-unit cost is
-below `1e-28`, the smallest positive number rustledger's decimal holds. The
-per-unit would round to zero, a cost nobody wrote, so the posting is refused:
-`Assets:Broker: the per-unit cost of 1 USD over 50000000000000000000000000000
-units is below 1e-28, the smallest number a decimal holds, so the lot cannot
-record it`. A cost solved from the transaction's balance (`{USD}`) gives the
-same message, after `interpolation failed:`. A per-unit that is merely tiny
-(a total cost of 1 USD over 30000000000 units) books.
-
-**Fix**: Denominate the commodity in larger units (thousands, millions), so
-there are fewer of them.
 
 ### E4005: Negative Cost
 
@@ -523,25 +477,14 @@ validates (`name_*`, `account_*`, `booking_method`, `plugin_processing_mode`,
 the tolerance and precision options), the value is not applied: the option
 keeps its default, or an earlier valid setting, as in beancount.
 
-The tolerance and precision maps (`inferred_tolerance_default`,
-`display_precision`) are read as beancount reads them: `CURRENCY:NUMBER`, split
-at the last colon followed by a number (so `A:B:0.01` is currency `A:B`), with
-no sign (`USD:-0.01` is invalid). One deliberate difference: text after the
-number (`USD:0.01abc`, or an exponent as in `USD:1e-2`) is invalid here, where
-beancount reads the number before it. Trailing whitespace is accepted, as
-there.
+Write `display_precision` as a currency and an unsigned decimal example,
+separated by the last colon. For example, `A:B:0.010` gives currency `A:B`
+three display places. The loader counts written digits, including trailing
+zeros. An example may have up to one million fractional places. Signs,
+exponents and trailing text are invalid.
 
-`tolerance_multiplier` is read as beancount's `D()` reads it: an empty value is
-0, commas, spaces and underscores are dropped, and exponents are accepted.
-
-A number rustledger's decimal type cannot hold exactly is invalid, though
-beancount accepts it: `NaN`, `sNaN`, `Infinity`, a value outside `rust_decimal`'s range
-(`1e100`, `1e-29`), a value with more digits than it holds
-(`0.0000000000000000000000000000001` is rejected, not rounded), and non-ASCII
-digits (`"١"`, `"１"`) in any numeric option value. `display_precision` holds
-at most 28 decimal places, where beancount keeps any number of places, and
-dropping a trailing zero to fit 96 bits lowers it
-(`USD:10000000000000000000000000000.0` reads as 0 places, beancount reads 1).
+The loader still diagnoses malformed legacy numeric options at their source
+line. It discards these values. They cannot affect the balance check.
 
 The boolean options never give E7002: see
 [E7011](#e7011-unrecognized-boolean-option-value).
@@ -561,9 +504,8 @@ matching `bean-check`, so this is a warning rather than an error.
 
 ### E7004: Deprecated Option
 
-**Cause**: A deprecated option was set: `inferred_tolerance_multiplier` (renamed
-`tolerance_multiplier`), `allow_pipe_separator`, or
-`allow_deprecated_none_for_tags_and_links`. The message names what replaces it.
+The options `inferred_tolerance_multiplier`, `allow_pipe_separator` and
+`allow_deprecated_none_for_tags_and_links` are deprecated.
 
 **Fix**: Use the replacement the message names, or remove the option.
 
@@ -605,9 +547,7 @@ The options beancount aggregates across files still apply from anywhere:
 `operating_currency`, `display_precision` and `insert_pythonpath`, and
 `plugin` directives. `documents` is not one of them: as in beancount, an
 included `documents` root is ignored, never scanned for documents or checked
-for existence. Everything else, notably `booking_method` and
-`inferred_tolerance_default`, comes from the top-level ledger, so a sub-ledger
-cannot change how the whole tree books or what counts as balanced.
+for existence. Only the top-level ledger sets the global booking method.
 
 An included option is still checked, as beancount checks it when it parses the
 included file: an invalid value is its own error (`E7002`, `E7008`, ...) at the
@@ -645,16 +585,9 @@ has no leaf form: these options can only name accounts under equity.
 reports nothing for it; this is a warning, so `rledger check` passes as
 `bean-check` does.
 
-beancount has two boolean vocabularies, and rustledger reads each option with
-its own:
-
-| Options | True | Recognized as false |
-|---------|------|---------------------|
-| `render_commas`, `use_precise_interpolation`, `allow_pipe_separator`, `allow_deprecated_none_for_tags_and_links`, `insert_pythonpath` | `1`, `true`, `yes` | `0`, `false`, `no` |
-| `infer_tolerance_from_cost` | `1`, `true`, `on` | `0`, `false`, `off` |
-
-Case does not matter. So `infer_tolerance_from_cost "yes"` reads as false and
-warns, and `render_commas "on"` does too.
+Boolean options accept `1`, `true` and `yes` for true, and `0`, `false` and
+`no` for false. Case does not matter. The obsolete interpolation and
+tolerance switches have no effect.
 
 **Fix**: Write `TRUE` or `FALSE`.
 

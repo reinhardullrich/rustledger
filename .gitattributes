@@ -15,3 +15,6 @@ crates/rustledger-parser/tests/format_compat/cases/**/*.bean -text
 # e.g. `crlf-hash-comment-2769`), so end-of-line conversion must not touch
 # them either.
 crates/*/fuzz/regressions/** -text
+
+# Fixed-width query recordings include padding to the end of each row.
+crates/rustledger/tests/fixtures/query_text_layout/*.expected -text whitespace=-blank-at-eol

@@ -3,8 +3,8 @@
 use crate::config::{AmountFormat, ColumnSpec, CsvConfig, ImporterConfig, ImporterType};
 use crate::{EnrichedImportResult, ImportResult, Importer};
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
 use rustc_hash::FxHashMap as HashMap;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Directive, Posting, Transaction};
 use rustledger_ops::enrichment::{CategorizationMethod, Enrichment};
 use std::fs::File;
@@ -186,7 +186,7 @@ impl CsvImporter {
                     }
                 }
                 Err(e) => {
-                    warnings.push(format!("Row {row_num}: {e}"));
+                    warnings.push(format!("Row {row_num}: {e:#}"));
                 }
             }
         }
@@ -345,21 +345,6 @@ impl CsvImporter {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        // Get amount
-        let amount = self.parse_amount(record, csv_config, amount_format, header_map)?;
-
-        // Skip zero-amount rows by default. Users can opt out via
-        // `skip_zero_amounts(false)` to preserve every source row (issue #972).
-        if csv_config.skip_zero_amounts && amount == Decimal::ZERO {
-            return Ok(None);
-        }
-
-        let final_amount = if csv_config.invert_sign {
-            -amount
-        } else {
-            amount
-        };
-
         // Per-row currency from a currency column (e.g. multi-currency
         // exports). A configured column that can't be read is a config error
         // (wrong name/index) — surface it rather than silently falling back,
@@ -391,14 +376,29 @@ impl CsvImporter {
             None => default_currency()?,
         };
 
+        // Get amount
+        let amount = self.parse_amount(record, csv_config, amount_format, header_map, &currency)?;
+
+        // Skip zero-amount rows by default. Users can opt out via
+        // `skip_zero_amounts(false)` to preserve every source row (issue #972).
+        if csv_config.skip_zero_amounts && amount == Number::ZERO {
+            return Ok(None);
+        }
+
+        let final_amount = if csv_config.invert_sign {
+            -amount
+        } else {
+            amount
+        };
+
         // Create the transaction posting
-        let amount = Amount::new(final_amount, &currency);
+        let amount = Amount::new(final_amount.clone(), &currency);
         let posting = Posting::new(&config.account, amount);
 
         // Create balancing posting (auto-interpolated)
         // Negative amounts = money leaving account = expenses
         // Positive amounts = money entering account = income
-        let default_contra = if final_amount < Decimal::ZERO {
+        let default_contra = if final_amount < Number::ZERO {
             csv_config
                 .default_expense
                 .as_deref()
@@ -658,29 +658,24 @@ impl CsvImporter {
         csv_config: &CsvConfig,
         amount_format: &AmountFormat,
         header_map: &HashMap<String, usize>,
-    ) -> Result<Decimal> {
+        currency: &str,
+    ) -> Result<Number> {
+        let parse = |cell: &str| amount_format.parse_csv(cell, currency, csv_config.amount_locale);
         // If we have separate debit/credit columns
         if csv_config.debit_column.is_some() || csv_config.credit_column.is_some() {
-            let read = |column: &Option<ColumnSpec>| -> Result<Decimal> {
+            let read = |column: &Option<ColumnSpec>| -> Result<Number> {
                 let Some(col) = column else {
-                    return Ok(Decimal::ZERO);
+                    return Ok(Number::ZERO);
                 };
                 let cell = self.get_column(record, col, header_map)?.trim();
                 if cell.is_empty() {
-                    return Ok(Decimal::ZERO);
+                    return Ok(Number::ZERO);
                 }
-                let value = amount_format
-                    .parse(cell)
-                    .context("Failed to parse debit/credit amount")?;
-                anyhow::ensure!(value >= Decimal::ZERO, "negative debit/credit magnitude");
+                let value = parse(cell).context("Failed to parse debit/credit amount")?;
+                anyhow::ensure!(value >= Number::ZERO, "negative debit/credit magnitude");
                 Ok(value)
             };
-            let amount = rustledger_core::checked_sub_exact(
-                read(&csv_config.credit_column)?,
-                read(&csv_config.debit_column)?,
-            )
-            .context("debit/credit difference cannot be represented exactly")?;
-            return Ok(amount);
+            return Ok(read(&csv_config.credit_column)? - read(&csv_config.debit_column)?);
         }
 
         // Single amount column
@@ -691,9 +686,7 @@ impl CsvImporter {
 
         let amount_str = self.get_column(record, amount_col, header_map)?;
 
-        amount_format
-            .parse(amount_str)
-            .context("Failed to parse amount")
+        parse(amount_str).context("Failed to parse amount")
     }
 }
 
@@ -731,14 +724,14 @@ mod tests {
     fn test_parse_money_string() {
         let amount_format = AmountFormat::default();
 
-        assert_eq!(amount_format.parse("100.00").unwrap(), Decimal::from(100));
-        assert_eq!(amount_format.parse("$100.00").unwrap(), Decimal::from(100));
+        assert_eq!(amount_format.parse("100.00").unwrap(), Number::from(100));
+        assert_eq!(amount_format.parse("$100.00").unwrap(), Number::from(100));
         assert_eq!(
             amount_format.parse("1,234.56").unwrap(),
-            Decimal::from_str("1234.56").unwrap()
+            Number::from_str("1234.56").unwrap()
         );
-        assert_eq!(amount_format.parse("-50.00").unwrap(), Decimal::from(-50));
-        assert_eq!(amount_format.parse("(50.00)").unwrap(), Decimal::from(-50));
+        assert_eq!(amount_format.parse("-50.00").unwrap(), Number::from(-50));
+        assert_eq!(amount_format.parse("(50.00)").unwrap(), Number::from(-50));
         assert!(amount_format.parse("").is_err());
         assert!(amount_format.parse("N/A").is_err());
     }
@@ -749,12 +742,78 @@ mod tests {
 
         assert_eq!(
             amount_format.parse("1,2,3,4.0").unwrap(),
-            Decimal::from(1234)
+            Number::from(1234)
         );
 
-        assert_eq!(amount_format.parse("1,2,3,4").unwrap(), Decimal::from(1234));
-        assert_eq!(amount_format.parse("1,2,3").unwrap(), Decimal::from(123));
+        assert_eq!(amount_format.parse("1,2,3,4").unwrap(), Number::from(1234));
+        assert_eq!(amount_format.parse("1,2,3").unwrap(), Number::from(123));
         assert!(amount_format.parse("1,2,3.0").is_err(),);
+    }
+
+    #[test]
+    fn custom_format_cannot_drop_digits_or_trailing_text() {
+        let f = AmountFormat::Format(NumberFormat::new("0.00").unwrap());
+        for text in ["1.999", "0.009", "1.23x", "1.23.45", "1.23 USD"] {
+            assert!(f.parse(text).is_err(), "{text}");
+        }
+        assert_eq!(f.parse("1.99").unwrap(), Number::new(199, 2));
+        let german = AmountFormat::Format(
+            NumberFormat::news(
+                "0.00",
+                format_num_pattern::NumberSymbols::monetary(Locale::de_DE),
+            )
+            .unwrap(),
+        );
+        assert_eq!(german.parse("1,99").unwrap(), Number::new(199, 2));
+        assert!(german.parse("1,999").is_err());
+    }
+
+    #[test]
+    fn custom_format_rejects_excess_digits_before_zero_skip_and_netting() {
+        let config = ImporterConfig::csv()
+            .account("Assets:Bank")
+            .currency("EUR")
+            .date_column("Date")
+            .narration_column("Description")
+            .debit_column("Debit")
+            .credit_column("Credit")
+            .amount_format("0.00")
+            .build()
+            .unwrap();
+        let data = "Date,Description,Debit,Credit\n2024-01-01,a,1.999,\n2024-01-02,b,,0.009\n2024-01-03,c,,1.99\n";
+        let result = CsvImporter.extract_string(data, &config).unwrap();
+        assert_eq!(result.directives.len(), 1);
+        assert_eq!(result.warnings.len(), 2);
+        assert!(result.warnings.iter().all(|w| w.contains("format")));
+    }
+
+    #[test]
+    fn explicit_currency_must_agree_with_the_resolved_row_currency() {
+        let config = ImporterConfig::csv()
+            .account("Assets:Bank")
+            .currency("EUR")
+            .date_column("Date")
+            .narration_column("Description")
+            .amount_column("Amount")
+            .currency_column("Currency")
+            .build()
+            .unwrap();
+        let data = "Date,Description,Amount,Currency
+2024-01-01,a,1.23 USD,EUR
+2024-01-02,b,€1.23,USD
+2024-01-03,c,0.00 BTC,
+2024-01-04,d,1.23 USD DR,
+2024-01-05,e,$1.23,
+2024-01-06,f,1.23 USD,USD
+2024-01-07,g,(€1.23),
+2024-01-08,h,$1.23,CAD
+2024-01-09,i,1.23 BTC,BTC
+";
+        let result = CsvImporter.extract_string(data, &config).unwrap();
+        assert_eq!(result.directives.len(), 4);
+        assert_eq!(result.warnings.len(), 5);
+        assert!(result.warnings.iter().all(|w| w.contains("currency")));
+        assert!(result.warnings[0].contains("USD") && result.warnings[0].contains("EUR"));
     }
 
     #[test]
@@ -1032,13 +1091,13 @@ mod tests {
         // First transaction should be a debit (negative)
         if let Directive::Transaction(txn) = &result.directives[0] {
             let amount = txn.postings[0].amount().unwrap();
-            assert_eq!(amount.number, Decimal::from_str("-4.50").unwrap());
+            assert_eq!(amount.number, Number::from_str("-4.50").unwrap());
         }
 
         // Second transaction should be a credit (positive)
         if let Directive::Transaction(txn) = &result.directives[1] {
             let amount = txn.postings[0].amount().unwrap();
-            assert_eq!(amount.number, Decimal::from_str("2500.00").unwrap());
+            assert_eq!(amount.number, Number::from_str("2500.00").unwrap());
         }
     }
 
@@ -1131,7 +1190,7 @@ More info
 
         if let Directive::Transaction(txn) = &result.directives[0] {
             let amount = txn.postings[0].amount().unwrap();
-            assert_eq!(amount.number, Decimal::from_str("-50.00").unwrap());
+            assert_eq!(amount.number, Number::from_str("-50.00").unwrap());
         }
     }
 
@@ -1238,7 +1297,7 @@ More info
 
         if let Directive::Transaction(txn) = &result.directives[0] {
             let amount = txn.postings[0].amount().unwrap();
-            assert_eq!(amount.number, Decimal::from(100));
+            assert_eq!(amount.number, Number::from(100));
         }
     }
 
@@ -1425,12 +1484,12 @@ More info
 
         if let Directive::Transaction(txn) = &result.directives[0] {
             let amount = txn.postings[0].amount().unwrap();
-            assert_eq!(amount.number, Decimal::from(1000));
+            assert_eq!(amount.number, Number::from(1000));
         }
 
         if let Directive::Transaction(txn) = &result.directives[1] {
             let amount = txn.postings[0].amount().unwrap();
-            assert_eq!(amount.number, Decimal::from(-25_000_000));
+            assert_eq!(amount.number, Number::from(-25_000_000));
         }
     }
 
@@ -1454,7 +1513,7 @@ More info
 
         if let Directive::Transaction(txn) = &result.directives[0] {
             let amount = txn.postings[0].amount().unwrap();
-            assert_eq!(amount.number, Decimal::from(-50));
+            assert_eq!(amount.number, Number::from(-50));
         }
     }
 
@@ -1478,7 +1537,7 @@ More info
 
         if let Directive::Transaction(txn) = &result.directives[0] {
             let amount = txn.postings[0].amount().unwrap();
-            assert_eq!(amount.number, Decimal::from_str("1234.56").unwrap());
+            assert_eq!(amount.number, Number::from_str("1234.56").unwrap());
         }
     }
 
@@ -1501,17 +1560,14 @@ More info
         // Whitespace
         assert_eq!(
             amount_format.parse("  100.00  ").unwrap(),
-            Decimal::from(100)
+            Number::from(100)
         );
         // Empty after strip
         assert!(amount_format.parse("   ").is_err());
         // Just currency symbol
         assert!(amount_format.parse("$").is_err());
         // Negative with currency
-        assert_eq!(
-            amount_format.parse("-$100.00").unwrap(),
-            Decimal::from(-100)
-        );
+        assert_eq!(amount_format.parse("-$100.00").unwrap(), Number::from(-100));
     }
 
     #[test]
@@ -1795,7 +1851,7 @@ not-a-date,Coffee,-5.00
         if let Directive::Transaction(txn) = &result.directives[0] {
             let amount = txn.postings[0].amount().unwrap();
             // Debit should be negative
-            assert_eq!(amount.number, Decimal::from_str("-100.00").unwrap());
+            assert_eq!(amount.number, Number::from_str("-100.00").unwrap());
         }
     }
 
@@ -1820,7 +1876,7 @@ not-a-date,Coffee,-5.00
         if let Directive::Transaction(txn) = &result.directives[0] {
             let amount = txn.postings[0].amount().unwrap();
             // Credit should be positive
-            assert_eq!(amount.number, Decimal::from_str("100.00").unwrap());
+            assert_eq!(amount.number, Number::from_str("100.00").unwrap());
         }
     }
 
@@ -1865,7 +1921,7 @@ not-a-date,Coffee,-5.00
 
         if let Directive::Transaction(txn) = &result.directives[0] {
             let amount = txn.postings[0].amount().unwrap();
-            assert_eq!(amount.number, Decimal::from(100));
+            assert_eq!(amount.number, Number::from(100));
         }
     }
 

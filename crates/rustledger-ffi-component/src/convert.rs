@@ -8,7 +8,7 @@
 //! Doing the conversion against core gives metadata full fidelity: a numeric
 //! metadata value surfaces as the typed `meta-value::number` (the DTO path
 //! stringified it to JSON, collapsing it to `meta-value::text`). The string-like
-//! `MetaValue` variants (string/account/currency/tag/link/date/int) still lower
+//! `MetaValue` variants (string/account/currency/tag/link/date) still lower
 //! to `text`, matching the JSON surface; `bool`/`amount`/`none` keep their typed
 //! cases. (Custom-directive arguments additionally carry their `value-type` tag
 //! via the WIT `typed-value` record.)
@@ -49,7 +49,7 @@ fn cost_number_from_core(n: rustledger_core::CostNumber) -> wit::CostNumber {
 /// lot match carries no `number`), matching the lean `PostingCost` shape.
 fn cost_from_core(c: &rustledger_core::CostSpec) -> wit::Cost {
     wit::Cost {
-        number: c.number.map(cost_number_from_core),
+        number: c.number.clone().map(cost_number_from_core),
         currency: c.currency.as_ref().map(std::string::ToString::to_string),
         date: c.date.map(|d| d.to_string()),
         label: c.label.clone(),
@@ -71,14 +71,6 @@ fn meta_value_from_core(v: &MetaValue) -> wit::MetaValue {
         MetaValue::Tag(t) => wit::MetaValue::Text(t.to_string()),
         MetaValue::Link(l) => wit::MetaValue::Text(l.to_string()),
         MetaValue::Date(d) => wit::MetaValue::Text(d.to_string()),
-        // `number`, not `text`: the return path (`json_from_meta_value` →
-        // `json_to_meta_value`) restores an integral number as
-        // `MetaValue::Int`, so an integer round-trips the session/builder
-        // boundary intact. As `text` it came back as a STRING — a session
-        // round-trip turned `precision: 4` into `precision: "4"`, quoting
-        // every integer metadata value in re-rendered ledger text and
-        // breaking commodity-precision handling in `session.format` (#1766).
-        MetaValue::Int(i) => wit::MetaValue::Number(i.to_string()),
         MetaValue::Number(n) => wit::MetaValue::Number(n.to_string()),
         MetaValue::Bool(b) => wit::MetaValue::Boolean(*b),
         MetaValue::Amount(a) => wit::MetaValue::Amount(amount_from_core(a)),
@@ -305,10 +297,9 @@ fn options(o: ffi::LedgerOptions) -> wit::LedgerOptions {
         commodities: o.commodities,
         booking_method: o.booking_method,
         display_precision: pairs(o.display_precision),
+        declared_precision: pairs(o.declared_precision),
+        raw_plugins: o.raw_plugins,
         render_commas: o.render_commas,
-        inferred_tolerance_default: pairs(o.inferred_tolerance_default),
-        inferred_tolerance_multiplier: o.inferred_tolerance_multiplier,
-        infer_tolerance_from_cost: o.infer_tolerance_from_cost,
         account_rounding: o.account_rounding,
         account_previous_balances: o.account_previous_balances,
         account_previous_earnings: o.account_previous_earnings,
@@ -471,7 +462,7 @@ fn semantic_validation_errors(
 /// diff (#2239; the query layer had the same bug, fixed in #2238).
 ///
 /// The asserted number is compared as the STRING the WIT directive carries.
-/// Both sides come from `Decimal::to_string()` on the same value --
+/// Both sides come from `Number::to_string()` on the same value --
 /// `amount_from_core` for the directive, `BalanceActual::asserted` for the
 /// validator's record -- so they agree by construction. Two assertions
 /// matching on all four are the same assertion and share a difference, so
@@ -492,7 +483,7 @@ fn attach_balance_diffs(
     if actuals.is_empty() {
         return;
     }
-    let map: std::collections::HashMap<(String, String, String, String), rustledger_core::Decimal> =
+    let map: std::collections::HashMap<(String, String, String, String), rustledger_core::Number> =
         actuals
             .iter()
             .map(|a| {
@@ -503,7 +494,7 @@ fn attach_balance_diffs(
                         a.currency.to_string(),
                         a.asserted.to_string(),
                     ),
-                    a.diff,
+                    a.diff.clone(),
                 )
             })
             .collect();
@@ -622,7 +613,6 @@ fn query_value(v: &Value) -> wit::QueryValue {
     match v {
         Value::Null => Q::Null,
         Value::Boolean(b) => Q::Boolean(*b),
-        Value::Integer(i) => Q::Integer(*i),
         Value::String(s) => Q::Text(s.clone()),
         Value::Date(d) => Q::Date(d.to_string()),
         Value::Number(n) => Q::Number(n.to_string()),
@@ -669,7 +659,6 @@ fn value_to_json(value: &Value) -> Json {
     match value {
         Value::Null => Json::Null,
         Value::Boolean(b) => Json::Bool(*b),
-        Value::Integer(i) => serde_json::json!(i),
         Value::String(s) => Json::String(s.clone()),
         Value::Date(d) => Json::String(d.to_string()),
         Value::Number(d) => serde_json::json!({ "number": d.to_string() }),
@@ -694,10 +683,9 @@ fn value_to_json(value: &Value) -> Json {
             Json::Object(map)
         }
         Value::Metadata(m) => {
-            // `Display`, matching the canonical CLI, not `Debug`.
             let obj: serde_json::Map<String, Json> = m
                 .iter()
-                .map(|(k, v)| (k.to_string(), serde_json::json!(format!("{v}"))))
+                .map(|(k, v)| (k.to_string(), rustledger_core::meta_value_to_json(v)))
                 .collect();
             Json::Object(obj)
         }
@@ -746,10 +734,9 @@ const fn value_datatype(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Boolean(_) => "bool",
-        Value::Integer(_) => "int",
         Value::String(_) => "str",
         Value::Date(_) => "date",
-        Value::Number(_) => "Decimal",
+        Value::Number(_) => "Number",
         Value::Amount(_) => "Amount",
         Value::Position(_) => "Position",
         Value::Inventory(_) => "Inventory",
@@ -901,8 +888,10 @@ fn query_loaded(loaded: &ffi::helpers::LoadResult, query_str: &str) -> out::Quer
             errors: load_errors(loaded),
         };
     }
-    let directives =
-        rustledger_booking::merge_with_padding_spanned(&loaded.spanned_directives, loaded.padding);
+    let directives = rustledger_booking::merge_with_padding_spanned(
+        &loaded.spanned_directives,
+        loaded.padding.clone(),
+    );
     let memo = std::sync::OnceLock::new();
     with_load_errors(
         loaded,
@@ -952,6 +941,17 @@ fn loaded_query_context<'a>(
         account_types: account_types_from(&loaded.options),
         booking_method: booking_method_from(&loaded.options.booking_method),
         summary_accounts: summary_accounts_from(&summary_options!(loaded.options)),
+        journal: rustledger_query::executor::JournalOptions {
+            display_precision: loaded
+                .options
+                .declared_precision
+                .clone()
+                .into_iter()
+                .collect(),
+            operating_currency: loaded.options.operating_currency.clone(),
+            render_commas: loaded.options.render_commas,
+            raw_plugins: loaded.options.raw_plugins.clone(),
+        },
         balance_discrepancies: rustledger_query::executor::BalanceDiscrepancies::recomputed_from(
             &loaded.source_map,
             rustledger_loader::LoadOptions::default(),
@@ -1121,7 +1121,7 @@ pub fn batch(source: &str, queries: &[String]) -> out::BatchResult {
     } else {
         let directives = rustledger_booking::merge_with_padding_spanned(
             &loaded.spanned_directives,
-            loaded.padding,
+            loaded.padding.clone(),
         );
         // One memo for the batch: discrepancies are recomputed at most once,
         // by the first query that reads them (#2823).
@@ -1406,10 +1406,8 @@ pub fn batch_file(path: &str, queries: &[String]) -> out::BatchResult {
 fn json_from_meta_value(v: &wit::MetaValue) -> Json {
     match v {
         wit::MetaValue::Text(s) => Json::String(s.clone()),
-        // A numeric string round-trips to MetaValue::Number via json_to_meta_value.
-        wit::MetaValue::Number(s) => {
-            serde_json::from_str(s).unwrap_or_else(|_| Json::String(s.clone()))
-        }
+        // Preserve the numeric tag even for fractions, which are not JSON literals.
+        wit::MetaValue::Number(s) => serde_json::json!({"number": s}),
         wit::MetaValue::Boolean(b) => Json::Bool(*b),
         wit::MetaValue::Amount(a) => {
             serde_json::json!({"number": a.number, "currency": a.currency})
@@ -1991,6 +1989,7 @@ pub fn query_entries(
             account_types: rustledger_core::AccountTypes::default(),
             booking_method: rustledger_core::BookingMethod::Strict,
             summary_accounts: rustledger_query::executor::SummaryAccounts::default(),
+            journal: Default::default(),
             balance_discrepancies: rustledger_query::executor::BalanceDiscrepancies::Unavailable,
         },
         query_str,
@@ -2003,37 +2002,6 @@ pub fn query_entries(
 // `query`/`filter`/`clamp` methods don't care which produced it. The win over
 // the free functions: these run against the held *core* directives, so they
 // never re-parse source nor round-trip a directive list through the host.
-
-/// The `tolerance_multiplier` held options carry, for the padding a query
-/// over held entries inserts (#2901). An empty value, as a zero-initialized
-/// record from a guest language holds, is beancount's default, the same
-/// treatment [`sanitize_options`] gives an empty root. A value that is not a
-/// decimal is reported and replaced by the default too. Either way `options`
-/// is rewritten to the value used, so `info()` echoes what pads.
-fn held_tolerance_multiplier(
-    options: &mut wit::LedgerOptions,
-) -> (rust_decimal::Decimal, Option<wit::Error>) {
-    let default = rustledger_booking::DEFAULT_TOLERANCE_MULTIPLIER;
-    let given = options.inferred_tolerance_multiplier.trim();
-    let (used, error) = if given.is_empty() {
-        (default, None)
-    } else {
-        match given.parse::<rust_decimal::Decimal>() {
-            Ok(value) => (value, None),
-            Err(e) => (
-                default,
-                Some(held_option_error(
-                    "E7002",
-                    format!(
-                        "invalid tolerance_multiplier {given:?} ({e}); using the default {default}"
-                    ),
-                )),
-            ),
-        }
-    };
-    options.inferred_tolerance_multiplier = used.to_string();
-    (used, error)
-}
 
 /// Check the `booking_method` held options carry (#2911). It is read back,
 /// exactly as given, through the loader's `Options`, so it is held to the
@@ -2297,7 +2265,6 @@ impl SessionState {
         options: wit::LedgerOptions,
     ) -> Self {
         let mut options = sanitize_options(options);
-        let (tolerance_multiplier, multiplier_error) = held_tolerance_multiplier(&mut options);
         // A sale the ledger booked at its stated total converts only when the
         // options say the ledger sets `use_total_cost_lot_matching` (WIT 5.0.0).
         let stated_totals = options.use_total_cost_lot_matching;
@@ -2317,19 +2284,15 @@ impl SessionState {
             directives,
             lines: vec![0; n],
             files: vec!["<entries>".to_string(); n],
-            query_errors: multiplier_error
-                .iter()
-                .chain(&booking_method_error)
-                .cloned()
-                .collect(),
-            errors: multiplier_error
-                .into_iter()
-                .chain(booking_method_error)
-                .collect(),
+            query_errors: booking_method_error.iter().cloned().collect(),
+            errors: booking_method_error.into_iter().collect(),
             query_blocked: false,
-            // The WIT options carry no `plugin_processing_mode`: held entries
-            // pad as the default mode does.
-            padding: rustledger_booking::Padding::new(tolerance_multiplier, true),
+            padding: rustledger_booking::Padding::new(
+                options
+                    .raw_plugins
+                    .as_ref()
+                    .is_none_or(|names| names.iter().any(|name| name == "beancount.ops.pad")),
+            ),
             options,
             plugins: vec![],
             includes: vec![],
@@ -2517,7 +2480,7 @@ impl SessionState {
         let directives = self.padded_spanned.get_or_init(|| {
             rustledger_booking::merge_with_padding_spanned(
                 &rustledger_query::executor::spanned_from_parts(&self.directives, &self.spans),
-                self.padding,
+                self.padding.clone(),
             )
         });
         let mut result = run_query_with_tables(
@@ -2527,6 +2490,12 @@ impl SessionState {
                 account_types: self.account_types(),
                 booking_method: booking_method_from(&self.options.booking_method),
                 summary_accounts: summary_accounts_from(&summary_options!(self.options)),
+                journal: rustledger_query::executor::JournalOptions {
+                    display_precision: self.options.declared_precision.iter().cloned().collect(),
+                    operating_currency: self.options.operating_currency.clone(),
+                    render_commas: self.options.render_commas,
+                    raw_plugins: self.options.raw_plugins.clone(),
+                },
                 balance_discrepancies:
                     rustledger_query::executor::BalanceDiscrepancies::recomputed_from(
                         &self.source_map,
@@ -2771,9 +2740,9 @@ impl SessionState {
         } else {
             currency.to_string()
         };
-        let directives = self
-            .padded
-            .get_or_init(|| rustledger_booking::merge_with_padding(&self.directives, self.padding));
+        let directives = self.padded.get_or_init(|| {
+            rustledger_booking::merge_with_padding(&self.directives, self.padding.clone())
+        });
         let scope = rustledger_returns::Scope::new(investments.to_vec(), income.to_vec());
         let returns =
             rustledger_query::scope_returns(directives, &scope, &reporting_currency, end_date)
@@ -2799,7 +2768,7 @@ impl SessionState {
     /// about supersession, calendar anchoring or the pro-rata accrual is
     /// re-derived here; this function only converts.
     ///
-    /// Amounts are raw decimal strings, matching `returns` — the boundary does
+    /// Amounts are exact decimal or rational strings, matching `returns` — the boundary does
     /// not display-format, because the host owns locale and precision.
     pub fn budget(
         &self,
@@ -2824,9 +2793,9 @@ impl SessionState {
         // postings are spending as much as any other, and reading the
         // source-faithful stream made the CLI report disagree with `balances`
         // on the very same ledger.
-        let directives = self
-            .padded
-            .get_or_init(|| rustledger_booking::merge_with_padding(&self.directives, self.padding));
+        let directives = self.padded.get_or_init(|| {
+            rustledger_booking::merge_with_padding(&self.directives, self.padding.clone())
+        });
         let types = self.account_types();
         let budgets = rustledger_budget::Budgets::from_directives(directives);
         let filter = (!account_filter.is_empty()).then_some(account_filter);
@@ -2835,7 +2804,7 @@ impl SessionState {
         // budgets deserved a complaint, and in what order.
         let cmp = budgets.compare(directives, &types, from_date, to_date, children, filter);
 
-        let amount = |v: Option<rust_decimal::Decimal>| v.map(|d| d.to_string());
+        let amount = |v: Option<rustledger_core::Number>| v.map(|d| d.to_string());
         Ok(out::BudgetResult {
             rows: cmp
                 .rows
@@ -2843,10 +2812,10 @@ impl SessionState {
                 .map(|r| out::BudgetRow {
                     account: r.account.as_str().to_string(),
                     currency: r.currency.as_str().to_string(),
-                    budgeted: amount(r.budgeted),
-                    actual: amount(r.actual),
-                    remaining: amount(r.remaining()),
-                    used: r.used_fraction(),
+                    budgeted: r.budgeted.to_string(),
+                    actual: r.actual.to_string(),
+                    remaining: r.remaining().to_string(),
+                    used: amount(r.used_fraction()),
                 })
                 .collect(),
             totals: cmp
@@ -2877,10 +2846,10 @@ impl SessionState {
                         rustledger_budget::Bucket::Other(root) => root.as_str().to_string(),
                     },
                     currency: t.currency.as_str().to_string(),
-                    budgeted: amount(t.budgeted),
-                    actual: amount(t.actual),
-                    remaining: amount(t.remaining()),
-                    used: t.used_fraction(),
+                    budgeted: t.budgeted.to_string(),
+                    actual: t.actual.to_string(),
+                    remaining: t.remaining().to_string(),
+                    used: amount(t.used_fraction()),
                 })
                 .collect(),
             // Unreadable budget directives are reported, not fatal: one typo
@@ -3038,6 +3007,26 @@ mod tests {
     /// THE FIDELITY FIX: a numeric metadatum is now `meta-value::number` (typed),
     /// while a string metadatum stays `meta-value::text`. The old
     /// `directive(directive_to_json(..))` path gave `text` for BOTH.
+    #[test]
+    fn number_metadata_survives_the_component_input_bridge() {
+        for s in [
+            "42",
+            "(1 / 3)",
+            "123456789012345678901234567890.00000000001",
+        ] {
+            let input = super::json_from_meta_value(&wit::MetaValue::Number(s.into()));
+            assert_eq!(
+                rustledger_core::json_to_meta_value(&input),
+                rustledger_core::MetaValue::Number(s.parse().unwrap())
+            );
+            let text = super::json_from_meta_value(&wit::MetaValue::Text(s.into()));
+            assert_eq!(
+                rustledger_core::json_to_meta_value(&text),
+                rustledger_core::MetaValue::String(s.into())
+            );
+        }
+    }
+
     #[test]
     fn numeric_metadata_is_typed_number_string_is_text() {
         let (dirs, lines) = load();
@@ -3265,7 +3254,7 @@ mod tests {
     /// update at exactly these two sites.
     #[test]
     fn cost_number_lowers_to_matching_wit_arms() {
-        let d = |s: &str| rustledger_core::Decimal::from_str_exact(s).unwrap();
+        let d = |s: &str| rustledger_core::Number::from_str_exact(s).unwrap();
         match cost_number_from_core(rustledger_core::CostNumber::PerUnit { value: d("100") }) {
             wit::CostNumber::PerUnit(v) => assert_eq!(v, "100"),
             other => panic!("PerUnit lowered to wrong arm: {other:?}"),
@@ -3305,18 +3294,18 @@ mod tests {
     /// they were acquired.
     #[test]
     fn inventory_cell_lists_the_positions_the_cli_prints_3261() {
-        use rustledger_core::{Amount, Cost, Decimal, Inventory, Position};
+        use rustledger_core::{Amount, Cost, Inventory, Number, Position};
         let lot = |units: i64, cost: i64| {
             Position::with_cost(
-                Amount::new(Decimal::from(units), "X"),
-                Cost::new(Decimal::from(cost), "USD"),
+                Amount::new(Number::from(units), "X"),
+                Cost::new(Number::from(cost), "USD"),
             )
         };
         let mut inv = Inventory::new();
-        inv.add(lot(1, 90)).expect("add");
-        inv.add(lot(2, 100)).expect("add");
-        inv.add(lot(5, 120)).expect("add");
-        inv.add(lot(-2, 100)).expect("add");
+        inv.add(lot(1, 90));
+        inv.add(lot(2, 100));
+        inv.add(lot(5, 120));
+        inv.add(lot(-2, 100));
         let value = rustledger_query::Value::Inventory(std::sync::Arc::new(inv));
 
         let wit::QueryValue::Inventory(positions) = super::query_value(&value) else {
@@ -3736,13 +3725,8 @@ option \"display_precision\" \"USD:0.001\"
         );
     }
 
-    /// Held options' `tolerance_multiplier` reaches the padding a query
-    /// inserts (#2901): under 2 a 0.03 difference against `balance 100.00`
-    /// is within tolerance and nothing is padded. A value that is not a
-    /// decimal is reported and replaced by the default, and `info()` echoes
-    /// the value used.
     #[test]
-    fn test_from_entries_with_options_uses_and_reports_the_tolerance_multiplier() {
+    fn held_options_cannot_relax_exact_padding() {
         let loaded = SessionState::from_source(
             "2024-01-01 open Assets:A\n2024-01-01 open Equity:O\n\
              2024-01-02 * \"x\"\n  Assets:A  99.97 USD\n  Equity:O  -99.97 USD\n\
@@ -3754,47 +3738,14 @@ option \"display_precision\" \"USD:0.001\"
                 state.query("SELECT sum(number) WHERE flag = 'P' AND account = 'Assets:A'");
             format!("{:?}", result.rows)
         };
-        let with = |multiplier: &str| {
-            let mut options = info.options.clone();
-            options.inferred_tolerance_multiplier = multiplier.to_string();
-            SessionState::from_entries_with_options(&info.entries, options)
-        };
-
-        let wide = with("2");
-        assert!(wide.errors.is_empty(), "{:?}", wide.errors);
-        assert_eq!(wide.info().options.inferred_tolerance_multiplier, "2");
-        let default = with("0.5");
-        assert_ne!(
-            padding(&wide),
-            padding(&default),
-            "2 pads nothing, 0.5 pads 0.03"
-        );
-
-        let invalid = with("two");
-        assert_eq!(invalid.errors.len(), 1, "{:?}", invalid.errors);
+        let state = SessionState::from_entries_with_options(&info.entries, info.options);
+        assert!(state.errors.is_empty(), "{:?}", state.errors);
+        assert!(padding(&state).contains("0.03"));
+        let print = format!("{:?}", state.query("PRINT").rows);
         assert!(
-            invalid.errors[0]
-                .message
-                .contains("invalid tolerance_multiplier \"two\""),
-            "{:?}",
-            invalid.errors
+            !print.contains("display_precision"),
+            "inferred precision became explicit: {print}"
         );
-        // The code the loader gives the same value in a ledger.
-        let mut loader = rustledger_loader::Options::new();
-        loader.set("tolerance_multiplier", "two");
-        assert_eq!(
-            invalid.errors[0].code.as_deref(),
-            Some(loader.warnings[0].code),
-            "{:?}",
-            invalid.errors
-        );
-        assert_eq!(invalid.errors[0].code.as_deref(), Some("E7002"));
-        assert_eq!(invalid.info().options.inferred_tolerance_multiplier, "0.5");
-        assert_eq!(padding(&invalid), padding(&default));
-
-        let empty = with("");
-        assert!(empty.errors.is_empty(), "{:?}", empty.errors);
-        assert_eq!(empty.info().options.inferred_tolerance_multiplier, "0.5");
     }
 
     /// The round-trip that motivated the whole options carrier: a session
@@ -4186,6 +4137,22 @@ option \"operating_currency\" \"USD\"
         )
     }
 
+    #[test]
+    fn budget_exposes_recurring_usage_exactly() {
+        let state = SessionState::from_source(
+            r#"2024-01-01 open Expenses:Food
+2024-01-01 open Assets:Cash
+2024-01-01 custom "budget" Expenses:Food "monthly" 3 EUR
+2024-01-01 * "Expense"
+  Expenses:Food 1 EUR
+  Assets:Cash
+"#,
+        );
+        let budget = state.budget("2024-01-01", "2024-02-01", false, "").unwrap();
+        assert_eq!(budget.rows[0].used.as_deref(), Some("(1 / 3)"));
+        assert_eq!(budget.totals[0].used.as_deref(), Some("(1 / 3)"));
+    }
+
     /// Drift guard (canonical-function discipline): `session.returns` must equal
     /// [`rustledger_query::scope_returns`] over the same interpolated, pad-expanded
     /// stream. That helper is the SAME composition the CLI's `report returns`
@@ -4348,39 +4315,36 @@ option \"operating_currency\" \"USD\"
         // (−5 × 120 = −600) — compute_returns, hence returns(), yields a clean Ok,
         // never a trap or refusal. This native test would abort without the
         // net-units rewrite (see #1850).
-        use rustledger_core::{Amount, CostNumber, CostSpec, Decimal, Posting, Price, Transaction};
+        use rustledger_core::{Amount, CostNumber, CostSpec, Number, Posting, Price, Transaction};
         let dt = |m, day| rustledger_core::naive_date(2020, m, day).unwrap();
         let buy = Transaction::new(dt(1, 1), "buy")
             .with_synthesized_posting(
-                Posting::new(
-                    "Assets:Invest:Broker",
-                    Amount::new(Decimal::from(5), "ACME"),
-                )
-                .with_cost(
-                    CostSpec::empty()
-                        .with_number(CostNumber::PerUnit {
-                            value: Decimal::from(100),
-                        })
-                        .with_currency("USD"),
-                ),
+                Posting::new("Assets:Invest:Broker", Amount::new(Number::from(5), "ACME"))
+                    .with_cost(
+                        CostSpec::empty()
+                            .with_number(CostNumber::PerUnit {
+                                value: Number::from(100),
+                            })
+                            .with_currency("USD"),
+                    ),
             )
             .with_synthesized_posting(Posting::new(
                 "Assets:Cash",
-                Amount::new(Decimal::from(-500), "USD"),
+                Amount::new(Number::from(-500), "USD"),
             ));
         let sell = Transaction::new(dt(6, 1), "oversell")
             .with_synthesized_posting(
                 Posting::new(
                     "Assets:Invest:Broker",
-                    Amount::new(Decimal::from(-10), "ACME"),
+                    Amount::new(Number::from(-10), "ACME"),
                 )
                 .with_cost(CostSpec::empty()),
             )
             .with_synthesized_posting(Posting::new(
                 "Assets:Cash",
-                Amount::new(Decimal::from(1000), "USD"),
+                Amount::new(Number::from(1000), "USD"),
             ));
-        let price = Price::new(dt(12, 31), "ACME", Amount::new(Decimal::from(120), "USD"));
+        let price = Price::new(dt(12, 31), "ACME", Amount::new(Number::from(120), "USD"));
         let core = [
             rustledger_core::Directive::Transaction(buy),
             rustledger_core::Directive::Transaction(sell),
@@ -4685,8 +4649,7 @@ mod query_sources_tests {
     fn cell(value: &wit::QueryValue) -> String {
         match value {
             wit::QueryValue::Null => "NULL".to_string(),
-            wit::QueryValue::Integer(i) => i.to_string(),
-            wit::QueryValue::Text(s) => s.clone(),
+            wit::QueryValue::Text(s) | wit::QueryValue::Number(s) => s.clone(),
             wit::QueryValue::Amount(a) => format!("{} {}", a.number, a.currency),
             other => panic!("unexpected cell {other:?}"),
         }
@@ -4879,8 +4842,7 @@ mod query_file_sources_tests {
     fn cell(value: &wit::QueryValue) -> String {
         match value {
             wit::QueryValue::Null => "NULL".to_string(),
-            wit::QueryValue::Integer(i) => i.to_string(),
-            wit::QueryValue::Text(s) => s.clone(),
+            wit::QueryValue::Text(s) | wit::QueryValue::Number(s) => s.clone(),
             wit::QueryValue::Amount(a) => format!("{} {}", a.number, a.currency),
             other => panic!("unexpected cell {other:?}"),
         }
@@ -5261,8 +5223,6 @@ mod query_answer_rule {
 /// set that ignored `tolerance_multiplier`.
 #[cfg(test)]
 mod validation_options_tests {
-    /// 99.97 held against a balance of 100.00: within the tolerance
-    /// `tolerance_multiplier` 2 gives, outside the default one.
     const HELD: &str = "option \"tolerance_multiplier\" \"2\"\n\
         2024-01-01 open Assets:A\n2024-01-01 open Equity:O\n\
         2024-01-02 * \"x\"\n  Assets:A  99.97 USD\n  Equity:O\n";
@@ -5286,15 +5246,16 @@ mod validation_options_tests {
         ledger.errors.iter().map(|e| e.message.clone()).collect()
     }
 
-    /// bean-check 3.2.3: with the pad, `Unused Pad entry` (the difference is
-    /// within the tolerance, so nothing is padded); without it, nothing.
     #[test]
-    fn test_validate_and_load_read_the_tolerance_multiplier_as_check_does() {
+    fn validation_and_load_always_compare_exactly() {
         let padded = format!("{HELD}{PAD}{BALANCE}");
         let unpadded = format!("{HELD}{BALANCE}");
         for (source, expected) in [
-            (padded.as_str(), vec!["Unused Pad entry".to_string()]),
-            (unpadded.as_str(), Vec::new()),
+            (padded.as_str(), Vec::new()),
+            (
+                unpadded.as_str(),
+                vec!["Balance failed for Assets:A: expected 100.00 USD, got 99.97 USD".to_string()],
+            ),
         ] {
             let check = check(source);
             assert_eq!(check, expected, "rledger check");

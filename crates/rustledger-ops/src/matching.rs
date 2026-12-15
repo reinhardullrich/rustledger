@@ -16,8 +16,8 @@
 //! The tolerance defaults to [`DEFAULT_DATE_TOLERANCE_DAYS`] in both
 //! commands (`--date-tolerance`).
 
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 
 pub use crate::settlement::DEFAULT_DATE_TOLERANCE_DAYS;
 
@@ -36,24 +36,24 @@ pub fn days_apart(a: NaiveDate, b: NaiveDate) -> u32 {
 /// pair of dates is more than `tolerance_days` apart.
 ///
 /// ```
-/// use rust_decimal::Decimal;
+/// use rustledger_core::Number;
 /// use rustledger_ops::matching::date_amount_match;
 ///
 /// let d = |s: &str| s.parse().unwrap();
-/// let sixty = Decimal::new(-6000, 2);
+/// let sixty = || Number::new(-6000, 2);
 /// // Entered on the 20th; the feed posted it on the 18th, bought the 17th.
 /// assert_eq!(
-///     date_amount_match(sixty, &[d("2026-11-20")], sixty, &[d("2026-11-18"), d("2026-11-17")], 3),
+///     date_amount_match(sixty(), &[d("2026-11-20")], sixty(), &[d("2026-11-18"), d("2026-11-17")], 3),
 ///     Some(2)
 /// );
-/// assert_eq!(date_amount_match(sixty, &[d("2026-11-25")], sixty, &[d("2026-11-18")], 3), None);
-/// assert_eq!(date_amount_match(sixty, &[d("2026-11-18")], Decimal::ONE, &[d("2026-11-18")], 3), None);
+/// assert_eq!(date_amount_match(sixty(), &[d("2026-11-25")], sixty(), &[d("2026-11-18")], 3), None);
+/// assert_eq!(date_amount_match(sixty(), &[d("2026-11-18")], Number::ONE, &[d("2026-11-18")], 3), None);
 /// ```
 #[must_use]
 pub fn date_amount_match(
-    a_amount: Decimal,
+    a_amount: Number,
     a_dates: &[NaiveDate],
-    b_amount: Decimal,
+    b_amount: Number,
     b_dates: &[NaiveDate],
     tolerance_days: u32,
 ) -> Option<u32> {
@@ -77,14 +77,14 @@ mod tests {
 
     #[test]
     fn test_date_amount_match_takes_the_closest_dates() {
-        let x = Decimal::new(-6000, 2);
+        let x = Number::new(-6000, 2);
         // The entry's date is 3 days from the posting but 4 from the
         // purchase: the closest pair decides.
         assert_eq!(
             date_amount_match(
-                x,
+                x.clone(),
                 &[d("2026-11-21")],
-                x,
+                x.clone(),
                 &[d("2026-11-18"), d("2026-11-17")],
                 3
             ),
@@ -94,14 +94,17 @@ mod tests {
         // feed side.
         assert_eq!(
             date_amount_match(
-                x,
+                x.clone(),
                 &[d("2026-12-01"), d("2026-11-17")],
-                x,
+                x.clone(),
                 &[d("2026-11-17")],
                 0
             ),
             Some(0)
         );
-        assert_eq!(date_amount_match(x, &[], x, &[d("2026-11-17")], 3), None);
+        assert_eq!(
+            date_amount_match(x.clone(), &[], x, &[d("2026-11-17")], 3),
+            None
+        );
     }
 }

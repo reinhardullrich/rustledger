@@ -45,7 +45,6 @@ rustledger-parser.workspace = true
 rustledger-plugin = { workspace = true, features = ["wasm-runtime"], optional = true }
 rustledger-plugin-types.workspace = true
 jiff.workspace = true
-rust_decimal.workspace = true
 rustc-hash.workspace = true
 regex.workspace = true
 anyhow.workspace = true

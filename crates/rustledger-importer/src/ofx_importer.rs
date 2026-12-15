@@ -38,6 +38,26 @@ use std::path::Path;
 #[derive(Debug, Default, Clone)]
 pub struct OfxImporter;
 
+// Malformed fields retain the importer's row/partial-statement policy.
+// Refuse the entire import when accepting a number would lose digits.
+fn ofx_decimal(raw: &str, field: &str) -> Result<Option<rustledger_core::Number>> {
+    use rustledger_core::Number;
+    let input = raw.trim();
+    let unsigned = input.strip_prefix(['+', '-']).unwrap_or(input);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Ok(None);
+    }
+    Number::from_str_exact(input)
+        .map(Some)
+        .with_context(|| format!("OFX {field} cannot be represented exactly"))
+}
+
 impl OfxImporter {
     /// Extract transactions from OFX content using the given importer
     /// config. Stateless — pass account + currency via `config`.
@@ -46,6 +66,7 @@ impl OfxImporter {
     ///
     /// Returns an error if `config.currency` is `None` and the OFX
     /// content has no transaction-level or statement-level currency.
+    /// Refuses a transaction or closing amount that would lose digits.
     pub fn extract_from_string(
         &self,
         content: &str,
@@ -77,8 +98,16 @@ impl OfxImporter {
         // transaction posts to `config.account`.
         for (index, txn) in transactions.iter().enumerate() {
             let statement_currency = txn.statement_currency.as_deref().unwrap_or("");
+            let Some(amount) = ofx_decimal(&txn.amount, "TRNAMT")? else {
+                warnings.push(format!(
+                    "Skipped transaction: invalid amount: {:?}",
+                    txn.amount
+                ));
+                continue;
+            };
             match Self::build_transaction(
                 txn,
+                amount,
                 statement_currency,
                 &config.account,
                 default_currency,
@@ -128,7 +157,7 @@ impl OfxImporter {
         // import that did something when it did not.
         if ledgerbal_count(content) == 1
             && !directives.is_empty()
-            && let Some(balance) = parse_statement_balance(content)
+            && let Some(balance) = parse_statement_balance(content).transpose()?
         {
             // An empty `<CURDEF>` is `Some("")`, not `None`, so it has to be
             // filtered rather than left to `unwrap_or`: otherwise the
@@ -193,15 +222,12 @@ impl OfxImporter {
 
     fn build_transaction(
         txn: &OfxTransaction,
+        amount: rustledger_core::Number,
         statement_currency: &str,
         account: &str,
         default_currency: &str,
     ) -> Result<Transaction> {
         let date = ofx_date_to_naive(&txn.date_posted)?;
-        let amount: rust_decimal::Decimal = txn
-            .amount
-            .parse()
-            .with_context(|| format!("invalid amount: {:?}", txn.amount))?;
 
         // Build narration from name and memo
         let name = txn.name.as_deref().unwrap_or("");
@@ -222,11 +248,11 @@ impl OfxImporter {
         };
 
         // Create posting
-        let units = Amount::new(amount, &curr);
+        let units = Amount::new(amount.clone(), &curr);
         let posting = Posting::new(account, units);
 
         // Create balancing posting
-        let contra_account = if amount < rust_decimal::Decimal::ZERO {
+        let contra_account = if amount < rustledger_core::Number::ZERO {
             "Expenses:Unknown"
         } else {
             "Income:Unknown"
@@ -310,7 +336,7 @@ fn ledgerbal_count(content: &str) -> usize {
 /// `DTASOF` is the moment the bank states the balance held, so it is the
 /// closing balance for that day.
 struct StatementBalance {
-    amount: rust_decimal::Decimal,
+    amount: rustledger_core::Number,
     /// The date the balance is asserted for, already adjusted (see below).
     assert_on: NaiveDate,
 }
@@ -325,11 +351,11 @@ struct StatementBalance {
 /// Verified against the validator: an assertion dated the same day as a
 /// transaction sees the pre-transaction balance.
 ///
-/// Returns `None` when either field is missing or unparsable, since a balance
+/// Returns `None` when either field is missing or malformed, since a balance
 /// without a date cannot be placed and a date without an amount asserts
 /// nothing. A partial `LEDGERBAL` is a statement we do not understand, and
 /// guessing at one is how a wrong assertion gets into someone's ledger.
-fn parse_statement_balance(content: &str) -> Option<StatementBalance> {
+fn parse_statement_balance(content: &str) -> Option<Result<StatementBalance>> {
     let block_start = content.find("<LEDGERBAL")?;
     let rest = &content[block_start..];
 
@@ -354,13 +380,16 @@ fn parse_statement_balance(content: &str) -> Option<StatementBalance> {
     .unwrap_or(rest.len());
     let block = &rest[..end];
 
-    let amount: rust_decimal::Decimal = leaf(block, "BALAMT")?.trim().parse().ok()?;
+    let amount = match ofx_decimal(&leaf(block, "BALAMT")?, "BALAMT") {
+        Ok(value) => value?,
+        Err(error) => return Some(Err(error)),
+    };
     let as_of = ofx_date_to_naive(&leaf(block, "DTASOF")?).ok()?;
 
-    Some(StatementBalance {
+    Some(Ok(StatementBalance {
         amount,
         assert_on: as_of.tomorrow().ok()?,
-    })
+    }))
 }
 
 /// Render a `FITID` as a `^ofx-…` link, or `None` if nothing usable survives.

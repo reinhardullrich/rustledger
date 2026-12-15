@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 
 use crate::types::{
     AmountData, CommodityData, CostData, DirectiveData, DirectiveWrapper, MetaValueData,
@@ -35,9 +35,7 @@ use crate::types::{
 
 use super::super::{NativePlugin, RegularPlugin};
 
-const MAPPED_CURRENCY_PRECISION: u32 = 7;
 const TAG_TO_ADD: &str = "valuation-applied";
-const EPSILON: Decimal = Decimal::from_parts(1, 0, 0, false, 9); // 1e-9
 
 /// Plugin for tracking opaque fund values.
 pub struct ValuationPlugin;
@@ -50,72 +48,36 @@ struct AccountConfig {
     pnl_account: String,
 }
 
-/// A cost lot for FIFO tracking.
-///
-/// # Why this is NOT `rustledger_core::Inventory` (Phase-1 sweep Z3)
-///
-/// This plugin deliberately keeps a private lot list instead of reusing the
-/// core inventory's booking-method reduction, because the two operations
-/// are different in kind, not just in code:
-///
-/// - **Core `Inventory::reduce` is unit-denominated**: a reduction consumes
-///   N units, matched against lots per booking method. This plugin's sells
-///   are **value-denominated**: [`process_fifo_sell`] consumes lots against
-///   a currency amount (`lot.units × current_price` vs the remaining value),
-///   which core has no API for — porting would mean re-deriving exactly the
-///   loop below on top of core types.
-/// - The plugin applies its own **rounding policy** (`round_down` on sells,
-///   `round_up` on buys, at `MAPPED_CURRENCY_PRECISION`) and computes `PnL`
-///   against `last_price`; core reduction is exact and PnL-agnostic
-///   (capital gains live in the booking engine).
-/// - The plugin operates in the **DTO domain** (`PostingData`, string
-///   numbers) on the plugin wire, not on core `Position`s.
-///
-/// Revisit only if core ever grows a value-denominated reduction — then
-/// this loop is the candidate call site. For unit-denominated needs, use
-/// `rustledger_core::Inventory`; do not extend this struct.
-/// A valuation price held as an exact ratio rather than as its quotient.
-///
-/// A derived price is frequently non-terminating: `1200 / 1125` is `16/15`,
-/// and `Decimal` can only keep 28 places of it. Dividing a cash amount BY
-/// that stored quotient then compounds the loss, so `400 / (16/15)` lands on
-/// `374.99999...` where the exact answer, `400 x 1125 / 1200`, is `375`.
-///
-/// Keeping the numerator and denominator defers the division to the last
-/// step, where [`rustledger_booking::prorate`] performs it multiply-first and
-/// escalates to `BigDecimal` when the intermediate product would not fit.
-/// Every value this plugin posts is then exact whenever the exact answer is
-/// representable, which for the fixtures in #2360 it always is: the prices
-/// repeat but the unit counts and gains do not.
-#[derive(Clone, Copy, Debug)]
+/// Keep the valuation and units together for price derivation.
+#[derive(Clone, Debug)]
 struct PriceRatio {
-    num: Decimal,
-    den: Decimal,
+    num: Number,
+    den: Number,
 }
 
 impl PriceRatio {
     /// A price of 1, the state before any valuation directive.
     const ONE: Self = Self {
-        num: Decimal::ONE,
-        den: Decimal::ONE,
+        num: Number::ONE,
+        den: Number::ONE,
     };
 
     /// `value x price`, exact where the result is representable.
-    fn multiply(self, value: Decimal) -> Option<Decimal> {
+    fn multiply(self, value: Number) -> Option<Number> {
         rustledger_booking::prorate(value, self.num, self.den)
     }
 
     /// `value / price`, which is `value x den / num`.
-    fn divide(self, value: Decimal) -> Option<Decimal> {
+    fn divide(self, value: Number) -> Option<Number> {
         rustledger_booking::prorate(value, self.den, self.num)
     }
 
-    /// The price as a single `Decimal`, for the annotations we emit.
+    /// The price as a single `Number`, for the annotations we emit.
     ///
     /// This is the one place the quotient is unavoidable: a `{cost}` or `@`
     /// annotation is a number in the ledger text. It is used ONLY for those
     /// annotations, never to derive a unit count or a gain.
-    fn to_decimal(self) -> Decimal {
+    fn to_decimal(self) -> Number {
         // The denominator is the unit balance the price was derived from, and
         // `process_valuation_assertion` refuses to let that reach zero, so the
         // fallback is unreachable. It is `unwrap_or_default` rather than an
@@ -129,7 +91,7 @@ impl PriceRatio {
 
 #[derive(Clone, Debug)]
 struct CostLot {
-    units: Decimal,
+    units: Number,
     cost: PriceRatio,
     date: String,
 }
@@ -140,7 +102,7 @@ struct AccountState {
     config: AccountConfig,
     lots: Vec<CostLot>,
     last_price: PriceRatio,
-    total_units: Decimal,
+    total_units: Number,
 }
 
 impl AccountState {
@@ -149,7 +111,7 @@ impl AccountState {
             config,
             lots: Vec::new(),
             last_price: PriceRatio::ONE,
-            total_units: Decimal::ZERO,
+            total_units: Number::ZERO,
         }
     }
 }
@@ -341,7 +303,7 @@ fn transform_transaction(
                 continue;
             };
 
-            let Ok(units_number) = units.number.parse::<Decimal>() else {
+            let Ok(units_number) = units.number.parse::<Number>() else {
                 new_postings.push(posting.clone());
                 continue;
             };
@@ -391,7 +353,7 @@ fn transform_transaction(
             }
 
             // Generate initial price directive if this is the first transaction
-            if state.lots.is_empty() && state.total_units == Decimal::ZERO {
+            if state.lots.is_empty() && state.total_units == Number::ZERO {
                 new_directives.push(DirectiveWrapper {
                     directive_type: "price".to_string(),
                     date: directive.date.clone(),
@@ -400,7 +362,7 @@ fn transform_transaction(
                     data: DirectiveData::Price(PriceData {
                         currency: state.config.currency.clone(),
                         amount: AmountData {
-                            number: format_decimal(state.last_price.to_decimal()),
+                            number: format_decimal(state.last_price.clone().to_decimal()),
                             currency: units.currency.clone(),
                         },
                         metadata: vec![],
@@ -408,7 +370,7 @@ fn transform_transaction(
                 });
             }
 
-            if units_number > Decimal::ZERO {
+            if units_number > Number::ZERO {
                 // INFLOW: Convert to synthetic currency
                 // The unit count can be unavailable two ways: a price of
                 // zero, where the account was valued at nothing so no number
@@ -422,7 +384,7 @@ fn transform_transaction(
                 // worse than the panic it replaced: the cash never enters the
                 // fund, the account is short by the whole purchase, and
                 // `rledger check` says "No errors found".
-                let Some(exact_units) = state.last_price.divide(units_number) else {
+                let Some(exact_units) = state.last_price.clone().divide(units_number) else {
                     errors.push(PluginError {
                         message: format!(
                             "{} cannot be converted to {}: the valuation price \
@@ -437,26 +399,26 @@ fn transform_transaction(
                     new_postings.push(posting.clone());
                     continue;
                 };
-                let synthetic_units = round_up(exact_units, MAPPED_CURRENCY_PRECISION);
+                let synthetic_units = exact_units;
 
                 // Add to lots
                 state.lots.push(CostLot {
-                    units: synthetic_units,
-                    cost: state.last_price,
+                    units: synthetic_units.clone(),
+                    cost: state.last_price.clone(),
                     date: directive.date.clone(),
                 });
-                state.total_units += synthetic_units;
+                state.total_units += synthetic_units.clone();
 
                 // Create posting with cost basis
                 new_postings.push(PostingData {
                     account: posting.account.clone(),
                     units: Some(AmountData {
-                        number: format_decimal_fixed(synthetic_units, MAPPED_CURRENCY_PRECISION),
+                        number: format_decimal(synthetic_units),
                         currency: state.config.currency.clone(),
                     }),
                     cost: Some(CostData {
                         number: Some(rustledger_plugin_types::CostNumberData::PerUnit {
-                            value: format_decimal(state.last_price.to_decimal()),
+                            value: format_decimal(state.last_price.clone().to_decimal()),
                         }),
                         currency: Some(units.currency.clone()),
                         date: Some(directive.date.clone()),
@@ -481,7 +443,7 @@ fn transform_transaction(
                 );
 
                 // Add PnL posting first (negative PnL = gain)
-                if total_pnl != Decimal::ZERO {
+                if total_pnl != Number::ZERO {
                     new_postings.push(PostingData {
                         account: state.config.pnl_account.clone(),
                         units: Some(AmountData {
@@ -534,7 +496,7 @@ fn transform_transaction(
 /// Returns the new postings and optionally a price directive.
 fn handle_total_price_posting(
     posting: &PostingData,
-    units_number: Decimal,
+    units_number: Number,
     units_currency: &str,
     price_annot: &PriceAnnotationData,
     state: &mut AccountState,
@@ -549,18 +511,18 @@ fn handle_total_price_posting(
         return (vec![posting.clone()], None, errors);
     };
 
-    let Ok(total_price) = price_amount.number.parse::<Decimal>() else {
+    let Ok(total_price) = price_amount.number.parse::<Number>() else {
         return (vec![posting.clone()], None, errors);
     };
 
     // Calculate per-unit price
-    let per_unit_price = total_price / units_number;
+    let per_unit_price = total_price / units_number.clone();
 
     // 1. Original posting with @ per_unit price
     postings.push(PostingData {
         account: posting.account.clone(),
         units: Some(AmountData {
-            number: format_decimal(units_number),
+            number: format_decimal(units_number.clone()),
             currency: units_currency.to_string(),
         }),
         cost: None,
@@ -582,7 +544,7 @@ fn handle_total_price_posting(
     postings.push(PostingData {
         account: posting.account.clone(),
         units: Some(AmountData {
-            number: format_decimal(-units_number),
+            number: format_decimal(-units_number.clone()),
             currency: units_currency.to_string(),
         }),
         cost: None,
@@ -596,7 +558,7 @@ fn handle_total_price_posting(
     // Same reasoning as the plain inflow: an unavailable unit count is
     // reported and the posting left alone, never silently dropped or filled
     // with zero.
-    let Some(exact_units) = state.last_price.divide(units_number) else {
+    let Some(exact_units) = state.last_price.clone().divide(units_number) else {
         errors.push(PluginError {
             message: format!(
                 "{} cannot be converted to {}: the valuation price is zero or \
@@ -610,25 +572,25 @@ fn handle_total_price_posting(
         });
         return (vec![posting.clone()], None, errors);
     };
-    let synthetic_units = round_up(exact_units, MAPPED_CURRENCY_PRECISION);
+    let synthetic_units = exact_units;
 
     // Add to lots
     state.lots.push(CostLot {
-        units: synthetic_units,
-        cost: state.last_price,
+        units: synthetic_units.clone(),
+        cost: state.last_price.clone(),
         date: date.to_string(),
     });
-    state.total_units += synthetic_units;
+    state.total_units += synthetic_units.clone();
 
     postings.push(PostingData {
         account: posting.account.clone(),
         units: Some(AmountData {
-            number: format_decimal_fixed(synthetic_units, MAPPED_CURRENCY_PRECISION),
+            number: format_decimal(synthetic_units),
             currency: state.config.currency.clone(),
         }),
         cost: Some(CostData {
             number: Some(rustledger_plugin_types::CostNumberData::PerUnit {
-                value: format_decimal(state.last_price.to_decimal()),
+                value: format_decimal(state.last_price.clone().to_decimal()),
             }),
             currency: Some(units_currency.to_string()),
             date: Some(date.to_string()),
@@ -649,60 +611,66 @@ fn handle_total_price_posting(
 ///
 /// Computed as `units x price - units x cost` rather than
 /// `(price - cost) x units`. The two are equal in exact arithmetic, but the
-/// subtraction-first form has to collapse both ratios to a single `Decimal`
+/// subtraction-first form has to collapse both ratios to a single `Number`
 /// before multiplying, which is where #2360's dust came from. Each product
 /// here is taken multiply-first through [`PriceRatio::multiply`], so a
 /// representable gain comes out exact: the 2024-02-12 sale in
 /// `some_fund_example` is exactly 25, not `25.00000000000000000000000001`.
-fn lot_gain(price: PriceRatio, cost: PriceRatio, units: Decimal) -> Decimal {
+fn lot_gain(price: PriceRatio, cost: PriceRatio, units: Number) -> Number {
     // Both sides fail only on an unrepresentable product, never on a zero
     // denominator (see `to_decimal`). They are taken together so that a
     // failure on one side cannot leave the other standing as the whole gain,
     // which would be a wrong number rather than a missing one.
-    match (price.multiply(units), cost.multiply(units)) {
+    match (price.multiply(units.clone()), cost.multiply(units)) {
         (Some(proceeds), Some(basis)) => proceeds - basis,
-        _ => Decimal::ZERO,
+        _ => Number::ZERO,
     }
 }
 
 fn process_fifo_sell(
     state: &mut AccountState,
-    amount_to_sell: Decimal,
+    amount_to_sell: Number,
     account: &str,
     currency: &str,
     flag: &Option<String>,
     metadata: &[(String, MetaValueData)],
-) -> (Vec<PostingData>, Decimal) {
+) -> (Vec<PostingData>, Number) {
     let mut postings = Vec::new();
     let mut remaining = amount_to_sell;
-    let mut total_pnl = Decimal::ZERO;
-    let current_price = state.last_price;
+    let mut total_pnl = Number::ZERO;
+    let current_price = state.last_price.clone();
 
-    while remaining > EPSILON && !state.lots.is_empty() {
+    while remaining > Number::ZERO && !state.lots.is_empty() {
         let lot = &mut state.lots[0];
         // `multiply` divides by the unit balance the price was derived from,
         // which `process_valuation_assertion` refuses to let reach zero, so
         // the fallback needs an unrepresentable product rather than a missing
         // denominator.
-        let lot_value_at_current_price = current_price.multiply(lot.units).unwrap_or(Decimal::ZERO);
+        let lot_value_at_current_price = current_price
+            .clone()
+            .multiply(lot.units.clone())
+            .unwrap_or(Number::ZERO);
 
-        if lot_value_at_current_price <= remaining + EPSILON {
+        if lot_value_at_current_price <= remaining {
             // Sell entire lot
-            let units_to_sell = lot.units;
-            total_pnl += lot_gain(current_price, lot.cost, units_to_sell);
+            let units_to_sell = lot.units.clone();
+            total_pnl += lot_gain(
+                current_price.clone(),
+                lot.cost.clone(),
+                units_to_sell.clone(),
+            );
 
             // Round down for sells
-            let rounded_units = round_down(units_to_sell, MAPPED_CURRENCY_PRECISION);
 
             postings.push(PostingData {
                 account: account.to_string(),
                 units: Some(AmountData {
-                    number: format_decimal_fixed(-rounded_units, MAPPED_CURRENCY_PRECISION),
+                    number: format_decimal(-units_to_sell.clone()),
                     currency: state.config.currency.clone(),
                 }),
                 cost: Some(CostData {
                     number: Some(rustledger_plugin_types::CostNumberData::PerUnit {
-                        value: format_decimal(lot.cost.to_decimal()),
+                        value: format_decimal(lot.cost.clone().to_decimal()),
                     }),
                     currency: Some(currency.to_string()),
                     date: Some(lot.date.clone()),
@@ -712,7 +680,7 @@ fn process_fifo_sell(
                 price: Some(PriceAnnotationData {
                     is_total: false,
                     amount: Some(AmountData {
-                        number: format_decimal(current_price.to_decimal()),
+                        number: format_decimal(current_price.clone().to_decimal()),
                         currency: currency.to_string(),
                     }),
                     number: None,
@@ -727,31 +695,30 @@ fn process_fifo_sell(
                 span: None,
             });
 
-            // Same reasoning as the partial branch: the posting reported
-            // `rounded_units`, so that is what leaves the running total. With
-            // the partial branch fixed, `lot.units` is already at
-            // `MAPPED_CURRENCY_PRECISION` and this is a no-op — but it keeps
-            // the two branches saying the same thing, and it is still correct
-            // for a lot carrying more precision than the posting can express.
-            state.total_units -= rounded_units;
+            state.total_units -= units_to_sell;
             remaining -= lot_value_at_current_price;
             state.lots.remove(0);
         } else {
             // Partial sell from this lot
-            let units_to_sell = current_price.divide(remaining).unwrap_or(Decimal::ZERO);
-            total_pnl += lot_gain(current_price, lot.cost, units_to_sell);
-
-            let rounded_units = round_down(units_to_sell, MAPPED_CURRENCY_PRECISION);
+            let units_to_sell = current_price
+                .clone()
+                .divide(remaining)
+                .unwrap_or(Number::ZERO);
+            total_pnl += lot_gain(
+                current_price.clone(),
+                lot.cost.clone(),
+                units_to_sell.clone(),
+            );
 
             postings.push(PostingData {
                 account: account.to_string(),
                 units: Some(AmountData {
-                    number: format_decimal_fixed(-rounded_units, MAPPED_CURRENCY_PRECISION),
+                    number: format_decimal(-units_to_sell.clone()),
                     currency: state.config.currency.clone(),
                 }),
                 cost: Some(CostData {
                     number: Some(rustledger_plugin_types::CostNumberData::PerUnit {
-                        value: format_decimal(lot.cost.to_decimal()),
+                        value: format_decimal(lot.cost.clone().to_decimal()),
                     }),
                     currency: Some(currency.to_string()),
                     date: Some(lot.date.clone()),
@@ -761,7 +728,7 @@ fn process_fifo_sell(
                 price: Some(PriceAnnotationData {
                     is_total: false,
                     amount: Some(AmountData {
-                        number: format_decimal(current_price.to_decimal()),
+                        number: format_decimal(current_price.clone().to_decimal()),
                         currency: currency.to_string(),
                     }),
                     number: None,
@@ -776,20 +743,9 @@ fn process_fifo_sell(
                 span: None,
             });
 
-            // Decrement by what was POSTED, not by the unrounded quotient.
-            //
-            // The posting above reports `rounded_units`; decrementing the lot
-            // by the full-precision `units_to_sell` lets the plugin's idea of
-            // the lot drift below the balance the ledger actually shows. The
-            // drift is at most 1e-7 per partial sell and is invisible until a
-            // later full sell posts `lot.units` — by then already short — and
-            // leaves a residual position that should not exist (#2018).
-            //
-            // The buy path has always done it this way: it rounds once and
-            // uses that single value for both the lot and the posting.
-            lot.units -= rounded_units;
-            state.total_units -= rounded_units;
-            remaining = Decimal::ZERO;
+            lot.units -= units_to_sell.clone();
+            state.total_units -= units_to_sell;
+            remaining = Number::ZERO;
         }
     }
 
@@ -839,9 +795,9 @@ fn process_valuation_assertion(
     };
 
     // Get current balance in synthetic units
-    let last_balance = state.total_units;
+    let last_balance = state.total_units.clone();
 
-    if last_balance.abs() < EPSILON {
+    if last_balance.is_zero() {
         errors.push(PluginError {
             message: format!("Valuation called on empty account {account}"),
             source_file: directive.filename.clone(),
@@ -854,25 +810,25 @@ fn process_valuation_assertion(
     }
 
     // Keep the price as the ratio it is. Collapsing `valuation_amount /
-    // last_balance` to a `Decimal` here is what #2360 traced the dust to: the
+    // last_balance` to a `Number` here is what #2360 traced the dust to: the
     // quotient is often non-terminating, and every unit count and gain
     // derived from it inherits the loss.
     let new_price = PriceRatio {
         num: valuation_amount,
-        den: last_balance,
+        den: last_balance.clone(),
     };
-    let calculated_price = new_price.to_decimal();
+    let calculated_price = new_price.clone().to_decimal();
     state.last_price = new_price;
 
     // Create metadata for lastBalance and calculatedPrice
     let mut new_metadata = custom.metadata.clone();
     new_metadata.push((
         "lastBalance".to_string(),
-        MetaValueData::Number(format_decimal(last_balance)),
+        MetaValueData::Number(format_decimal(last_balance.clone())),
     ));
     new_metadata.push((
         "calculatedPrice".to_string(),
-        MetaValueData::Number(format_decimal(calculated_price)),
+        MetaValueData::Number(format_decimal(calculated_price.clone())),
     ));
 
     // Add modified custom directive
@@ -897,7 +853,7 @@ fn process_valuation_assertion(
         data: DirectiveData::Price(PriceData {
             currency: state.config.currency.clone(),
             amount: AmountData {
-                number: format_decimal(calculated_price),
+                number: format_decimal(calculated_price.clone()),
                 currency: valuation_currency,
             },
             metadata: vec![
@@ -917,71 +873,25 @@ fn process_valuation_assertion(
 }
 
 /// Parse a valuation amount from a `MetaValueData`.
-fn parse_valuation_amount(value: &MetaValueData) -> Option<(Decimal, String)> {
+fn parse_valuation_amount(value: &MetaValueData) -> Option<(Number, String)> {
     match value {
         MetaValueData::Amount(amount) => amount
             .number
-            .parse::<Decimal>()
+            .parse::<Number>()
             .ok()
             .map(|n| (n, amount.currency.clone())),
         _ => None,
     }
 }
 
-/// Round up with given precision.
-/// Python `decimal`'s `ROUND_UP`: away from zero, NOT toward +infinity.
-///
-/// The upstream plugin rounds a cash INFLOW with `ROUND_UP` and an OUTFLOW
-/// with `ROUND_DOWN` (`valuation/__init__.py`), so the fund never credits
-/// more units than the cash bought. `ceil`/`floor` agree with Python for
-/// positive values and are exactly INVERTED for negative ones, which is the
-/// outflow path — so an outflow of `-6000/11` rounded to `-545.4545455`
-/// here against beancount's `-545.4545454`.
-///
-/// That one digit is the whole of the "1E-7 residue" this fixture is known
-/// for: beancount's three legs sum to `0.0000001` because of its own
-/// truncation, and rledger's summed to zero. It is not a `rust_decimal`
-/// precision limit — these are ten-digit values.
-fn round_up(value: Decimal, decimals: u32) -> Decimal {
-    let scale = Decimal::new(1, decimals);
-    let scaled = value / scale;
-    // Away from zero.
-    let rounded = if value.is_sign_negative() {
-        scaled.floor()
-    } else {
-        scaled.ceil()
-    };
-    rounded * scale
-}
-
-/// Round down with given precision.
-/// Python `decimal`'s `ROUND_DOWN`: toward zero — see [`round_up`].
-fn round_down(value: Decimal, decimals: u32) -> Decimal {
-    let scale = Decimal::new(1, decimals);
-    (value / scale).trunc() * scale
-}
-
 /// Format a decimal number, stripping trailing zeros.
-fn format_decimal(d: Decimal) -> String {
+fn format_decimal(d: Number) -> String {
     let s = d.to_string();
     if s.contains('.') {
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     } else {
         s
     }
-}
-
-/// Format a decimal with fixed precision (for synthetic amounts).
-/// Render at EXACTLY `decimals` places, matching Python's
-/// `round(Decimal, decimals)`.
-///
-/// This used to `trim_end_matches('0')`, which does the opposite of what its
-/// own comment claimed ("keep at least 7 decimal places") — it stripped every
-/// trailing zero, so an inflow of `1000` emitted `1000` where beancount emits
-/// `1000.0000000`. The values were equal; the scale was not, and the scale is
-/// what the position and its cost render at.
-fn format_decimal_fixed(d: Decimal, decimals: u32) -> String {
-    format!("{:.1$}", d.round_dp(decimals), decimals as usize)
 }
 
 #[cfg(test)]
@@ -999,31 +909,24 @@ mod tests {
     #[test]
     fn a_repeating_price_still_yields_exact_units_and_gain() {
         let price = PriceRatio {
-            num: Decimal::from(1200),
-            den: Decimal::from(1125),
+            num: Number::from(1200),
+            den: Number::from(1125),
         };
-        let cash = Decimal::from(400);
+        let cash = Number::from(400);
 
-        // The guard: going through the quotient does NOT recover 375, which is
-        // why the ratio is carried. Without this the test could pass on a
-        // build where the naive path happened to be exact too.
-        let naive = cash
-            .checked_div(price.to_decimal())
-            .expect("a quotient of the rounded price");
-        assert_ne!(
-            naive,
-            Decimal::from(375),
-            "dividing by the rounded price must be the lossy path this fixes"
-        );
+        assert_eq!(cash.clone() / price.clone().to_decimal(), Number::from(375));
 
         // 400 / (1200/1125) == 400 * 1125 / 1200 == 375.
-        let units = price.divide(cash).expect("a representable unit count");
-        assert_eq!(units, Decimal::from(375));
+        let units = price
+            .clone()
+            .divide(cash)
+            .expect("a representable unit count");
+        assert_eq!(units, Number::from(375));
         assert_eq!(units.to_string(), "375", "exact, and with no dust tail");
 
         // Selling those 375 units, carried at a cost of 1, gains exactly 25.
         let gain = lot_gain(price, PriceRatio::ONE, units);
-        assert_eq!(gain, Decimal::from(25));
+        assert_eq!(gain, Number::from(25));
         assert_eq!(gain.to_string(), "25", "exact, and with no dust tail");
     }
 
@@ -1068,20 +971,20 @@ mod tests {
             pnl_account: "Income:Fund:PnL".to_string(),
         });
         state.lots.push(CostLot {
-            units: Decimal::from(500),
+            units: Number::from(500),
             cost: PriceRatio::ONE,
             date: "2024-01-10".to_string(),
         });
-        state.total_units = Decimal::from(500);
+        state.total_units = Number::from(500);
         // 1200/1125 is 16/15: the quotient does not terminate.
         state.last_price = PriceRatio {
-            num: Decimal::from(1200),
-            den: Decimal::from(1125),
+            num: Number::from(1200),
+            den: Number::from(1125),
         };
 
         let (postings, total_pnl) = process_fifo_sell(
             &mut state,
-            Decimal::from(400),
+            Number::from(400),
             "Assets:Fund:Total",
             "USD",
             &None,
@@ -1097,12 +1000,12 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             units,
-            vec!["-375.0000000"],
+            vec!["-375"],
             "the sell posting must carry the exact unit count"
         );
 
         // The gain is exactly 25, with no dust tail in either direction.
-        assert_eq!(total_pnl, Decimal::from(25));
+        assert_eq!(total_pnl, Number::from(25));
         assert_eq!(total_pnl.to_string(), "25", "exact, and no dust tail");
     }
 
@@ -1133,47 +1036,40 @@ mod tests {
             c in 1i64..400, d in 1i64..400,
             k in 1i64..400,
         ) {
-            let price = PriceRatio { num: Decimal::from(a), den: Decimal::from(b) };
-            let cost = PriceRatio { num: Decimal::from(c), den: Decimal::from(d) };
-            let units = Decimal::from(b * d * k);
+            let price = PriceRatio { num: Number::from(a), den: Number::from(b) };
+            let cost = PriceRatio { num: Number::from(c), den: Number::from(d) };
+            let units = Number::from(b * d * k);
 
             // gain == k*(a*d - c*b), exactly.
-            let want_gain = Decimal::from(k * (a * d - c * b));
+            let want_gain = Number::from(k * (a * d - c * b));
             proptest::prop_assert_eq!(
-                lot_gain(price, cost, units),
+                lot_gain(price.clone(), cost, units.clone()),
                 want_gain,
                 "gain for price {}/{} cost {}/{} units {}",
                 a, b, c, d, units
             );
 
             // cash of a*k buys exactly b*k units at a price of a/b.
-            let cash = Decimal::from(a * k);
+            let cash = Number::from(a * k);
             proptest::prop_assert_eq!(
-                price.divide(cash),
-                Some(Decimal::from(b * k)),
+                price.clone().divide(cash.clone()),
+                Some(Number::from(b * k)),
                 "units bought for {} at {}/{}",
                 cash, a, b
             );
 
             // and units*price is exact the other way round.
             proptest::prop_assert_eq!(
-                price.multiply(Decimal::from(b * k)),
-                Some(Decimal::from(a * k)),
+                price.multiply(Number::from(b * k)),
+                Some(Number::from(a * k)),
                 "value of {} units at {}/{}",
                 b * k, a, b
             );
         }
     }
 
-    /// A unit count past `Decimal`'s ceiling is reported, not posted in the
-    /// original currency as though nothing happened.
-    ///
-    /// A near-zero valuation price makes `cash / price` overflow. On main that
-    /// panicked with "Division overflowed"; an earlier revision of this change
-    /// passed the posting through silently, which is worse, because the cash
-    /// never enters the fund and `rledger check` reports no errors at all.
     #[test]
-    fn an_out_of_range_unit_count_is_reported_rather_than_dropped() {
+    fn a_large_unit_count_is_posted_exactly() {
         let mut states = HashMap::new();
         let mut state = AccountState::new(AccountConfig {
             account: "Assets:Fund:Total".to_string(),
@@ -1181,16 +1077,16 @@ mod tests {
             pnl_account: "Income:Fund:PnL".to_string(),
         });
         state.lots.push(CostLot {
-            units: Decimal::ONE,
+            units: Number::ONE,
             cost: PriceRatio::ONE,
             date: "2024-01-01".to_string(),
         });
-        state.total_units = Decimal::ONE;
+        state.total_units = Number::ONE;
         // A price of 1e-20: buying 1e10 of it needs 1e30 units, past the
         // 7.9e28 ceiling.
         state.last_price = PriceRatio {
-            num: Decimal::ONE,
-            den: Decimal::from(10u64.pow(19)) * Decimal::TEN,
+            num: Number::ONE,
+            den: Number::from(10u64.pow(19)) * Number::TEN,
         };
         states.insert("Assets:Fund:Total".to_string(), state);
 
@@ -1234,22 +1130,14 @@ mod tests {
         let (transformed, _new, errors) =
             transform_transaction(&directive, &txn, &mut states, &mut commodities);
 
-        assert_eq!(errors.len(), 1, "the failure must be reported: {errors:?}");
-        assert!(
-            errors[0].message.contains("out of range"),
-            "the message must name the cause: {}",
-            errors[0].message
-        );
-
-        // The posting is left alone rather than dropped or zeroed, and it is
-        // still in the ORIGINAL currency, which is why the error matters.
+        assert!(errors.is_empty(), "{errors:?}");
         let DirectiveData::Transaction(out) = transformed.data else {
             panic!("a transaction must stay a transaction");
         };
         assert_eq!(out.postings.len(), 1);
         let units = out.postings[0].units.as_ref().expect("units");
-        assert_eq!(units.currency, "USD");
-        assert_eq!(units.number, "10000000000");
+        assert_eq!(units.currency, "FUND_USD");
+        assert_eq!(units.number, "1000000000000000000000000000000");
     }
 
     /// The `@@` inflow path must keep the exactness as well.
@@ -1267,14 +1155,14 @@ mod tests {
             pnl_account: "Income:Fund:PnL".to_string(),
         });
         state.lots.push(CostLot {
-            units: Decimal::from(10),
+            units: Number::from(10),
             cost: PriceRatio::ONE,
             date: "2024-01-01".to_string(),
         });
-        state.total_units = Decimal::from(10);
+        state.total_units = Number::from(10);
         state.last_price = PriceRatio {
-            num: Decimal::ONE,
-            den: Decimal::from(3),
+            num: Number::ONE,
+            den: Number::from(3),
         };
         states.insert("Assets:Fund:Total".to_string(), state);
 
@@ -1341,7 +1229,7 @@ mod tests {
             .collect();
         assert_eq!(
             synthetic,
-            vec!["3.0000000"],
+            vec!["3"],
             "the synthetic leg must be exact, not 3.0000001"
         );
 
@@ -1349,7 +1237,7 @@ mod tests {
             .lots
             .last()
             .expect("the new lot");
-        assert_eq!(lot.units, Decimal::from(3), "the lot must not be inflated");
+        assert_eq!(lot.units, Number::from(3), "the lot must not be inflated");
     }
 
     /// A total price over zero units is reported, not a panic.
@@ -1367,11 +1255,11 @@ mod tests {
             pnl_account: "Income:Fund:PnL".to_string(),
         });
         state.lots.push(CostLot {
-            units: Decimal::from(10),
+            units: Number::from(10),
             cost: PriceRatio::ONE,
             date: "2024-01-01".to_string(),
         });
-        state.total_units = Decimal::from(10);
+        state.total_units = Number::from(10);
         states.insert("Assets:Fund:Total".to_string(), state);
 
         let directive = DirectiveWrapper {
@@ -1449,11 +1337,11 @@ mod tests {
         // Non-empty, so the first-transaction price directive is not emitted
         // and the assertions below see only the posting under test.
         state.lots.push(CostLot {
-            units: Decimal::from(10),
+            units: Number::from(10),
             cost: PriceRatio::ONE,
             date: "2024-01-01".to_string(),
         });
-        state.total_units = Decimal::from(10);
+        state.total_units = Number::from(10);
         // 1/3, not 1200/1125. The quotient of 1200/1125 falls SHORT, and
         // `round_up` lifts it back to the same seven-place value, so that price
         // cannot tell the two paths apart — a sabotage check caught this test
@@ -1461,8 +1349,8 @@ mod tests {
         // (`1 / 0.3333...3` is `3.0000000000000000000000000003`), and rounding
         // that up credits `3.0000001` units for a purchase that buys exactly 3.
         state.last_price = PriceRatio {
-            num: Decimal::ONE,
-            den: Decimal::from(3),
+            num: Number::ONE,
+            den: Number::from(3),
         };
         states.insert("Assets:Fund:Total".to_string(), state);
 
@@ -1518,7 +1406,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             numbers,
-            vec!["3.0000000"],
+            vec!["3"],
             "1 USD at a price of 1/3 buys exactly 3 units, not 3.0000001"
         );
 
@@ -1526,7 +1414,7 @@ mod tests {
             .lots
             .last()
             .expect("the new lot");
-        assert_eq!(lot.units, Decimal::from(3), "the lot must not be inflated");
+        assert_eq!(lot.units, Number::from(3), "the lot must not be inflated");
     }
 
     /// A partial sell must move the lot by exactly what it posted, so a later
@@ -1551,28 +1439,28 @@ mod tests {
             pnl_account: "Income:Fund:PnL".to_string(),
         });
         state.lots.push(CostLot {
-            units: Decimal::from(500),
+            units: Number::from(500),
             cost: PriceRatio::ONE,
             date: "2024-01-10".to_string(),
         });
-        state.total_units = Decimal::from(500);
+        state.total_units = Number::from(500);
         // 1200/1125 — the price that produces a non-terminating quotient.
         state.last_price = PriceRatio {
-            num: Decimal::from(1200),
-            den: Decimal::from(1125),
+            num: Number::from(1200),
+            den: Number::from(1125),
         };
 
-        let posted = |ps: &[PostingData]| -> Decimal {
+        let posted = |ps: &[PostingData]| -> Number {
             ps.iter()
                 .filter(|p| p.account == "Assets:Fund:Total")
                 .filter_map(|p| p.units.as_ref())
-                .map(|a| a.number.parse::<Decimal>().expect("posted units parse"))
+                .map(|a| a.number.parse::<Number>().expect("posted units parse"))
                 .sum()
         };
 
         let (first, _) = process_fifo_sell(
             &mut state,
-            Decimal::from(400),
+            Number::from(400),
             "Assets:Fund:Total",
             "USD",
             &None,
@@ -1583,7 +1471,8 @@ mod tests {
         // Sell everything that remains, at whatever price.
         let remaining_value = state
             .last_price
-            .multiply(state.total_units)
+            .clone()
+            .multiply(state.total_units.clone())
             .expect("a representable remaining value");
         let (second, _) = process_fifo_sell(
             &mut state,
@@ -1597,7 +1486,7 @@ mod tests {
 
         assert_eq!(
             sold_first + sold_second,
-            Decimal::from(-500),
+            Number::from(-500),
             "the two sells must dispose of exactly the 500 units bought; a \
              shortfall here is the #2018 residual"
         );
@@ -1608,79 +1497,36 @@ mod tests {
         );
         assert_eq!(
             state.total_units,
-            Decimal::ZERO,
+            Number::ZERO,
             "running total must close to zero, not to a 1e-7 remainder"
         );
     }
 
-    /// `format_decimal_fixed` renders EXACTLY `decimals` places.
-    ///
-    /// It used to `trim_end_matches('0')` — the opposite of its own comment —
-    /// so an inflow of `1000` emitted `1000` where beancount emits
-    /// `1000.0000000`. Asserts the full string, not a prefix or a length:
-    /// the failure mode was a SHORTER rendering of an equal value, which a
-    /// `starts_with` or a parse-and-compare would both accept.
     #[test]
-    fn format_decimal_fixed_pads_to_exactly_the_requested_places() {
-        assert_eq!(
-            format_decimal_fixed(Decimal::new(1000, 0), 7),
-            "1000.0000000"
-        );
-        assert_eq!(format_decimal_fixed(Decimal::new(0, 0), 7), "0.0000000");
-        // Already at 7dp: unchanged.
-        assert_eq!(
-            format_decimal_fixed(Decimal::new(5_454_545_454, 7), 7),
-            "545.4545454"
-        );
-        // More precision than asked for: rounded to exactly 7.
-        assert_eq!(
-            format_decimal_fixed(Decimal::new(54_545_454_549, 8), 7),
-            "545.4545455"
-        );
-        // Negative keeps its sign and its padding.
-        assert_eq!(
-            format_decimal_fixed(Decimal::new(-1000, 0), 7),
-            "-1000.0000000"
-        );
-    }
-
-    #[test]
-    fn test_round_up() {
-        // `ROUND_UP` is AWAY FROM ZERO, not toward +infinity. The two agree on
-        // positives, which is all this test covered while the helper used
-        // `ceil` — so the direction could be wrong for negatives with the
-        // suite green. Reference values from CPython's `decimal`.
-        let value = Decimal::new(12_345_678, 8); // 0.12345678
-        assert_eq!(round_up(value, 7), Decimal::new(1_234_568, 7));
-        assert!(round_up(value, 7) >= value, "positives grow");
-
-        let negative = Decimal::new(-12_345_678, 8); // -0.12345678
-        assert_eq!(
-            round_up(negative, 7),
-            Decimal::new(-1_234_568, 7),
-            "away from zero, so a negative gets MORE negative",
-        );
-        // Deliberately not `>= negative`: that assertion encodes the
-        // toward-+infinity reading this helper is not.
-        assert!(round_up(negative, 7).abs() >= negative.abs());
-    }
-
-    #[test]
-    fn test_round_down() {
-        // `ROUND_DOWN` is TOWARD ZERO — see `test_round_up`. This is the
-        // direction the sell path takes, and the one that made the
-        // `cool_fund` close-out differ from beancount in the last digit.
-        let value = Decimal::new(12_345_678, 8); // 0.12345678
-        assert_eq!(round_down(value, 7), Decimal::new(1_234_567, 7));
-        assert!(round_down(value, 7) <= value, "positives shrink");
-
-        let negative = Decimal::new(-12_345_678, 8); // -0.12345678
-        assert_eq!(
-            round_down(negative, 7),
-            Decimal::new(-1_234_567, 7),
-            "toward zero, so a negative gets LESS negative",
-        );
-        assert!(round_down(negative, 7).abs() <= negative.abs());
+    fn exact_fractional_sale_keeps_the_remainder() {
+        let mut state = AccountState::new(AccountConfig {
+            account: "Assets:Fund".into(),
+            currency: "FUND".into(),
+            pnl_account: "Income:PnL".into(),
+        });
+        state.total_units = Number::ONE;
+        state.lots.push(CostLot {
+            units: Number::ONE,
+            cost: PriceRatio::ONE,
+            date: "2024-01-01".into(),
+        });
+        state.last_price = PriceRatio {
+            num: Number::from(3),
+            den: Number::ONE,
+        };
+        for left in [2, 1, 0] {
+            let (posted, pnl) =
+                process_fifo_sell(&mut state, Number::ONE, "Assets:Fund", "USD", &None, &[]);
+            assert_eq!(posted[0].units.as_ref().unwrap().number, "(-1 / 3)");
+            assert_eq!(pnl, Number::TWO / 3);
+            assert_eq!(state.total_units, Number::from(left) / 3);
+        }
+        assert!(state.lots.is_empty());
     }
 
     #[test]
@@ -1695,43 +1541,40 @@ mod tests {
 
         // Add first lot at price 1.0
         state.lots.push(CostLot {
-            units: Decimal::new(1000, 0),
+            units: Number::new(1000, 0),
             cost: PriceRatio::ONE,
             date: "2024-01-10".to_string(),
         });
-        state.total_units = Decimal::new(1000, 0);
+        state.total_units = Number::new(1000, 0);
 
         // Update price to 0.8
         state.last_price = PriceRatio {
-            num: Decimal::new(8, 1),
-            den: Decimal::ONE,
+            num: Number::new(8, 1),
+            den: Number::ONE,
         };
 
         // Add second lot at price 0.8
-        let second_units = state.last_price.divide(Decimal::new(500, 0)).expect("625"); // 625
+        let second_units = state
+            .last_price
+            .clone()
+            .divide(Number::new(500, 0))
+            .expect("625"); // 625
         state.lots.push(CostLot {
-            units: second_units,
+            units: second_units.clone(),
             cost: state.last_price,
             date: "2024-01-13".to_string(),
         });
         state.total_units += second_units;
 
         assert_eq!(state.lots.len(), 2);
-        assert_eq!(state.lots[0].cost.to_decimal(), Decimal::ONE);
-        assert_eq!(state.lots[1].cost.to_decimal(), Decimal::new(8, 1));
+        assert_eq!(state.lots[0].cost.clone().to_decimal(), Number::ONE);
+        assert_eq!(state.lots[1].cost.clone().to_decimal(), Number::new(8, 1));
     }
 
     #[test]
     fn test_format_decimal() {
-        assert_eq!(format_decimal(Decimal::new(12345, 4)), "1.2345");
-        assert_eq!(format_decimal(Decimal::new(10000, 4)), "1");
-        assert_eq!(format_decimal(Decimal::new(12300, 4)), "1.23");
-    }
-
-    #[test]
-    fn test_format_decimal_fixed() {
-        let d = Decimal::new(1000, 0); // 1000
-        let formatted = format_decimal_fixed(d, 7);
-        assert!(formatted.starts_with("1000."));
+        assert_eq!(format_decimal(Number::new(12345, 4)), "1.2345");
+        assert_eq!(format_decimal(Number::new(10000, 4)), "1");
+        assert_eq!(format_decimal(Number::new(12300, 4)), "1.23");
     }
 }

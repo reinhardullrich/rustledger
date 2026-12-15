@@ -1,6 +1,5 @@
 //! Beancount options parsing and storage.
 
-use rust_decimal::Decimal;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Known beancount option names.
@@ -48,7 +47,7 @@ const KNOWN_OPTIONS: &[&str] = &[
 /// from the arms that raise them.
 fn deprecation_message(key: &str) -> Option<&'static str> {
     match key {
-        "inferred_tolerance_multiplier" => Some("Renamed to 'tolerance_multiplier'."),
+        "inferred_tolerance_multiplier" => Some("Obsolete. Amounts must balance exactly."),
         "allow_pipe_separator" => Some("Option 'allow_pipe_separator' is deprecated"),
         // beancount's descriptor message, word for word.
         "allow_deprecated_none_for_tags_and_links" => {
@@ -74,16 +73,7 @@ fn deprecation_message(key: &str) -> Option<&'static str> {
 ///   file's, so an included root is ignored (E7009) and never scanned or
 ///   checked for existence (#2925).
 /// * Everything else defines global computation or the ledger's identity.
-///   `booking_method` decides which lot a sale consumes and
-///   `inferred_tolerance_default` decides what counts as balanced, so letting
-///   an included file set them means a sub-ledger silently changes results for
-///   every other entity in the tree — including the master's own transactions.
-///
-/// Note this is NOT the same list as [`REPEATABLE_OPTIONS`]. Repeating within
-/// one file and carrying across an include are different properties:
-/// `inferred_tolerance_default` accumulates within a file and must still not
-/// cross an include, which is exactly the combination that let an unbalanced
-/// transaction pass.
+///   Only the top-level file can set the booking method and other global settings.
 ///
 /// Plugins are absent for a reason that needs the two spellings kept apart.
 /// The `plugin "name"` DIRECTIVE never reaches this function: it is collected
@@ -182,389 +172,29 @@ pub fn option_value_kind(key: &str) -> Option<&'static str> {
 /// equity root.
 pub const DEFAULT_CURRENT_CONVERSIONS: &str = "Conversions:Current";
 
-/// Which of beancount's two readings of a boolean option a value goes
-/// through (#2925).
-///
-/// beancount has two, and they disagree on `yes` and `on`:
-///
-/// * The options with a converter (`render_commas`, `use_precise_interpolation`,
-///   `allow_pipe_separator`, `allow_deprecated_none_for_tags_and_links`,
-///   `insert_pythonpath`) go through
-///   `options_validate_boolean`: `value.lower() in ("1", "true", "yes")`.
-/// * `infer_tolerance_from_cost` has no converter, so `grammar.option`'s bool
-///   branch reads it: `value.lower() in {"true", "on"} or value == "1"`.
-///
-/// Neither ever rejects a value: anything else reads as false. rledger reads
-/// it as false too, and reports a word that is in neither the true list nor
-/// its false counterpart as the E7011 warning, so `check` passes as bean-check
-/// does while the typo is still visible.
-///
-/// Deliberately not [`rustledger_core::parse_bool_word`]: that is the
-/// vocabulary of metadata such as `render_commas:`, and it must not move with
-/// these.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BoolVocabulary {
-    /// beancount's `options_validate_boolean` converter.
-    Converter,
-    /// beancount's `grammar.option` bool branch.
-    Grammar,
-}
-
-impl BoolVocabulary {
-    /// The words read as true, and the words this reports as a deliberate
-    /// false, all lowercase.
-    const fn words(self) -> (&'static [&'static str], &'static [&'static str]) {
-        match self {
-            Self::Converter => (&["1", "true", "yes"], &["0", "false", "no"]),
-            // `value == "1"` in beancount is the lowercase `"1"` too: no other
-            // string lowercases to it.
-            Self::Grammar => (&["1", "true", "on"], &["0", "false", "off"]),
-        }
-    }
-
-    /// beancount's reading of `value`, and whether the word is one this
-    /// vocabulary names (`None` when it is not: it reads as false).
-    fn read(self, value: &str) -> Option<bool> {
-        // Python's `str.lower()`, which is Unicode-aware like this.
-        let lower = value.to_lowercase();
-        let (truthy, falsy) = self.words();
-        if truthy.contains(&lower.as_str()) {
-            Some(true)
-        } else if falsy.contains(&lower.as_str()) {
-            Some(false)
-        } else {
-            None
-        }
-    }
-}
-
-/// Read a `CURRENCY:NUMBER` value, as beancount's `options_validate_tolerance_map`
-/// does for `inferred_tolerance_default` and `display_precision` (#2925).
-///
-/// beancount matches `(.*):([\d\.]+)`, so the currency is everything before
-/// the LAST colon that is followed by a digit or a dot (`A:B:0.01` is
-/// currency `A:B`), and the number is digits and dots only, so a sign is
-/// rejected (`USD:-0.01`). `.` does not match a newline, so the colon must be
-/// on the value's first line (`"A\nB:0.5"` is invalid). The number is then
-/// read with `D()`. Trailing whitespace ([`is_python_space`]) is ignored, as
-/// beancount ignores everything after the number.
-///
-/// Stricter than Python: beancount's `re.match` ignores whatever follows the
-/// number, so `USD:0.01abc` reads as `0.01 USD`. We reject other text after
-/// the number with E7002 (a decision on #2925): it is a typo, and taking the
-/// prefix silently would set a tolerance the user may not have written. That
-/// includes an exponent: beancount reads `USD:1e-2` as 1, we reject it.
-///
-/// Not fixable locally: see [`exact_decimal`] for the numbers rustledger
-/// cannot hold. Also, Python's `\d` matches non-ASCII decimal digits
-/// (`USD:١` is 1 in beancount); only ASCII digits are read here.
-fn parse_tolerance_map(value: &str) -> Result<(&str, Decimal), String> {
-    let is_number_char = |c: char| c.is_ascii_digit() || c == '.';
-    let first_line = &value[..scan_bytes(value)
-        .position(|b| b == b'\n')
-        .unwrap_or(value.len())];
-    // The last `:` followed by a number character, scanning back from the end.
-    let Some(colon) = scan_bytes(first_line)
-        .rev()
-        .zip((0..first_line.len()).rev())
-        .find(|&(b, at)| b == b':' && first_line[at + 1..].starts_with(is_number_char))
-        .map(|(_, at)| at)
-    else {
-        return Err(format!(
-            "Invalid value '{value}': expected CURRENCY:NUMBER, e.g. USD:0.01"
-        ));
-    };
-    let currency = &value[..colon];
-    let rest = &value[colon + 1..];
-    // A byte of a non-ASCII character is never a digit or `.`, so the first
-    // such byte starts the first non-number character.
-    let end = scan_bytes(rest)
-        .position(|b| !(b.is_ascii_digit() || b == b'.'))
-        .unwrap_or(rest.len());
-    let (number, trailing) = rest.split_at(end);
-    let trailing_text = trim_python_space(trailing);
-    if !trailing_text.is_empty() {
-        return Err(format!(
-            "Invalid value '{value}': unexpected text '{trailing_text}' after the number"
-        ));
-    }
-    if !is_python_number_part(number, true) {
-        return Err(format!(
-            "Invalid value '{value}': '{number}' is not a number"
-        ));
-    }
-    let number = exact_decimal(number, 0).ok_or_else(|| {
-        format!("Invalid value '{value}': '{number}' cannot be held exactly by rustledger")
-    })?;
-    Ok((currency, number))
-}
-
-/// Read a number as beancount's `D()` reads an option value (#2925): the
-/// converter of `tolerance_multiplier`.
-///
-/// An empty value is 0. Otherwise commas and spaces are stripped (`D` treats
-/// them as thousands separators) and the rest is read as Python's `Decimal`
-/// reads a string: surrounding whitespace ([`is_python_space`]), a sign and an
-/// exponent are accepted, and every `_` is dropped wherever it sits (`1__0`
-/// is 10, `_1` is 1, `1._5` is 1.5, `1e_1` is 10); a value that is only
-/// underscores is invalid. A zero significand is 0 whatever its exponent
-/// (`0e100`), within the exponents Python can build.
-///
-/// Not fixable locally: Python's `Decimal` also reads `NaN`, `sNaN` and
-/// `Infinity`, and non-ASCII decimal digits (`"١"` and `"１"` are 1), all
-/// rejected here (E7002), as is any number [`exact_decimal`] cannot hold.
-fn parse_beancount_decimal(value: &str) -> Result<Decimal, String> {
-    if value.is_empty() {
-        return Ok(Decimal::ZERO);
-    }
-    // In beancount's order: `D()` drops commas and spaces, then `Decimal`
-    // strips surrounding whitespace, then drops every `_`. So whitespace left
-    // next to an `_` stays inside the number and makes it invalid (`"_\t1"`).
-    let cleaned: String = scan_chars(value)
-        .filter(|c| !matches!(c, ',' | ' '))
-        .collect();
-    let text: String = scan_chars(trim_python_space(&cleaned))
-        .filter(|&c| c != '_')
-        .collect();
-    let text = text.as_str();
-    let unsigned = &text[scan_bytes(text)
-        .position(|b| !matches!(b, b'+' | b'-'))
-        .unwrap_or(text.len())..];
-    if ["nan", "snan", "inf", "infinity"]
-        .iter()
-        .any(|word| unsigned.eq_ignore_ascii_case(word))
+/// Only the written decimal places matter. Never parse the example as money.
+fn parse_display_precision(value: &str) -> Result<(&str, u32), String> {
+    let invalid = || format!("Invalid value {value:?}, expected CURRENCY:NUMBER");
+    let (currency, example) = value
+        .rsplit_once(':')
+        .filter(|(currency, _)| !currency.is_empty() && !currency.contains('\n'))
+        .ok_or_else(invalid)?;
+    let example =
+        example.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'));
+    let (whole, fraction) = example.split_once('.').unwrap_or((example, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
     {
-        return Err(format!(
-            "Invalid value '{value}': not a finite number, which rustledger \
-             cannot hold"
-        ));
-    }
-    let invalid = || format!("Invalid value '{value}': expected a decimal number");
-    let (mantissa, exponent) = match scan_bytes(text).position(|b| matches!(b, b'e' | b'E')) {
-        Some(at) => (&text[..at], Some(&text[at + 1..])),
-        None => (text, None),
-    };
-    if !is_python_number_part(mantissa, true) {
         return Err(invalid());
     }
-    if exponent.is_some_and(|e| !is_python_number_part(e, false)) {
-        return Err(invalid());
+    let places = u32::try_from(fraction.len()).map_err(|_| invalid())?;
+    if places > rustledger_core::Number::MAX_INPUT_SCALE {
+        return Err("display precision exceeds the input scale limit".into());
     }
-    let (negative, digits) = match mantissa.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
-    };
-    let not_held =
-        || format!("Invalid value '{value}': it cannot be held exactly by rustledger's decimal");
-    let exponent = match exponent {
-        Some(e) => Some(parse_exponent(e).ok_or_else(not_held)?),
-        None => None,
-    };
-    // Zero at any exponent is zero, as `Decimal("0e100")` is, as long as
-    // Python can build that exponent: its context allows a final exponent
-    // from `MIN_ETINY` to `MAX_EMAX`, so `0e1000000000000000000` is an error
-    // in beancount and here.
-    if scan_bytes(digits).all(|b| b == b'0' || b == b'.') {
-        let places = scan_bytes(digits)
-            .position(|b| b == b'.')
-            .map_or(0, |dot| digits.len() - dot - 1);
-        let places = i128::try_from(places).map_err(|_| not_held())?;
-        let final_exponent = exponent.unwrap_or(0) - places;
-        if !(PYTHON_MIN_ETINY..=PYTHON_MAX_EMAX).contains(&final_exponent) {
-            return Err(format!(
-                "Invalid value '{value}': the exponent is outside what beancount's \
-                 Decimal can build"
-            ));
-        }
-        return Ok(Decimal::ZERO);
-    }
-    let exponent = i64::try_from(exponent.unwrap_or(0)).map_err(|_| not_held())?;
-    let number = exact_decimal(digits, exponent).ok_or_else(not_held)?;
-    Ok(if negative { -number } else { number })
-}
-
-/// `CPython`'s `decimal.MAX_EMAX` on a 64-bit build: the largest exponent a
-/// `Decimal` built from a string may have.
-const PYTHON_MAX_EMAX: i128 = 999_999_999_999_999_999;
-
-/// `CPython`'s `decimal.MIN_ETINY` on a 64-bit build: the smallest.
-const PYTHON_MIN_ETINY: i128 = -1_999_999_999_999_999_997;
-
-/// The value of an exponent written after `e` (an optional sign, then ASCII
-/// digits), or `None` when it is too long to be any exponent Python builds.
-/// Linear in its length: leading zeros are skipped once.
-fn parse_exponent(text: &str) -> Option<i128> {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let digits = &digits[scan_bytes(digits)
-        .position(|b| b != b'0')
-        .unwrap_or(digits.len())..];
-    if digits.len() > 30 {
-        return None;
-    }
-    let n: i128 = if digits.is_empty() {
-        0
-    } else {
-        digits.parse().ok()?
-    };
-    Some(if negative { -n } else { n })
-}
-
-/// The largest coefficient a `rust_decimal::Decimal` holds: 2^96 - 1.
-const DECIMAL_MAX_MANTISSA: i128 = 79_228_162_514_264_337_593_543_950_335;
-
-/// The exact value of `digits` (ASCII digits with at most one `.`, at least
-/// one digit, no sign) times `10^exponent`, or `None` when a
-/// `rust_decimal::Decimal` cannot hold it exactly.
-///
-/// Not fixable locally (deviation 3 on #2925): Python's `Decimal` holds any
-/// such number exactly, while `rust_decimal` holds a 96-bit coefficient (about
-/// 28 to 29 significant digits) at a scale of at most 28. A value outside that
-/// range (`1e100`, `1e-29`) or needing more digits than it holds
-/// (`0.0000000000000000000000000000001`, which beancount holds as 1E-31) is
-/// rejected (E7002) rather than silently rounded. No real tolerance is.
-///
-/// The written scale is kept where it fits, since `display_precision` reads
-/// it: a trailing zero is dropped only while the scale is past 28 or the
-/// coefficient past 96 bits (`79228162514264337593543950335.0` is held). So
-/// `display_precision` reads at most 28 places, where beancount keeps any
-/// number of places, and dropping a trailing zero to fit 96 bits lowers it
-/// (`USD:10000000000000000000000000000.0` reads as 0 places, beancount 1).
-///
-/// Linear in the input's length: the value is untrusted ledger text, read on
-/// every LSP edit, so no step may rescan it per digit.
-fn exact_decimal(digits: &str, exponent: i64) -> Option<Decimal> {
-    let (int_part, frac_part) = match scan_bytes(digits).position(|b| b == b'.') {
-        Some(at) => (&digits[..at], &digits[at + 1..]),
-        None => (digits, ""),
-    };
-    let mut scale = i64::try_from(frac_part.len()).ok()?.checked_sub(exponent)?;
-    // The coefficient's digits, read from the input in place: no copy of it
-    // is built, so no step can grow or shift one digit at a time.
-    let coefficient = || scan_bytes(int_part).chain(scan_bytes(frac_part));
-    let Some(first) = coefficient().position(|b| b != b'0') else {
-        // Zero: keep the written scale, as far as a `Decimal` holds one.
-        return Decimal::try_from_i128_with_scale(0, u32::try_from(scale.clamp(0, 28)).ok()?).ok();
-    };
-    let significant_len = int_part.len() + frac_part.len() - first;
-    // Stops at the nonzero digit at `first` at the latest.
-    let trailing_zeros = coefficient().rev().take_while(|&b| b == b'0').count();
-    // Trailing zeros that must go before the rest can fit: the scale past
-    // 28, and the digits past the 29 a 96-bit coefficient can have.
-    let len = i64::try_from(significant_len).ok()?;
-    let must_pop = scale.saturating_sub(28).max(len - 29).max(0);
-    if must_pop > i64::try_from(trailing_zeros).ok()? {
-        return None;
-    }
-    // At most 29 digits: `must_pop` is at least `len - 29`.
-    let mut kept = significant_len - usize::try_from(must_pop).ok()?;
-    scale -= must_pop;
-    let kept_digits: String = coefficient()
-        .skip(first)
-        .take(kept)
-        .map(char::from)
-        .collect();
-    let mut n: i128 = kept_digits.parse().ok()?;
-    // A 29-digit coefficient can still be past 96 bits: drop one more
-    // trailing zero while there is one and the scale allows it.
-    while n > DECIMAL_MAX_MANTISSA && scale > 0 && kept_digits.as_bytes()[kept - 1] == b'0' {
-        n /= 10;
-        kept -= 1;
-        scale -= 1;
-    }
-    while scale < 0 {
-        n = n.checked_mul(10)?;
-        scale += 1;
-    }
-    if n > DECIMAL_MAX_MANTISSA {
-        return None;
-    }
-    Decimal::try_from_i128_with_scale(n, u32::try_from(scale).ok()?).ok()
-}
-
-/// The bytes of `text`, each counted as scanned in tests.
-///
-/// With [`scan_chars`], the only way the option-number readers
-/// ([`parse_tolerance_map`], [`parse_beancount_decimal`] and their helpers)
-/// read the value: see [`note_scanned`] for why.
-fn scan_bytes(text: &str) -> impl DoubleEndedIterator<Item = u8> + '_ {
-    text.bytes().inspect(|_| note_scanned(1))
-}
-
-/// The characters of `text`, each counted as scanned in tests (see
-/// [`scan_bytes`]).
-fn scan_chars(text: &str) -> impl DoubleEndedIterator<Item = char> + '_ {
-    text.chars().inspect(|_| note_scanned(1))
-}
-
-/// `text` without the [`is_python_space`] characters at either end, as
-/// `str::trim_matches` gives it, scanning through [`scan_chars`].
-fn trim_python_space(text: &str) -> &str {
-    let start: usize = scan_chars(text)
-        .take_while(|&c| is_python_space(c))
-        .map(char::len_utf8)
-        .sum();
-    let rest = &text[start..];
-    let end = rest.len()
-        - scan_chars(rest)
-            .rev()
-            .take_while(|&c| is_python_space(c))
-            .map(char::len_utf8)
-            .sum::<usize>();
-    &rest[..end]
-}
-
-#[cfg(test)]
-thread_local! {
-    /// In tests, the bytes and characters of option values the
-    /// option-number readers have scanned on this thread: how the tests bound
-    /// their work without timing it (#2948).
-    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Count `n` units of an option value scanned, in `SCANNED`.
-///
-/// The contract: every scan of the value in [`parse_tolerance_map`],
-/// [`parse_beancount_decimal`], [`exact_decimal`] and their helpers must
-/// count here, by going through [`scan_bytes`] or [`scan_chars`]. A scan that
-/// does not is invisible to the linearity guard, and so is work that does not
-/// scan at all, such as copying or shifting a buffer: which is why no step
-/// builds a copy of the digits it could grow or shift one at a time.
-#[cfg(test)]
-fn note_scanned(n: usize) {
-    SCANNED.with(|scanned| scanned.set(scanned.get() + n));
-}
-
-/// Outside tests, a scan counts nothing (see the test build's version, which
-/// counts the work for the tests).
-#[cfg(not(test))]
-#[inline]
-const fn note_scanned(_n: usize) {}
-
-/// Whether `c` is whitespace to Python's `str.isspace`, which `str.strip` and
-/// `Decimal(str)` strip: Unicode `White_Space` (what `char::is_whitespace`
-/// tests) plus the separators U+001C to U+001F.
-const fn is_python_space(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}')
-}
-
-/// Whether `text` is one part of a Python decimal string (underscores
-/// already dropped): an optional sign, then ASCII digits, with one `.` allowed
-/// when `fraction` is set, and at least one digit.
-fn is_python_number_part(text: &str, fraction: bool) -> bool {
-    let body = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let mut digits = 0;
-    let mut dot = false;
-    for b in scan_bytes(body) {
-        match b {
-            b'0'..=b'9' => digits += 1,
-            b'.' if fraction && !dot => dot = true,
-            _ => return false,
-        }
-    }
-    digits > 0
+    Ok((currency, places))
 }
 
 /// The full name of an account option given as a leaf under `root`.
@@ -788,21 +418,6 @@ pub struct Options {
     /// Currency for conversion (if specified).
     pub conversion_currency: Option<String>,
 
-    /// Default tolerances per currency (e.g., "USD:0.005" or "*:0.001").
-    pub inferred_tolerance_default: FxHashMap<String, Decimal>,
-
-    /// Tolerance multiplier for balance assertions.
-    pub inferred_tolerance_multiplier: Decimal,
-
-    /// Whether to infer tolerance from cost.
-    pub infer_tolerance_from_cost: bool,
-
-    /// Beancount 3.x `use_precise_interpolation` flag, parsed for compatibility.
-    /// rustledger always interpolates with exact `rust_decimal` arithmetic, so
-    /// this is effectively always-on; the field records the user's declared
-    /// value but does not change booking results (issue #1416).
-    pub use_precise_interpolation: bool,
-
     /// Default booking method.
     pub booking_method: String,
 
@@ -816,7 +431,7 @@ pub struct Options {
     /// Whether to render commas in numbers.
     pub render_commas: bool,
 
-    /// Display precision per currency (e.g., "USD:2" means format USD with 2 decimal places).
+    /// Display precision per currency (e.g., "USD:0.01" means format USD with 2 decimal places).
     /// Format: CURRENCY:PRECISION where PRECISION is the number of decimal places.
     pub display_precision: FxHashMap<String, u32>,
 
@@ -1071,16 +686,21 @@ impl Options {
         )
     }
 
-    /// The padding the ledger's balance views insert: its
-    /// `tolerance_multiplier`, and whether beancount's `pad` plugin runs for
-    /// it ([`Self::builtin_plugins`]). Every balance view takes this, through
-    /// `rustledger_booking::pad_view`.
+    /// Built-in declarations needed to reproduce raw processing on journal reload.
+    #[must_use]
+    pub fn raw_plugins(&self) -> Option<Vec<String>> {
+        (!self.adds_default_plugins()).then(|| {
+            self.declared_builtin_plugins
+                .iter()
+                .map(|plugin| plugin.module().to_owned())
+                .collect()
+        })
+    }
+
+    /// Insert pads only when the ledger enables its padding plugin.
     #[must_use]
     pub fn padding(&self) -> rustledger_booking::Padding {
-        rustledger_booking::Padding::new(
-            self.inferred_tolerance_multiplier,
-            self.builtin_plugins().pads(),
-        )
+        rustledger_booking::Padding::new(self.builtin_plugins().pads())
     }
 
     /// The ledger-wide booking method: the file's `option "booking_method"`
@@ -1129,10 +749,6 @@ impl Options {
             account_current_conversions: None,
             account_unrealized_gains: None,
             conversion_currency: None,
-            inferred_tolerance_default: FxHashMap::default(),
-            inferred_tolerance_multiplier: Decimal::new(5, 1), // 0.5
-            infer_tolerance_from_cost: false,
-            use_precise_interpolation: false,
             booking_method: "STRICT".to_string(),
             use_total_cost_lot_matching: false,
             render_commas: false, // Python beancount default is FALSE
@@ -1275,8 +891,8 @@ impl Options {
                     }
                     "display_precision" => {
                         // Recorded only when accepted, so this parses.
-                        if let Ok((currency, example)) = parse_tolerance_map(value) {
-                            in_file.push((currency, example.scale()));
+                        if let Ok((currency, places)) = parse_display_precision(value) {
+                            in_file.push((currency, places));
                         }
                     }
                     _ => {}
@@ -1616,14 +1232,16 @@ impl Options {
             )
     }
 
-    /// Read a boolean option value as beancount does (see [`BoolVocabulary`]),
-    /// raising the E7011 warning for a word it does not name. Never rejects:
-    /// such a word reads as false, as in beancount.
-    fn read_bool(&mut self, key: &str, value: &str, vocabulary: BoolVocabulary) -> bool {
-        if let Some(read) = vocabulary.read(value) {
-            return read;
+    fn read_bool(&mut self, key: &str, value: &str) -> bool {
+        let truthy = ["1", "true", "yes"];
+        let falsy = ["0", "false", "no"];
+        let lower = value.to_lowercase();
+        if truthy.contains(&lower.as_str()) {
+            return true;
         }
-        let (truthy, falsy) = vocabulary.words();
+        if falsy.contains(&lower.as_str()) {
+            return false;
+        }
         self.warnings.push(OptionWarning {
             code: "E7011",
             message: format!(
@@ -1639,10 +1257,8 @@ impl Options {
         false
     }
 
-    /// Read a `CURRENCY:NUMBER` option value ([`parse_tolerance_map`]),
-    /// rejecting it with E7002 when it is not one.
-    fn read_tolerance_map<'v>(&mut self, key: &str, value: &'v str) -> Option<(&'v str, Decimal)> {
-        match parse_tolerance_map(value) {
+    fn read_display_precision<'v>(&mut self, key: &str, value: &'v str) -> Option<(&'v str, u32)> {
+        match parse_display_precision(value) {
             Ok(parsed) => Some(parsed),
             Err(message) => {
                 self.reject(
@@ -1722,33 +1338,27 @@ impl Options {
                 };
                 *slot = value.to_string();
             }
-            "inferred_tolerance_multiplier" | "tolerance_multiplier" => {
-                // `inferred_tolerance_multiplier` is deprecated: renamed to
-                // `tolerance_multiplier` in Python beancount.
+            // Diagnose malformed legacy input at its source line. Discard its value.
+            "inferred_tolerance_default" => {
+                if self.read_display_precision(key, value).is_none() {
+                    return false;
+                }
+            }
+            "tolerance_multiplier" | "inferred_tolerance_multiplier" => {
                 self.warn_if_deprecated(key, value);
-                // beancount's converter is `D()`: an empty value is 0, and
-                // commas and exponents are accepted (#2925). Downstream, a
-                // multiplier of 0 is a tolerance of 0, which `0` always gave.
-                let d = match parse_beancount_decimal(value) {
-                    Ok(d) => d,
-                    Err(message) => {
-                        return self.reject(
-                            "E7002",
-                            key,
-                            value,
-                            format!("Error for option \"{key}\": {message}"),
-                        );
-                    }
-                };
-                self.inferred_tolerance_multiplier = d;
+                if !value.trim().is_empty()
+                    && value.trim().parse::<rustledger_core::Number>().is_err()
+                {
+                    self.reject(
+                        "E7002",
+                        key,
+                        value,
+                        format!("Invalid value for {key}, expected a number"),
+                    );
+                    return false;
+                }
             }
-            "infer_tolerance_from_cost" => {
-                // beancount reads this one through `grammar.option`'s bool
-                // branch, not the converter the other booleans have, so `on`
-                // is true here and `yes` is not (#2925).
-                self.infer_tolerance_from_cost =
-                    self.read_bool(key, value, BoolVocabulary::Grammar);
-            }
+            "infer_tolerance_from_cost" | "use_precise_interpolation" => {}
             "booking_method" => {
                 // beancount's converter is `data.Booking[value]`, the exact
                 // enum name, so `fifo` is rejected there and here.
@@ -1789,45 +1399,24 @@ impl Options {
             }
             "use_total_cost_lot_matching" => {
                 // beancount#1055 declares it with `options_validate_boolean`.
-                self.use_total_cost_lot_matching =
-                    self.read_bool(key, value, BoolVocabulary::Converter);
+                self.use_total_cost_lot_matching = self.read_bool(key, value);
             }
             "render_commas" => {
                 // beancount's `options_validate_boolean` converter (#2925).
-                self.render_commas = self.read_bool(key, value, BoolVocabulary::Converter);
+                self.render_commas = self.read_bool(key, value);
             }
             "display_precision" => {
-                // "CURRENCY:EXAMPLE", where EXAMPLE's decimal places are the
-                // precision: "CHF:0.01" is 2 places for CHF. Read by the
-                // parser `inferred_tolerance_default` uses, as beancount reads
-                // both with one converter.
-                let Some((curr, example)) = self.read_tolerance_map(key, value) else {
+                let Some((curr, places)) = self.read_display_precision(key, value) else {
                     return false;
                 };
-                self.display_precision
-                    .insert(curr.to_string(), example.scale());
+                self.display_precision.insert(curr.to_owned(), places);
             }
             "filename" => self.filename = Some(value.to_string()),
             "conversion_currency" => self.conversion_currency = Some(value.to_string()),
-            "inferred_tolerance_default" => {
-                // "CURRENCY:TOLERANCE" or "*:TOLERANCE".
-                let Some((curr, tol)) = self.read_tolerance_map(key, value) else {
-                    return false;
-                };
-                self.inferred_tolerance_default
-                    .insert(curr.to_string(), tol);
-            }
-            "use_precise_interpolation" => {
-                // Accepted for beancount 3.x compatibility. rustledger already
-                // interpolates with exact decimals, so this is a no-op on
-                // results — recorded only to reflect the user's declaration.
-                self.use_precise_interpolation =
-                    self.read_bool(key, value, BoolVocabulary::Converter);
-            }
             "allow_pipe_separator" => {
                 // This option is deprecated in Python beancount
                 self.warn_if_deprecated(key, value);
-                self.allow_pipe_separator = self.read_bool(key, value, BoolVocabulary::Converter);
+                self.allow_pipe_separator = self.read_bool(key, value);
             }
             "allow_deprecated_none_for_tags_and_links" => {
                 // Deprecated in beancount, which reports it (DeprecatedError)
@@ -1838,14 +1427,14 @@ impl Options {
                 // `insert_pythonpath`, with an unrecognized word reported.
                 // It used to be an unknown option (E7001).
                 self.warn_if_deprecated(key, value);
-                self.read_bool(key, value, BoolVocabulary::Converter);
+                self.read_bool(key, value);
                 self.custom.insert(key.to_string(), value.to_string());
             }
             "insert_pythonpath" => {
                 // A boolean with the converter in beancount. rledger records
                 // the value as written (it has no field), but reports an
                 // unrecognized word as the other booleans do.
-                self.read_bool(key, value, BoolVocabulary::Converter);
+                self.read_bool(key, value);
                 self.custom.insert(key.to_string(), value.to_string());
             }
             "long_string_maxlines" => {
@@ -1907,24 +1496,10 @@ impl Options {
         }
     }
 
-    /// The options a plugin is given: the ledger's operating currencies,
-    /// title, account roots and tolerance options.
-    ///
-    /// The one place every host that runs plugins over a loaded ledger
-    /// builds them from, so a new field cannot reach one surface and not
-    /// another: a plugin given defaults misjudges a ledger that renames its
-    /// roots (#1964) or sets its tolerances (#2653), silently.
+    /// Only exact comparisons are available to plugins.
     #[cfg(feature = "plugins")]
     #[must_use]
     pub fn plugin_options(&self) -> rustledger_plugin::PluginOptions {
-        // Sorted, so a plugin sees the same input on every run: the map's
-        // order is not stable.
-        let mut inferred_tolerance_default: Vec<(String, String)> = self
-            .inferred_tolerance_default
-            .iter()
-            .map(|(currency, number)| (currency.clone(), number.to_string()))
-            .collect();
-        inferred_tolerance_default.sort();
         rustledger_plugin::PluginOptions {
             operating_currencies: self.operating_currency.clone(),
             title: self.title.clone(),
@@ -1935,9 +1510,6 @@ impl Options {
                 income: self.name_income.clone(),
                 expenses: self.name_expenses.clone(),
             },
-            inferred_tolerance_default,
-            tolerance_multiplier: self.inferred_tolerance_multiplier.to_string(),
-            infer_tolerance_from_cost: self.infer_tolerance_from_cost,
             use_total_cost_lot_matching: self.use_total_cost_lot_matching,
             // As booking resolves it, over the loader's default method.
             booking_method: Some(
@@ -2055,7 +1627,6 @@ mod tests {
         }
     }
     use super::*;
-    use std::str::FromStr;
 
     /// Every known option has a value kind, so `doctor list-options`, which
     /// prints the loader's list, can never print one without a type.
@@ -2110,7 +1681,6 @@ mod tests {
         let opts = Options::new();
         assert_eq!(opts.name_assets, "Assets");
         assert_eq!(opts.booking_method, "STRICT");
-        assert!(!opts.infer_tolerance_from_cost);
     }
 
     #[test]
@@ -2157,7 +1727,6 @@ mod tests {
             "should not warn on a known option: {:?}",
             opts.warnings
         );
-        assert!(opts.use_precise_interpolation);
     }
 
     /// The experimental `use_total_cost_lot_matching` (beancount#1055,
@@ -2202,12 +1771,6 @@ mod tests {
     }
 
     /// An option set in an INCLUDED file does not govern the ledger.
-    ///
-    /// The value-changing cases are the point. `booking_method` decides which
-    /// lot a sale consumes and `inferred_tolerance_default` decides what
-    /// counts as balanced, so a sub-ledger setting either used to change
-    /// results for every other entity in the tree, including the master's own
-    /// transactions (#2151).
     #[test]
     fn included_files_do_not_govern_scoped_options() {
         let mut opts = Options::new();
@@ -2264,7 +1827,7 @@ mod tests {
         assert!(
             opts.warnings
                 .iter()
-                .any(|w| w.code == "E7004" && w.message.contains("Renamed")),
+                .any(|w| w.code == "E7004" && w.message.contains("Obsolete")),
             "the message must come from the shared table, not an empty default",
         );
     }
@@ -2295,10 +1858,6 @@ mod tests {
             ("account_current_earnings", "bad leaf", &["E7002"]),
             ("account_current_conversions", "bad leaf", &["E7002"]),
             ("account_unrealized_gains", "bad leaf", &["E7002"]),
-            ("inferred_tolerance_default", "USD:-0.01", &["E7002"]),
-            ("tolerance_multiplier", "abc", &["E7002"]),
-            // Deprecated as well as invalid: both, as bean-check prints both.
-            ("inferred_tolerance_multiplier", "abc", &["E7004", "E7002"]),
             ("booking_method", "fifo", &["E7002"]),
             ("plugin_processing_mode", "weird", &["E7002"]),
         ];
@@ -2666,57 +2225,22 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_tolerance_value() {
+    fn old_precision_options_cannot_change_arithmetic() {
         let mut opts = Options::new();
-        opts.set("inferred_tolerance_multiplier", "not_a_number");
-
-        // E7004 (deprecated name) + E7002 (invalid value)
-        assert_eq!(opts.warnings.len(), 2);
-        assert_eq!(opts.warnings[0].code, "E7004");
-        assert!(opts.warnings[0].message.contains("Renamed"));
-        assert_eq!(opts.warnings[1].code, "E7002");
-        assert!(
-            opts.warnings[1]
-                .message
-                .contains("expected a decimal number")
-        );
-    }
-
-    #[test]
-    fn test_tolerance_multiplier_new_name() {
-        let mut opts = Options::new();
-        opts.set("tolerance_multiplier", "1.5");
-
+        opts.set("tolerance_multiplier", "0.5");
+        opts.set("inferred_tolerance_default", "USD:0.01");
+        opts.set("use_precise_interpolation", "FALSE");
+        opts.set("infer_tolerance_from_cost", "TRUE");
         assert!(opts.warnings.is_empty());
-        assert_eq!(opts.inferred_tolerance_multiplier, Decimal::new(15, 1));
-    }
-
-    #[test]
-    fn test_inferred_tolerance_multiplier_deprecated() {
-        let mut opts = Options::new();
-        opts.set("inferred_tolerance_multiplier", "1.01");
-
-        assert_eq!(opts.warnings.len(), 1);
-        assert_eq!(opts.warnings[0].code, "E7004");
-        assert!(
-            opts.warnings[0]
-                .message
-                .contains("Renamed to 'tolerance_multiplier'")
-        );
-        assert_eq!(
-            opts.inferred_tolerance_multiplier,
-            Decimal::from_str("1.01").unwrap()
-        );
+        assert!(opts.display_precision.is_empty());
     }
 
     /// The value of a boolean option as `Options` holds it.
     fn bool_option(opts: &Options, key: &str) -> bool {
         match key {
             "render_commas" => opts.render_commas,
-            "use_precise_interpolation" => opts.use_precise_interpolation,
             "use_total_cost_lot_matching" => opts.use_total_cost_lot_matching,
             "allow_pipe_separator" => opts.allow_pipe_separator,
-            "infer_tolerance_from_cost" => opts.infer_tolerance_from_cost,
             other => panic!("not a boolean option: {other}"),
         }
     }
@@ -2728,7 +2252,6 @@ mod tests {
     fn test_set_converter_boolean_options_read_like_beancount() {
         for key in [
             "render_commas",
-            "use_precise_interpolation",
             "use_total_cost_lot_matching",
             "allow_pipe_separator",
         ] {
@@ -2759,37 +2282,13 @@ mod tests {
         }
     }
 
-    /// `infer_tolerance_from_cost` has no converter in beancount, so
-    /// `grammar.option`'s bool branch reads it: `true` and `on`
-    /// case-insensitively, or `1`. So `on` is true and `yes` is not (#2925).
-    #[test]
-    fn test_set_infer_tolerance_from_cost_reads_like_grammar_option() {
-        for (value, expected, warns) in [
-            ("TRUE", true, false),
-            ("1", true, false),
-            ("on", true, false),
-            ("ON", true, false),
-            ("FALSE", false, false),
-            ("0", false, false),
-            ("off", false, false),
-            ("yes", false, true),
-        ] {
-            let mut opts = Options::new();
-            opts.set("infer_tolerance_from_cost", value);
-            assert_eq!(opts.infer_tolerance_from_cost, expected, "{value:?}");
-            let codes: Vec<&str> = opts.warnings.iter().map(|w| w.code).collect();
-            let expected_codes: &[&str] = if warns { &["E7011"] } else { &[] };
-            assert_eq!(codes, expected_codes, "{value:?}");
-        }
-    }
-
     /// An unrecognized boolean word reads as false, as in beancount, and is
     /// the E7011 WARNING, not an error, so `check` passes as bean-check does
     /// (a decision on #2925). The word is still applied: a later `bogus`
     /// turns an earlier `TRUE` off, as it does in beancount.
     #[test]
     fn test_set_unrecognized_boolean_word_is_false_with_a_warning() {
-        for key in ["render_commas", "infer_tolerance_from_cost"] {
+        for key in ["render_commas", "use_total_cost_lot_matching"] {
             let mut opts = Options::new();
             opts.set(key, "TRUE");
             opts.set(key, "bogus");
@@ -3206,433 +2705,32 @@ mod tests {
         }
     }
 
-    /// Both tolerance-map options split on the LAST colon followed by a
-    /// number, as beancount's `(.*):([\d\.]+)` does, so `A:B:0.01` is currency
-    /// `A:B` (#2925). It used to be rejected.
     #[test]
-    fn test_parse_tolerance_map_splits_on_last_colon_before_number() {
-        let mut opts = Options::new();
-        opts.set("inferred_tolerance_default", "A:B:0.01");
-        opts.set("display_precision", "A:B:0.001");
-        assert!(opts.warnings.is_empty(), "{:?}", opts.warnings);
+    fn display_places_do_not_depend_on_the_size_of_the_example() {
+        assert_eq!(parse_display_precision("A:B:.500 \t"), Ok(("A:B", 3)));
+        assert_eq!(parse_display_precision("EUR:1."), Ok(("EUR", 0)));
         assert_eq!(
-            opts.inferred_tolerance_default.get("A:B"),
-            Some(&rust_decimal_macros::dec!(0.01))
+            parse_display_precision("EUR:792281625142643375935439503351.00"),
+            Ok(("EUR", 2))
         );
-        assert_eq!(opts.display_precision.get("A:B"), Some(&3));
-
-        // The number is digits and dots, so a leading dot is one.
         assert_eq!(
-            parse_tolerance_map("USD:.5"),
-            Ok(("USD", rust_decimal_macros::dec!(0.5)))
+            parse_display_precision("BTC:0.00000000000000000000000000001"),
+            Ok(("BTC", 29))
         );
-        // The last colon followed by a number, not merely the last colon.
-        assert_eq!(
-            parse_tolerance_map("X:1y:2"),
-            Ok(("X:1y", rust_decimal_macros::dec!(2)))
-        );
-    }
-
-    /// A sign is not part of beancount's number, so a negative tolerance or
-    /// precision is rejected with E7002 and not applied (#2925). It used to
-    /// be accepted.
-    #[test]
-    fn test_parse_tolerance_map_rejects_sign() {
-        for key in ["inferred_tolerance_default", "display_precision"] {
-            for value in ["USD:-0.01", "USD:+0.01", "USD", "USD:", "USD:1.2.3"] {
-                let mut opts = Options::new();
-                opts.set(key, value);
-                let codes: Vec<&str> = opts.warnings.iter().map(|w| w.code).collect();
-                assert_eq!(codes, ["E7002"], "{key} = {value:?}");
-                assert!(opts.inferred_tolerance_default.is_empty());
-                assert!(opts.display_precision.is_empty());
-            }
-        }
-    }
-
-    /// Deliberate deviation: beancount reads `USD:0.01abc` as 0.01 USD
-    /// because its `re.match` ignores what follows the number. rledger keeps
-    /// rejecting it with E7002 (a decision on #2925).
-    #[test]
-    fn test_parse_tolerance_map_trailing_text_is_rejected() {
-        for key in ["inferred_tolerance_default", "display_precision"] {
-            let mut opts = Options::new();
-            opts.set(key, "USD:0.01abc");
-            let codes: Vec<&str> = opts.warnings.iter().map(|w| w.code).collect();
-            assert_eq!(codes, ["E7002"], "{key}");
-            assert!(
-                opts.warnings[0].message.contains("'abc'"),
-                "names the stray text: {}",
-                opts.warnings[0].message
-            );
-            assert!(opts.inferred_tolerance_default.is_empty());
-            assert!(opts.display_precision.is_empty());
-        }
-    }
-
-    /// The same deviation covers an exponent: beancount reads `USD:1e-2` as
-    /// 1 (the `e-2` is ignored), rledger rejects it.
-    #[test]
-    fn test_parse_tolerance_map_exponent_is_rejected() {
-        let err = parse_tolerance_map("USD:1e-2").expect_err("trailing exponent");
-        assert!(err.contains("'e-2'"), "{err}");
-    }
-
-    /// beancount's `(.*)` does not cross a newline, so the colon must be on
-    /// the first line: `"A\nB:0.5"` is invalid there and here.
-    #[test]
-    fn test_parse_tolerance_map_colon_after_newline_is_rejected() {
-        assert!(parse_tolerance_map("A\nB:0.5").is_err());
-        let mut opts = Options::new();
-        opts.set("inferred_tolerance_default", "A\nB:0.5");
-        let codes: Vec<&str> = opts.warnings.iter().map(|w| w.code).collect();
-        assert_eq!(codes, ["E7002"]);
-    }
-
-    /// Not fixable locally (deviation 3): a number `rust_decimal` cannot hold
-    /// exactly, and a non-ASCII digit Python's `\d` would match, are rejected
-    /// rather than rounded. beancount holds `0.000...01` (31 places) as 1E-31.
-    #[test]
-    fn test_parse_tolerance_map_unrepresentable_number_is_rejected() {
-        for value in [
-            "USD:123456789012345678901234567890",
-            "USD:0.0000000000000000000000000000001",
-            "USD:\u{661}",
+        for bad in [
+            "USD:",
+            "USD:.",
+            "USD:..",
+            "USD:1.2.3",
+            "USD:1e2",
+            "USD:-1",
+            "USD:+1",
+            "USD: 1",
+            "USD:1x",
+            ":1",
         ] {
-            assert!(parse_tolerance_map(value).is_err(), "{value:?}");
-            let mut opts = Options::new();
-            opts.set("display_precision", value);
-            let codes: Vec<&str> = opts.warnings.iter().map(|w| w.code).collect();
-            assert_eq!(codes, ["E7002"], "{value:?}");
+            assert!(parse_display_precision(bad).is_err(), "{bad}");
         }
-        // The written scale is kept where it fits: display_precision reads it.
-        assert_eq!(
-            parse_tolerance_map("USD:0.010").map(|(_, d)| d.scale()),
-            Ok(3)
-        );
-    }
-
-    /// Trailing whitespace after the number is ignored, as beancount ignores
-    /// everything after it; deviation 2 is about other text only.
-    #[test]
-    fn test_parse_tolerance_map_trailing_whitespace_is_accepted() {
-        for value in ["USD:0.5 ", "USD:0.5\n", "USD:0.5\t", "USD:0.5 \r\n"] {
-            assert_eq!(
-                parse_tolerance_map(value),
-                Ok(("USD", rust_decimal_macros::dec!(0.5))),
-                "{value:?}"
-            );
-        }
-        for value in ["USD:0.5 x", "USD:0.5\nx"] {
-            assert!(parse_tolerance_map(value).is_err(), "{value:?}");
-        }
-    }
-
-    /// `tolerance_multiplier` is read by beancount's `D()` (#2925): empty is
-    /// 0, commas, spaces and every `_` are stripped, and a sign and an exponent
-    /// are accepted.
-    #[test]
-    fn test_parse_beancount_decimal_matches_d() {
-        use rust_decimal_macros::dec;
-        for (value, expected) in [
-            ("", dec!(0)),
-            ("0", dec!(0)),
-            ("0.5", dec!(0.5)),
-            ("1,000", dec!(1000)),
-            ("1,000.25", dec!(1000.25)),
-            (" 0.5 ", dec!(0.5)),
-            ("1e-3", dec!(0.001)),
-            ("1E2", dec!(100)),
-            ("2.5e+1", dec!(25)),
-            ("-0.5", dec!(-0.5)),
-            ("+0.5", dec!(0.5)),
-            (".5", dec!(0.5)),
-            ("5.", dec!(5)),
-            ("1_000", dec!(1000)),
-            // CPython's `Decimal` drops every `_`, wherever it sits.
-            ("1__0", dec!(10)),
-            ("1_", dec!(1)),
-            ("_1", dec!(1)),
-            ("1._5", dec!(1.5)),
-            ("._5", dec!(0.5)),
-            ("1e_1", dec!(10)),
-            ("1_e1", dec!(10)),
-            // A zero significand is zero at any exponent.
-            ("0e100", dec!(0)),
-            ("0E-50", dec!(0)),
-            ("-0e5", dec!(0)),
-        ] {
-            assert_eq!(parse_beancount_decimal(value), Ok(expected), "{value:?}");
-        }
-        for value in [
-            "abc", "0.5abc", ",", "  ", "_", "__", "1e", "e3", ".", "1.2.3",
-        ] {
-            assert!(parse_beancount_decimal(value).is_err(), "{value:?}");
-        }
-    }
-
-    /// Not fixable locally (deviation 3 on #2925): a value `rust_decimal`
-    /// cannot hold exactly, which Python's `Decimal` holds, is rejected rather
-    /// than rounded, and so are non-ASCII digits, which Python reads.
-    #[test]
-    fn test_parse_beancount_decimal_unrepresentable_is_rejected() {
-        for value in [
-            "1e100",
-            "1e-29",
-            "123456789012345678901234567890",
-            "0.0000000000000000000000000000001",
-            "\u{661}",
-            "\u{ff11}",
-        ] {
-            assert!(parse_beancount_decimal(value).is_err(), "{value:?}");
-            let mut opts = Options::new();
-            opts.set("tolerance_multiplier", value);
-            let codes: Vec<&str> = opts.warnings.iter().map(|w| w.code).collect();
-            assert_eq!(codes, ["E7002"], "{value:?}");
-        }
-    }
-
-    /// The range is checked on the value, not the exponent: these are in
-    /// range however they are written.
-    #[test]
-    fn test_parse_beancount_decimal_in_range_by_value() {
-        use rust_decimal_macros::dec;
-        for (value, expected) in [
-            ("10e-29", dec!(0.0000000000000000000000000001)),
-            ("0.1e29", dec!(10000000000000000000000000000)),
-            (
-                "10000000000000000000000000000",
-                dec!(10000000000000000000000000000),
-            ),
-            ("1e-28", dec!(0.0000000000000000000000000001)),
-            ("-2.5e1", dec!(-25)),
-        ] {
-            assert_eq!(parse_beancount_decimal(value), Ok(expected), "{value:?}");
-        }
-    }
-
-    /// A value whose coefficient is past 96 bits only because of trailing
-    /// zeros is held, by dropping them: bean-check and main accept these.
-    #[test]
-    fn test_exact_decimal_drops_trailing_zeros_past_96_bits() {
-        use rust_decimal_macros::dec;
-        for (value, expected) in [
-            (
-                "1000000000000000000000000000.00",
-                dec!(1000000000000000000000000000),
-            ),
-            (
-                "10000000000000000000000000000.0",
-                dec!(10000000000000000000000000000),
-            ),
-            ("79228162514264337593543950335.0", Decimal::MAX),
-            // 29 digits, so `must_pop` drops nothing: only the 96-bit loop
-            // brings these under 2^96 - 1.
-            (
-                "8000000000000000000000000000.0",
-                dec!(8000000000000000000000000000),
-            ),
-            (
-                "9999999999999999999999999999.0",
-                dec!(9999999999999999999999999999),
-            ),
-            (
-                "7922816251426433759354395034.0",
-                dec!(7922816251426433759354395034),
-            ),
-        ] {
-            assert_eq!(parse_beancount_decimal(value), Ok(expected), "{value}");
-            assert_eq!(
-                parse_tolerance_map(&format!("USD:{value}")),
-                Ok(("USD", expected)),
-                "{value}"
-            );
-        }
-        // The same 29-digit coefficient, reached through an exponent.
-        assert_eq!(
-            parse_beancount_decimal("80000000000000000000000000000e-1"),
-            Ok(dec!(8000000000000000000000000000))
-        );
-        // Past 96 bits with no trailing zero to drop: not held.
-        assert!(parse_beancount_decimal("79228162514264337593543950336").is_err());
-    }
-
-    /// The option-number readers are linear in the value's length: the value
-    /// is untrusted ledger text, and the LSP reads it on every edit. A version
-    /// of `exact_decimal` that rescanned the leading zeros per trailing zero
-    /// took 30 s on 160,000 zeros a side.
-    ///
-    /// Counts the bytes and characters scanned rather than timing the calls,
-    /// so a loaded machine cannot fail it (#2948). It sees only the scans that
-    /// go through `scan_bytes` / `scan_chars` (see `note_scanned`): there,
-    /// a quadratic scan of these inputs counts millions, where each call may
-    /// count at most `MAX_SCANS_PER_BYTE` per input byte.
-    #[test]
-    fn test_exact_decimal_linear_digit_scans_on_long_input() {
-        use rust_decimal_macros::dec;
-
-        /// The most scans per input byte a call may make. The calls below
-        /// measure between 2.0 and 7.0 per byte (the highest is the long
-        /// multiplier, which is cleaned, filtered and checked before
-        /// `exact_decimal` reads it), so one more linear pass still fits,
-        /// where a quadratic scan of these 4,000-zero inputs makes thousands.
-        const MAX_SCANS_PER_BYTE: usize = 10;
-
-        /// The value `read` returns for `input`, checked to scan it linearly.
-        fn assert_linear<'a, T>(input: &'a str, read: impl FnOnce(&'a str) -> T) -> T {
-            SCANNED.with(|scanned| scanned.set(0));
-            let result = read(input);
-            let scanned = SCANNED.with(std::cell::Cell::get);
-            // Every call reads its whole input once, so a count under that
-            // means every hook was dropped (not that one was).
-            assert!(
-                (input.len()..=MAX_SCANS_PER_BYTE * input.len()).contains(&scanned),
-                "scanned {scanned} times for a {}-byte input",
-                input.len()
-            );
-            result
-        }
-
-        let zeros = "0".repeat(4_000);
-        let value = format!("USD:{zeros}1{zeros}");
-        assert!(assert_linear(&value, parse_tolerance_map).is_err());
-        let multiplier = format!("{zeros}1{zeros}");
-        assert!(assert_linear(&multiplier, parse_beancount_decimal).is_err());
-        let fraction = format!("USD:0.{zeros}");
-        assert_eq!(
-            assert_linear(&fraction, parse_tolerance_map).map(|(_, d)| d.scale()),
-            Ok(28)
-        );
-        // Trailing whitespace after the number, trimmed.
-        let spaced = format!("USD:1{}", "\t".repeat(8_000));
-        assert_eq!(
-            assert_linear(&spaced, parse_tolerance_map).map(|(_, d)| d),
-            Ok(dec!(1))
-        );
-        // A long exponent: its leading zeros are skipped.
-        let exponent = format!("1e-{zeros}1");
-        assert_eq!(
-            assert_linear(&exponent, parse_beancount_decimal),
-            Ok(dec!(0.1))
-        );
-        // Separators and surrounding whitespace, dropped before the number
-        // is read.
-        let separated = format!("\t{}1\t", "_0,".repeat(4_000));
-        assert_eq!(
-            assert_linear(&separated, parse_beancount_decimal),
-            Ok(dec!(1))
-        );
-        // Many colons none of which a number follows: the search for the
-        // last `CURRENCY:` colon passes each of them, and must not rescan
-        // the line at any one of them.
-        let colons = format!("USD:1{}", ":a".repeat(4_000));
-        assert!(assert_linear(&colons, parse_tolerance_map).is_err());
-    }
-
-    /// A zero is 0 at any exponent Python's `Decimal` can build, and an error
-    /// past that, as bean-check reports `0e99999999999999999999`.
-    #[test]
-    fn test_parse_beancount_decimal_zero_exponent_bounds() {
-        for value in [
-            "0e999999999999999999",
-            "0e-1000000000000000000",
-            "0.00e100",
-            "0e-1999999999999999997",
-        ] {
-            assert_eq!(parse_beancount_decimal(value), Ok(Decimal::ZERO), "{value}");
-        }
-        for value in [
-            "0e1000000000000000000",
-            "0e99999999999999999999",
-            "0e-1999999999999999998",
-        ] {
-            assert!(parse_beancount_decimal(value).is_err(), "{value}");
-        }
-    }
-
-    /// Whitespace is Python's `str.isspace`, not only ASCII: `Decimal(str)`
-    /// strips it, and a tolerance map ignores it after the number.
-    #[test]
-    fn test_parse_beancount_decimal_strips_python_whitespace() {
-        use rust_decimal_macros::dec;
-        for value in ["\u{c}0.5\u{a0}", "\u{1c}0.5\u{1f}", "\t0.5\n", "1 000"] {
-            let expected = if value == "1 000" {
-                dec!(1000)
-            } else {
-                dec!(0.5)
-            };
-            assert_eq!(parse_beancount_decimal(value), Ok(expected), "{value:?}");
-        }
-        for value in ["USD:0.5\u{a0}", "USD:0.5\u{1c}", "USD:0.5\u{3000}"] {
-            assert_eq!(
-                parse_tolerance_map(value),
-                Ok(("USD", dec!(0.5))),
-                "{value:?}"
-            );
-        }
-        // Whitespace is stripped before `_` is dropped, as in CPython, so
-        // whitespace next to an `_` stays inside and is invalid (bean-check
-        // exit 1 on each).
-        for value in ["_\t1", "1\t_", "1\u{3000}_"] {
-            assert!(parse_beancount_decimal(value).is_err(), "{value:?}");
-        }
-        // `D()` drops the ASCII space first, so `"_ 1"` is `"_1"`, which is 1
-        // (bean-check exit 0).
-        assert_eq!(parse_beancount_decimal("_ 1"), Ok(dec!(1)));
-    }
-
-    /// An empty `tolerance_multiplier` is 0, as beancount's `D("")` is, with
-    /// no diagnostic. It used to be an E7002 error.
-    #[test]
-    fn test_set_tolerance_multiplier_empty_is_zero() {
-        let mut opts = Options::new();
-        opts.set("tolerance_multiplier", "");
-        assert!(opts.warnings.is_empty(), "{:?}", opts.warnings);
-        assert_eq!(opts.inferred_tolerance_multiplier, Decimal::ZERO);
-
-        opts.set("tolerance_multiplier", "1,5");
-        assert_eq!(opts.inferred_tolerance_multiplier, Decimal::from(15));
-    }
-
-    /// Not fixable locally: Python's `Decimal` reads `NaN` and `Infinity`,
-    /// which `rust_decimal` cannot hold, so rledger rejects them with E7002
-    /// and keeps the earlier value.
-    #[test]
-    fn test_set_tolerance_multiplier_non_finite_is_rejected() {
-        for value in ["NaN", "-Infinity", "inf", "sNaN"] {
-            let mut opts = Options::new();
-            opts.set("tolerance_multiplier", value);
-            let codes: Vec<&str> = opts.warnings.iter().map(|w| w.code).collect();
-            assert_eq!(codes, ["E7002"], "{value}");
-            assert_eq!(opts.inferred_tolerance_multiplier, Decimal::new(5, 1));
-        }
-    }
-
-    #[test]
-    fn test_inferred_tolerance_default() {
-        let mut opts = Options::new();
-        opts.set("inferred_tolerance_default", "USD:0.005");
-
-        assert!(opts.warnings.is_empty());
-        assert_eq!(
-            opts.inferred_tolerance_default.get("USD"),
-            Some(&rust_decimal_macros::dec!(0.005))
-        );
-
-        // Test wildcard
-        let mut opts2 = Options::new();
-        opts2.set("inferred_tolerance_default", "*:0.01");
-        assert!(opts2.warnings.is_empty());
-        assert_eq!(
-            opts2.inferred_tolerance_default.get("*"),
-            Some(&rust_decimal_macros::dec!(0.01))
-        );
-
-        // Test invalid format
-        let mut opts3 = Options::new();
-        opts3.set("inferred_tolerance_default", "INVALID");
-        assert_eq!(opts3.warnings.len(), 1);
-        assert_eq!(opts3.warnings[0].code, "E7002");
     }
 
     #[test]
@@ -3954,25 +3052,13 @@ mod tests {
     #[test]
     fn test_set_invalid_numeric_option_keeps_earlier_value() {
         let mut opts = Options::new();
-        opts.set("tolerance_multiplier", "0.6");
-        opts.set("tolerance_multiplier", "abc");
         opts.set("long_string_maxlines", "10");
         opts.set("long_string_maxlines", "ten");
-        opts.set("inferred_tolerance_default", "USD:0.01");
-        opts.set("inferred_tolerance_default", "USD:abc");
         opts.set("display_precision", "USD:0.01");
         opts.set("display_precision", "USD:abc");
         let codes: Vec<&str> = opts.warnings.iter().map(|w| w.code).collect();
-        assert_eq!(codes, ["E7002", "E7003", "E7002", "E7002"]);
-        assert_eq!(
-            opts.inferred_tolerance_multiplier,
-            rust_decimal_macros::dec!(0.6)
-        );
+        assert_eq!(codes, ["E7003", "E7002"]);
         assert_eq!(opts.long_string_maxlines, 10);
-        assert_eq!(
-            opts.inferred_tolerance_default.get("USD"),
-            Some(&rust_decimal_macros::dec!(0.01))
-        );
         assert_eq!(opts.display_precision.get("USD"), Some(&2));
     }
 

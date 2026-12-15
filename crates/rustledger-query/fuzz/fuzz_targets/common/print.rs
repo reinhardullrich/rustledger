@@ -289,11 +289,7 @@ fn print_literal(literal: &Literal, out: &mut String) {
             let q = s.quote().unwrap_or(QuoteStyle::Double).char();
             out.push_str(&format!("{q}{}{q}", s.value()));
         }
-        // A decimal with no fractional digits reads back as an integer
-        // unless written with its point (`5.`).
-        Literal::Number(n) if n.scale() == 0 => out.push_str(&format!("{n}.")),
         Literal::Number(n) => out.push_str(&n.to_string()),
-        Literal::Integer(n) => out.push_str(&n.to_string()),
         Literal::Date(d) => out.push_str(&d.to_string()),
         Literal::Boolean(true) => out.push_str("TRUE"),
         Literal::Boolean(false) => out.push_str("FALSE"),

@@ -105,8 +105,8 @@ fn a_trailing_star_component_merges_like_a_leading_one() {
         let cost = sale.cost.as_deref().expect("booked cost");
         assert!(cost.merge, "{spec}: booked as a merge");
         assert_eq!(
-            cost.number.and_then(|n| n.per_unit()),
-            Some(rustledger_core::Decimal::new(11000, 2)),
+            cost.number.clone().and_then(|n| n.per_unit()),
+            Some(rustledger_core::Number::new(11000, 2)),
             "{spec}: sold from the merged pool at 110",
         );
     }

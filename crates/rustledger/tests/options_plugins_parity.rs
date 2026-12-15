@@ -12,16 +12,9 @@
 //! The shared cases in beancount-options' `tests/cases/expiry/` and
 //! `tests/cases/assignment/` (each ledger with a `.expected` file of
 //! `line: message`) are run too, from the checkout named by
-//! `BEANCOUNT_OPTIONS_DIR`, so a rule change lands on both sides. Two
-//! assignment results differ by design and are checked natively only:
-//! amounts past `Decimal`'s range (native reports the assignment as not
-//! checked, Python checks it; `check_option_assignment_overflow_is_reported`
-//! below), and a config string (a warning natively, an error in beancount,
-//! which has no warning severity;
-//! `test_option_assignment_config_is_ignored_with_a_warning` in
-//! `rustledger-plugin/tests/native_plugins_test.rs`). A third is checked
-//! natively only until beancount-options mirrors the fix
-//! (rustledger/beancount-options#6): a second option of
+//! `BEANCOUNT_OPTIONS_DIR`, so a rule change lands on both sides.
+//! A config string is a warning natively and an error in beancount.
+//! The native plugin also checks an assignment with a second option of
 //! the assigned root and right traded in the assignment entry
 //! (`check_option_assignment_same_root_trade_is_flagged`, #2746).
 //!
@@ -256,13 +249,9 @@ fn check_option_assignment_end_to_end() {
     );
 }
 
-/// Products past `Decimal`'s range neither panic nor pass silently: the
-/// share count still runs, and an assignment whose basis cannot be
-/// computed is reported as not checked (#2661 review). Native only:
-/// Python's `Decimal` holds these numbers, so beancount-options checks
-/// the basis instead (a documented difference).
+/// Both share count and basis must be checked beyond the compact range.
 #[test]
-fn check_option_assignment_overflow_is_reported() {
+fn check_option_assignment_wide_basis_is_checked() {
     let rledger = common::rledger_binary();
     let path = fixture("assignment-overflow.beancount");
     let (ok, text) = run(&rledger, &["check"], &path);
@@ -272,7 +261,7 @@ fn check_option_assignment_overflow_is_reported() {
         errors(&text, &[&path]),
         [
             "12: AAPL261016P99999999 assignment: 1000000000000000000000000 contract(s) but 1 AAPL; expected 100000000000000000000000000",
-            "19: MSFT261016P99999999 assignment not checked: amounts exceed the supported decimal range",
+            "19: MSFT261016P99999999 assignment: MSFT basis 100000000000000000000000000.00 USD, expected 9999998900000000000000000000000.00 USD (strike 99999.999 × 100000000000000000000000000 − premium 1000000000000000000000000.00)",
         ],
         "{text}"
     );
@@ -300,18 +289,19 @@ fn check_option_assignment_same_root_trade_is_flagged() {
     );
 }
 
-/// `check_option_expiry` skips a position whose net leaves `Decimal`'s
-/// range, but through the loader that position never reaches it: booking
-/// rejects the inventory first, so `rledger check` still fails.
 #[test]
-fn check_option_expiry_overflow_is_rejected_by_booking() {
+fn check_option_expiry_reports_both_wide_positions() {
     let rledger = common::rledger_binary();
     let path = fixture("expiry-overflow.beancount");
     let (ok, text) = run(&rledger, &["check"], &path);
     assert!(!text.contains("panicked"), "{text}");
     assert!(!ok, "{text}");
-    assert!(
-        text.contains("AAPL261016P00100000 amount exceeds the representable range"),
+    assert_eq!(
+        errors(&text, &[&path]),
+        [
+            "7: AAPL261016P00100000 expired 2026-10-16 but 100000000000000000000000000000 contract(s) remain open in Assets:Opt",
+            "7: AAPL261016P00100000 expired 2026-10-16 but -100000000000000000000000000000 contract(s) remain open in Assets:Opt2",
+        ],
         "{text}"
     );
 }

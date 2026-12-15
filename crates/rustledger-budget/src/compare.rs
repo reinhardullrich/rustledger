@@ -17,16 +17,11 @@
 //! there effectively cannot.
 
 use crate::{BudgetError, Budgets, covers};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Account, AccountTypeKind, AccountTypes, Currency, Directive, NaiveDate};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One row of a comparison: an account's budget against its spending.
-///
-/// `budgeted` and `actual` are `None` when the figure is not representable —
-/// only reachable from an absurd declared amount. A clamped number would be
-/// wrong by an unbounded factor while looking authoritative, so absence is
-/// reported instead and the consumer decides how to show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BudgetRow {
     /// The budgeted account.
@@ -34,53 +29,27 @@ pub struct BudgetRow {
     /// The currency this row is denominated in.
     pub currency: Currency,
     /// Accrued budget over the window.
-    pub budgeted: Option<Decimal>,
+    pub budgeted: Number,
     /// Spending counted against it, sign-normalized.
-    pub actual: Option<Decimal>,
-}
-
-/// Fraction of a budget used, `None` when nothing was budgeted — which is a
-/// division by zero, not 0% and not 100%.
-///
-/// Free function because a row and a total answer it identically and neither
-/// owns the rule. The total used to borrow the row's by CONSTRUCTING a throwaway
-/// `BudgetRow` around a dummy account, which is a lot of ceremony to reach four
-/// lines of arithmetic — and it made the total's behavior depend on a type it
-/// has nothing to do with.
-fn used_fraction(budgeted: Option<Decimal>, actual: Option<Decimal>) -> Option<f64> {
-    let budgeted = budgeted?;
-    if budgeted.is_zero() {
-        return None;
-    }
-    let b: f64 = budgeted.try_into().ok()?;
-    let a: f64 = actual?.try_into().ok()?;
-    Some(a / b)
+    pub actual: Number,
 }
 
 impl BudgetRow {
     /// Budget minus actual. Positive is under budget, negative over.
     #[must_use]
-    pub fn remaining(&self) -> Option<Decimal> {
-        self.budgeted?.checked_sub(self.actual?)
+    pub fn remaining(&self) -> Number {
+        &self.budgeted - &self.actual
     }
 
     /// Fraction of the budget used, `None` when nothing was budgeted — which is
     /// a division by zero, not 0% and not 100%.
     #[must_use]
-    pub fn used_fraction(&self) -> Option<f64> {
-        used_fraction(self.budgeted, self.actual)
+    pub fn used_fraction(&self) -> Option<Number> {
+        self.actual.checked_div(&self.budgeted)
     }
 }
 
 /// Which bucket a total sums over.
-///
-/// Deliberately EXHAUSTIVE, not `#[non_exhaustive]`. Adding a variant should
-/// break every `match` on it — the CLI's total label, the FFI's `kind` mapping
-/// and the overflow warning each have to decide what a new bucket means, and a
-/// compiler error is the only thing that makes them. `#[non_exhaustive]` would
-/// force a wildcard arm into all three and let a new variant fall silently into
-/// whatever that arm does, which is the failure mode this crate has spent its
-/// review history removing. A major version is the cheaper price.
 ///
 /// Per account TYPE, not per direction: bucketing merely by credit-normality
 /// sums a credit-card spending budget into an income target, which is as
@@ -114,11 +83,6 @@ impl Bucket {
 
     /// How a total over this bucket is labelled.
     ///
-    /// THE definition, so a warning about a total and the row that total renders
-    /// as cannot name it differently — they did: the overflow warning said "the
-    /// Expenses total for USD" while the table said `TOTAL`, and a reader
-    /// searching the output for the label in the warning found nothing.
-    ///
     /// Expenses keep the bare `TOTAL`, being the overwhelmingly common case in a
     /// budget report; every other bucket is named, in the ledger's own
     /// vocabulary.
@@ -148,7 +112,7 @@ fn root_of(account: &str) -> &str {
 
 /// One whole-comparison total: a bucket's budgeted and actual in one currency.
 ///
-/// The pair used to be an unnamed `(Option<Decimal>, Option<Decimal>)` tuple in
+/// The pair used to be an unnamed `(Number, Number)` tuple in
 /// a map value, so which element was which could only be learned from prose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BudgetTotal {
@@ -157,22 +121,22 @@ pub struct BudgetTotal {
     /// The currency it is denominated in.
     pub currency: Currency,
     /// Accrued budget over the window.
-    pub budgeted: Option<Decimal>,
+    pub budgeted: Number,
     /// Spending counted against it, sign-normalized.
-    pub actual: Option<Decimal>,
+    pub actual: Number,
 }
 
 impl BudgetTotal {
     /// Budget minus actual. Positive is under budget, negative over.
     #[must_use]
-    pub fn remaining(&self) -> Option<Decimal> {
-        self.budgeted?.checked_sub(self.actual?)
+    pub fn remaining(&self) -> Number {
+        &self.budgeted - &self.actual
     }
 
     /// Fraction of the budget used — see [`BudgetRow::used_fraction`].
     #[must_use]
-    pub fn used_fraction(&self) -> Option<f64> {
-        used_fraction(self.budgeted, self.actual)
+    pub fn used_fraction(&self) -> Option<Number> {
+        self.actual.checked_div(&self.budgeted)
     }
 }
 
@@ -283,7 +247,7 @@ pub fn passes_account_filter(account: &str, filter: Option<&str>) -> bool {
 /// rather than a hardcoded `Income:` prefix, so a ledger that renames its
 /// account types still works.
 #[must_use]
-pub fn normalized_actual(types: &AccountTypes, account: &str, raw: Decimal) -> Decimal {
+pub fn normalized_actual(types: &AccountTypes, account: &str, raw: Number) -> Number {
     if types.is_credit_normal(account) {
         -raw
     } else {
@@ -380,10 +344,10 @@ fn clip_start(
 /// `Expenses:Food;`, while `Expenses:FoodCourt` sorts above it — the same
 /// component-wise distinction `covers` makes, which is why the two agree.
 fn covered_range<'a>(
-    actuals: &'a BTreeMap<(Account, Currency), Vec<(NaiveDate, Decimal)>>,
+    actuals: &'a BTreeMap<(Account, Currency), Vec<(NaiveDate, Number)>>,
     account: &Account,
     children: bool,
-) -> impl Iterator<Item = (&'a (Account, Currency), &'a Vec<(NaiveDate, Decimal)>)> {
+) -> impl Iterator<Item = (&'a (Account, Currency), &'a Vec<(NaiveDate, Number)>)> {
     use std::ops::Bound::{Excluded, Included};
     // The two modes differ only in where the subtree ends. `;` (0x3B) is just
     // past the `:` that starts a child component, so it admits every true
@@ -423,9 +387,9 @@ fn collect_actuals(
     directives: &[Directive],
     from: NaiveDate,
     to: NaiveDate,
-) -> BTreeMap<(Account, Currency), Vec<(NaiveDate, Decimal)>> {
-    let mut actuals: BTreeMap<(Account, Currency), Vec<(NaiveDate, Decimal)>> = BTreeMap::new();
-    let mut record = |account: &Account, currency: &Currency, date: NaiveDate, amount: Decimal| {
+) -> BTreeMap<(Account, Currency), Vec<(NaiveDate, Number)>> {
+    let mut actuals: BTreeMap<(Account, Currency), Vec<(NaiveDate, Number)>> = BTreeMap::new();
+    let mut record = |account: &Account, currency: &Currency, date: NaiveDate, amount: Number| {
         actuals
             .entry((account.clone(), currency.clone()))
             .or_default()
@@ -447,11 +411,11 @@ fn collect_actuals(
                     record(&p.account, &w.currency, txn.date, w.number);
                 }
                 Some(w) => {
-                    record(&p.account, &units.currency, txn.date, units.number);
+                    record(&p.account, &units.currency, txn.date, units.number.clone());
                     record(&p.account, &w.currency, txn.date, w.number);
                 }
                 None => {
-                    record(&p.account, &units.currency, txn.date, units.number);
+                    record(&p.account, &units.currency, txn.date, units.number.clone());
                 }
             }
         }
@@ -499,7 +463,7 @@ impl Budgets {
         // comparison. Every pair either loop can ask for is a declared one:
         // a row's covered set is filtered to accounts with an effective start
         // in that currency, which is what `all_keys` enumerates.
-        let accrued: BTreeMap<(Account, Currency), Option<Decimal>> = self
+        let accrued: BTreeMap<(Account, Currency), Number> = self
             .all_keys()
             .into_iter()
             .map(|(account, currency)| {
@@ -560,17 +524,10 @@ impl Budgets {
         let mut rows: Vec<BudgetRow> = keys
             .into_iter()
             .map(|((account, currency), covered)| {
-                let budgeted: Option<Decimal> = covered
+                let budgeted = covered
                     .iter()
-                    .map(|a| {
-                        accrued
-                            .get(&(a.clone(), currency.clone()))
-                            .copied()
-                            .flatten()
-                    })
-                    .try_fold(Decimal::ZERO, |acc, seg| {
-                        seg.and_then(|s| acc.checked_add(s))
-                    });
+                    .map(|a| &accrued[&(a.clone(), currency.clone())])
+                    .sum();
                 let actual = covered_range(&actuals, &account, children)
                     .filter(|((a, c), _)| {
                         *c == currency && covers(account.as_str(), a.as_str(), children)
@@ -583,9 +540,9 @@ impl Budgets {
                         entries
                             .iter()
                             .filter(move |(date, _)| *date >= start)
-                            .map(move |(_, v)| normalized_actual(types, a.as_str(), *v))
+                            .map(move |(_, v)| normalized_actual(types, a.as_str(), v.clone()))
                     })
-                    .try_fold(Decimal::ZERO, Decimal::checked_add);
+                    .sum::<Number>();
                 BudgetRow {
                     account,
                     currency,
@@ -622,10 +579,7 @@ impl Budgets {
         comparison.errors = crate::diagnostics::collect(
             self,
             directives,
-            &comparison,
-            types,
             &crate::diagnostics::Scope {
-                from,
                 to,
                 children,
                 account_filter,
@@ -682,8 +636,8 @@ impl Budgets {
     /// Totals counting every budget and every posting exactly once.
     fn totals(
         &self,
-        actuals: &BTreeMap<(Account, Currency), Vec<(NaiveDate, Decimal)>>,
-        accrued: &BTreeMap<(Account, Currency), Option<Decimal>>,
+        actuals: &BTreeMap<(Account, Currency), Vec<(NaiveDate, Number)>>,
+        accrued: &BTreeMap<(Account, Currency), Number>,
         types: &AccountTypes,
         from: NaiveDate,
         to: NaiveDate,
@@ -700,19 +654,12 @@ impl Budgets {
         // the sorted output groups a multi-currency report by currency — then
         // handed out as a sorted `Vec` so the published shape carries named
         // fields instead of a tuple whose halves are told apart only by prose.
-        let mut acc: BTreeMap<(Currency, Bucket), (Option<Decimal>, Option<Decimal>)> =
-            BTreeMap::new();
+        let mut acc: BTreeMap<(Currency, Bucket), (Number, Number)> = BTreeMap::new();
         for (account, currency) in &pairs {
             let e = acc
                 .entry((currency.clone(), Bucket::of(types, account)))
-                .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
-            e.0 = e.0.and_then(|sum| {
-                accrued
-                    .get(&(account.clone(), currency.clone()))
-                    .copied()
-                    .flatten()
-                    .and_then(|seg| sum.checked_add(seg))
-            });
+                .or_default();
+            e.0 += &accrued[&(account.clone(), currency.clone())];
         }
         // Each posting counts once, against whichever budgeted accounts cover
         // it, and only from the day one of those budgets existed.
@@ -736,11 +683,9 @@ impl Budgets {
             let start = start.max(from);
             let e = acc
                 .entry((currency.clone(), Bucket::of(types, account)))
-                .or_insert((Some(Decimal::ZERO), Some(Decimal::ZERO)));
+                .or_default();
             for (_, raw) in entries.iter().filter(|(d, _)| *d >= start) {
-                e.1 = e.1.and_then(|sum| {
-                    sum.checked_add(normalized_actual(types, account.as_str(), *raw))
-                });
+                e.1 += normalized_actual(types, account.as_str(), raw.clone());
             }
         }
         acc.into_iter()
@@ -769,7 +714,7 @@ mod tests {
             from,
             account: Account::new(account),
             interval: Interval::Month,
-            amount: Decimal::from(100),
+            amount: Number::from(100),
             currency: Currency::new("USD"),
         }
     }
@@ -889,12 +834,12 @@ mod tests {
             "Expenses:Food:Restaurant:Tip",
             "Expenses:Foo",
         ];
-        let mut actuals: BTreeMap<(Account, Currency), Vec<(NaiveDate, Decimal)>> = BTreeMap::new();
+        let mut actuals: BTreeMap<(Account, Currency), Vec<(NaiveDate, Number)>> = BTreeMap::new();
         for n in names {
             for c in ["USD", "EUR", ""] {
                 actuals.insert(
                     (Account::new(n), Currency::new(c)),
-                    vec![(d(2024, 2, 1), Decimal::ONE)],
+                    vec![(d(2024, 2, 1), Number::ONE)],
                 );
             }
         }
@@ -924,29 +869,26 @@ mod tests {
     /// found all four of these accessors replaceable by a constant.
     #[test]
     fn a_total_derives_remaining_and_used_like_a_row() {
-        let total = |budgeted: Option<i64>, actual: Option<i64>| BudgetTotal {
+        let total = |budgeted: i64, actual: i64| BudgetTotal {
             bucket: Bucket::Typed(AccountTypeKind::Expenses),
             currency: Currency::new("USD"),
-            budgeted: budgeted.map(Decimal::from),
-            actual: actual.map(Decimal::from),
+            budgeted: Number::from(budgeted),
+            actual: Number::from(actual),
         };
-        let t = total(Some(400), Some(120));
-        assert_eq!(t.remaining(), Some(Decimal::from(280)));
-        assert!((t.used_fraction().expect("a fraction") - 0.30).abs() < 1e-9);
+        let t = total(400, 120);
+        assert_eq!(t.remaining(), Number::from(280));
+        assert_eq!(t.used_fraction().expect("a fraction"), Number::new(3, 1));
 
         // Overspent: remaining goes negative and the fraction passes 1.
-        let over = total(Some(100), Some(150));
-        assert_eq!(over.remaining(), Some(Decimal::from(-50)));
-        assert!((over.used_fraction().expect("a fraction") - 1.5).abs() < 1e-9);
-
-        // An absent half makes the derived figure absent too, rather than
-        // treating the unknown as zero and printing an authoritative number.
-        assert_eq!(total(None, Some(120)).remaining(), None);
-        assert_eq!(total(Some(400), None).remaining(), None);
-        assert_eq!(total(Some(400), None).used_fraction(), None);
+        let over = total(100, 150);
+        assert_eq!(over.remaining(), Number::from(-50));
+        assert_eq!(
+            over.used_fraction().expect("a fraction"),
+            Number::new(15, 1)
+        );
 
         // Nothing budgeted is a division by zero — not 0%, and not 100%.
-        assert_eq!(total(Some(0), Some(50)).used_fraction(), None);
+        assert_eq!(total(0, 50).used_fraction(), None);
     }
 
     /// Classification is by TYPE and config-aware, so a renamed root still
@@ -990,19 +932,25 @@ mod tests {
     #[test]
     fn normalized_actual_flips_only_credit_normal_accounts() {
         let types = AccountTypes::default();
-        let hundred = Decimal::from(100);
-        assert_eq!(normalized_actual(&types, "Expenses:Food", hundred), hundred);
-        assert_eq!(normalized_actual(&types, "Assets:Cash", hundred), hundred);
+        let hundred = Number::from(100);
         assert_eq!(
-            normalized_actual(&types, "Income:Salary", -hundred),
+            normalized_actual(&types, "Expenses:Food", hundred.clone()),
             hundred
         );
         assert_eq!(
-            normalized_actual(&types, "Liabilities:Card", -hundred),
+            normalized_actual(&types, "Assets:Cash", hundred.clone()),
             hundred
         );
         assert_eq!(
-            normalized_actual(&types, "Equity:Opening", -hundred),
+            normalized_actual(&types, "Income:Salary", -&hundred),
+            hundred
+        );
+        assert_eq!(
+            normalized_actual(&types, "Liabilities:Card", -&hundred),
+            hundred
+        );
+        assert_eq!(
+            normalized_actual(&types, "Equity:Opening", -&hundred),
             hundred
         );
     }
@@ -1049,12 +997,12 @@ mod tests {
             from: d(2024, 2, 1),
             account: Account::new("Expenses:Food"),
             interval: Interval::Month,
-            amount: Decimal::from(400),
+            amount: Number::from(400),
             currency: Currency::new("USD"),
         }]);
         let txn = |day, amount: i64| {
             Directive::Transaction(Transaction::new(day, "x").with_synthesized_posting(
-                Posting::new("Expenses:Food", Amount::new(Decimal::from(amount), "USD")),
+                Posting::new("Expenses:Food", Amount::new(Number::from(amount), "USD")),
             ))
         };
         let directives = vec![txn(d(2024, 1, 15), 50), txn(d(2024, 2, 10), 120)];
@@ -1068,21 +1016,21 @@ mod tests {
         );
         assert_eq!(cmp.rows.len(), 1);
         let row = &cmp.rows[0];
-        assert_eq!(row.budgeted, Some(Decimal::from(400)), "February only");
+        assert_eq!(row.budgeted, Number::from(400), "February only");
         assert_eq!(
             row.actual,
-            Some(Decimal::from(120)),
+            Number::from(120),
             "the January posting predates the budget"
         );
-        assert_eq!(row.remaining(), Some(Decimal::from(280)));
-        assert!((row.used_fraction().unwrap() - 0.30).abs() < 1e-9);
+        assert_eq!(row.remaining(), Number::from(280));
+        assert_eq!(row.used_fraction().unwrap(), Number::new(3, 1));
         assert_eq!(
             cmp.totals,
             vec![BudgetTotal {
                 bucket: Bucket::Typed(AccountTypeKind::Expenses),
                 currency: Currency::new("USD"),
-                budgeted: Some(Decimal::from(400)),
-                actual: Some(Decimal::from(120)),
+                budgeted: Number::from(400),
+                actual: Number::from(120),
             }]
         );
     }
@@ -1131,7 +1079,7 @@ mod boundary_tests {
             from,
             account: Account::new(account),
             interval: Interval::Day,
-            amount: Decimal::from(amount),
+            amount: Number::from(amount),
             currency: Currency::new(currency),
         }
     }
@@ -1140,18 +1088,18 @@ mod boundary_tests {
         Directive::Transaction(
             Transaction::new(day, "x").with_synthesized_posting(Posting::new(
                 account,
-                Amount::new(Decimal::from(amount), currency),
+                Amount::new(Number::from(amount), currency),
             )),
         )
     }
 
-    fn actual_of(budgets: &Budgets, dirs: &[Directive], from: NaiveDate, to: NaiveDate) -> Decimal {
+    fn actual_of(budgets: &Budgets, dirs: &[Directive], from: NaiveDate, to: NaiveDate) -> Number {
         budgets
             .compare(dirs, &AccountTypes::default(), from, to, false, None)
             .rows
             .first()
-            .and_then(|r| r.actual)
-            .unwrap_or(Decimal::ZERO)
+            .map(|r| r.actual.clone())
+            .unwrap_or(Number::ZERO)
     }
 
     /// `[from, to)`: a posting ON `from` counts, one ON `to` does not. Both
@@ -1163,9 +1111,9 @@ mod boundary_tests {
         let on_to = vec![spend(d(2024, 3, 1), "Expenses:Food", 10, "USD")];
         let before = vec![spend(d(2024, 1, 31), "Expenses:Food", 10, "USD")];
         let w = (d(2024, 2, 1), d(2024, 3, 1));
-        assert_eq!(actual_of(&b, &on_from, w.0, w.1), Decimal::from(10));
-        assert_eq!(actual_of(&b, &on_to, w.0, w.1), Decimal::ZERO);
-        assert_eq!(actual_of(&b, &before, w.0, w.1), Decimal::ZERO);
+        assert_eq!(actual_of(&b, &on_from, w.0, w.1), Number::from(10));
+        assert_eq!(actual_of(&b, &on_to, w.0, w.1), Number::ZERO);
+        assert_eq!(actual_of(&b, &before, w.0, w.1), Number::ZERO);
     }
 
     /// A weight in the SAME currency supersedes the units; a weight in ANOTHER
@@ -1177,22 +1125,21 @@ mod boundary_tests {
         // `90.00 USD @@ 95.00 USD` spent 95, not 90.
         let same = vec![Directive::Transaction(
             Transaction::new(d(2024, 2, 10), "fee").with_synthesized_posting(
-                Posting::new("Expenses:Fees", Amount::new(Decimal::from(90), "USD")).with_price(
-                    PriceAnnotation::total(Amount::new(Decimal::from(95), "USD")),
-                ),
+                Posting::new("Expenses:Fees", Amount::new(Number::from(90), "USD"))
+                    .with_price(PriceAnnotation::total(Amount::new(Number::from(95), "USD"))),
             ),
         )];
         assert_eq!(
             actual_of(&b, &same, d(2024, 2, 1), d(2024, 3, 1)),
-            Decimal::from(95)
+            Number::from(95)
         );
 
         // `90 EUR @ 1.10 USD` moved BOTH currencies: the USD budget sees 99.
         let cross = vec![Directive::Transaction(
             Transaction::new(d(2024, 2, 10), "trip").with_synthesized_posting(
-                Posting::new("Expenses:Fees", Amount::new(Decimal::from(90), "EUR")).with_price(
+                Posting::new("Expenses:Fees", Amount::new(Number::from(90), "EUR")).with_price(
                     PriceAnnotation::unit(Amount::new(
-                        Decimal::from(110) / Decimal::from(100),
+                        Number::from(110) / Number::from(100),
                         "USD",
                     )),
                 ),
@@ -1200,7 +1147,7 @@ mod boundary_tests {
         )];
         assert_eq!(
             actual_of(&b, &cross, d(2024, 2, 1), d(2024, 3, 1)),
-            Decimal::from(99)
+            Number::from(99)
         );
 
         // ...and the UNITS side is still recorded, so a EUR budget on the same
@@ -1210,7 +1157,7 @@ mod boundary_tests {
         let eur = Budgets::new(vec![budget_of(d(2024, 1, 1), "Expenses:Fees", "EUR", 1)]);
         assert_eq!(
             actual_of(&eur, &cross, d(2024, 2, 1), d(2024, 3, 1)),
-            Decimal::from(90)
+            Number::from(90)
         );
     }
 
@@ -1298,7 +1245,7 @@ mod boundary_tests {
             .expect("a parent row");
         // Two days of (1 + 2) daily — the prefix-sharing FoodCourt and the EUR
         // child are both excluded.
-        assert_eq!(food.budgeted, Some(Decimal::from(6)));
+        assert_eq!(food.budgeted, Number::from(6));
     }
 
     /// A row counts only spending in its own currency, on accounts it covers.
@@ -1322,7 +1269,7 @@ mod boundary_tests {
         let row = cmp.rows.first().expect("a row");
         assert_eq!(
             row.actual,
-            Some(Decimal::from(10)),
+            Number::from(10),
             "EUR, the prefix-sharing account and the child are all excluded"
         );
 
@@ -1340,6 +1287,6 @@ mod boundary_tests {
             .iter()
             .find(|r| r.account == "Expenses:Food")
             .expect("a row");
-        assert_eq!(row.actual, Some(Decimal::from(310)));
+        assert_eq!(row.actual, Number::from(310));
     }
 }

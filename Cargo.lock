@@ -1171,8 +1171,6 @@ dependencies = [
  "log",
  "memchr",
  "pure-rust-locales",
- "rust_decimal",
- "rust_decimal_macros",
 ]
 
 [[package]]
@@ -2162,6 +2160,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-rational"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
+dependencies = [
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2895,16 +2904,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust_decimal_macros"
-version = "1.40.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74a5a6f027e892c7a035c6fddb50435a1fbf5a734ffc0c2a9fed4d0221440519"
-dependencies = [
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2964,7 +2963,6 @@ version = "0.25.0"
 dependencies = [
  "agcli",
  "anyhow",
- "bigdecimal",
  "blake3",
  "clap",
  "clap_complete",
@@ -2983,8 +2981,6 @@ dependencies = [
  "pprof",
  "rayon",
  "regex",
- "rust_decimal",
- "rust_decimal_macros",
  "rustc-hash 2.1.4",
  "rustledger-booking",
  "rustledger-budget",
@@ -3016,10 +3012,7 @@ dependencies = [
 name = "rustledger-booking"
 version = "0.25.0"
 dependencies = [
- "bigdecimal",
  "proptest",
- "rust_decimal",
- "rust_decimal_macros",
  "rustc-hash 2.1.4",
  "rustledger-core",
  "rustledger-proptest",
@@ -3033,7 +3026,6 @@ name = "rustledger-budget"
 version = "0.25.0"
 dependencies = [
  "jiff",
- "rust_decimal",
  "rustledger-booking",
  "rustledger-core",
  "rustledger-parser",
@@ -3056,11 +3048,12 @@ dependencies = [
  "flate2",
  "imbl",
  "jiff",
+ "num-rational",
+ "num-traits",
  "proptest",
  "regex",
  "rkyv",
  "rust_decimal",
- "rust_decimal_macros",
  "rustc-hash 2.1.4",
  "rustledger-proptest",
  "serde",
@@ -3074,7 +3067,6 @@ name = "rustledger-edit"
 version = "0.25.0"
 dependencies = [
  "proptest",
- "rust_decimal",
  "rustledger-core",
  "rustledger-parser",
  "rustledger-proptest",
@@ -3086,7 +3078,6 @@ name = "rustledger-ffi-component"
 version = "0.25.0"
 dependencies = [
  "jiff",
- "rust_decimal",
  "rustledger-booking",
  "rustledger-budget",
  "rustledger-core",
@@ -3157,7 +3148,6 @@ dependencies = [
  "proptest",
  "regex",
  "rmp-serde",
- "rust_decimal",
  "rustc-hash 2.1.4",
  "rustledger-core",
  "rustledger-loader",
@@ -3187,8 +3177,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "rayon",
  "rkyv",
- "rust_decimal",
- "rust_decimal_macros",
  "rustc-hash 2.1.4",
  "rustledger-booking",
  "rustledger-core",
@@ -3214,7 +3202,6 @@ dependencies = [
  "percent-encoding",
  "proptest",
  "ropey",
- "rust_decimal",
  "rustledger-booking",
  "rustledger-completion",
  "rustledger-core",
@@ -3237,12 +3224,10 @@ dependencies = [
 name = "rustledger-ops"
 version = "0.25.0"
 dependencies = [
- "bigdecimal",
  "blake3",
  "jiff",
  "proptest",
  "regex",
- "rust_decimal",
  "rustc-hash 2.1.4",
  "rustledger-booking",
  "rustledger-core",
@@ -3270,8 +3255,6 @@ dependencies = [
  "rayon",
  "rkyv",
  "rowan",
- "rust_decimal",
- "rust_decimal_macros",
  "rustc-hash 2.1.4",
  "rustledger-core",
  "rustledger-proptest",
@@ -3286,14 +3269,11 @@ name = "rustledger-plugin"
 version = "0.25.0"
 dependencies = [
  "anyhow",
- "bigdecimal",
  "dirs",
  "jiff",
  "proptest",
  "regex",
  "rmp-serde",
- "rust_decimal",
- "rust_decimal_macros",
  "rustc-hash 2.1.4",
  "rustledger-booking",
  "rustledger-core",
@@ -3345,8 +3325,6 @@ dependencies = [
  "proptest",
  "rayon",
  "regex",
- "rust_decimal",
- "rust_decimal_macros",
  "rustc-hash 2.1.4",
  "rustledger-booking",
  "rustledger-core",
@@ -3364,8 +3342,6 @@ dependencies = [
 name = "rustledger-returns"
 version = "0.25.0"
 dependencies = [
- "rust_decimal",
- "rust_decimal_macros",
  "rustledger-core",
  "thiserror 2.0.21",
 ]
@@ -3394,13 +3370,10 @@ dependencies = [
 name = "rustledger-validate"
 version = "0.25.0"
 dependencies = [
- "bigdecimal",
  "criterion",
  "jiff",
  "proptest",
  "rayon",
- "rust_decimal",
- "rust_decimal_macros",
  "rustc-hash 2.1.4",
  "rustledger-booking",
  "rustledger-budget",

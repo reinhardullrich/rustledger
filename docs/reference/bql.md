@@ -7,6 +7,20 @@ description: Beancount Query Language syntax reference
 
 BQL (Beancount Query Language) is a SQL-like language for querying beancount ledgers.
 
+## Numeric values
+
+All BQL calculations, counts, ranks and numeric metadata use `Number`.
+The values `5` and `5.0` compare equal and share one group in both
+`DISTINCT` and `GROUP BY`. Their original display scales can differ.
+
+- `3 * (1 / 3)` and `(1 / 3) * 3` both yield exactly `1`.
+- `%` gives the remainder after truncating the quotient toward zero.
+  Both `-5 % 3` and `-5.0 % 3` yield `-2`.
+- `INT(x)` explicitly truncates a numeric value toward zero. It returns a
+  `Number` and preserves large whole values.
+- Date components and indexes require whole values. A fraction of a day
+  cannot be used as an offset for a calendar date.
+
 ## Basic Syntax
 
 ```sql
@@ -66,8 +80,8 @@ Each row in a default `SELECT` is one posting from one transaction. The columns 
 | `tags` | StringSet | All `#tag` values on the transaction |
 | `links` | StringSet | All `^link` values on the transaction |
 | `accounts` | StringSet | The accounts of every posting in the transaction, sorted, each once |
-| `year`, `month`, `day` | Integer | Date parts (shortcuts for `year(date)` etc.) |
-| `id` | Integer? | Stable directive index (matches Python beancount's `id`) |
+| `year`, `month`, `day` | Number | Date parts (shortcuts for `year(date)` etc.) |
+| `id` | Number? | Stable directive index (matches Python beancount's `id`) |
 | `type` | String | Always `"transaction"` for default `SELECT` |
 | `entry` | Object | Whole transaction as a structured object (`date`, `flag`, `payee`, `narration`, `tags`, `links`, `meta`, `accounts`) |
 
@@ -108,7 +122,7 @@ An `AVERAGE` account is shown as its pool on every surface, before a sale and af
 | Column | Type | Description |
 |--------|------|-------------|
 | `filename` | String? | Source file the directive came from |
-| `lineno` | Integer? | Line number in that file |
+| `lineno` | Number? | Line number in that file |
 | `location` | String? | `"filename:lineno:"`, with the trailing colon bean-query prints |
 
 An in-memory source (the WASM `query`, a `ParsedLedger`, the FFI `query`) is named `<string>`, as beancount's `load_string` names it. A directive a plugin created is where the plugin located it, as in beancount: an `auto_accounts` Open reports `<auto_accounts>` and its position in the plugin's output, and a Python plugin's `new_metadata('<myplug>', 7)` reports `<myplug>`, 7. A WASM `Ledger` restored with `fromCache` keeps no source, so its source columns are NULL. A pad's synthesized transaction is at its `pad` line in `#entries`, and its postings at the `balance` they satisfy. The columns are NULL only for a directive with no origin at all, such as entries an embedder hands in.

@@ -68,7 +68,7 @@ fn cost_spec_arithmetic_is_evaluated() {
                         cs.number
                             .as_ref()
                             .and_then(rustledger_core::CostNumber::per_unit),
-                        Some(rust_decimal_macros::dec!(30.00)),
+                        Some(rustledger_core::dec!(30.00)),
                         "cost spec arithmetic must be evaluated, not truncated",
                     );
                 }
@@ -122,8 +122,8 @@ fn cost_spec_arithmetic_green_eq_red() {
 /// easily satisfy one while breaking the other.
 #[test]
 fn negative_cost_keeps_its_sign() {
-    use rust_decimal_macros::dec;
     use rustledger_core::CostNumber;
+    use rustledger_core::dec;
 
     // Matched structurally rather than via Debug strings. `Compound` carries
     // BOTH halves and neither `per_unit()` nor `total()` can express it (both
@@ -139,7 +139,7 @@ fn negative_cost_keeps_its_sign() {
                 if let Some(cs) = &p.cost {
                     seen += 1;
                     assert!(
-                        matches!(cs.number, Some(CostNumber::PerUnit { value }) if value == dec!(-200.00)),
+                        matches!(cs.number.clone(), Some(CostNumber::PerUnit { value }) if value == dec!(-200.00)),
                         "a negative per-unit cost must keep its sign, got {:?}",
                         cs.number,
                     );
@@ -160,7 +160,7 @@ fn negative_cost_keeps_its_sign() {
                     seen += 1;
                     assert!(
                         matches!(
-                            cs.number,
+                            cs.number.clone(),
                             Some(CostNumber::Compound { total, .. }) if total == dec!(-200.00)
                         ),
                         "a negative TOTAL cost must keep its sign, got {:?}",
@@ -194,7 +194,7 @@ fn arithmetic_is_evaluated_in_metadata_and_tolerances() {
         if let rustledger_core::Directive::Transaction(t) = &**d {
             assert_eq!(
                 t.meta.get("num"),
-                Some(&rustledger_core::MetaValue::Int(6)),
+                Some(&rustledger_core::MetaValue::Number((6).into())),
                 "metadata arithmetic must be evaluated (beancount reports 6)",
             );
             checked = true;
@@ -219,7 +219,7 @@ fn arithmetic_is_evaluated_in_metadata_and_tolerances() {
             seen += 1;
             assert_eq!(
                 b.tolerance(),
-                Some(rust_decimal_macros::dec!(0.010)),
+                Some(rustledger_core::dec!(0.010)),
                 "tolerance arithmetic must be evaluated; 0.005 would reject a valid file",
             );
         }

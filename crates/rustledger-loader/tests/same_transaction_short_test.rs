@@ -8,13 +8,13 @@
 //! which beancount accepts, failed `rledger check` with `Not enough units` and
 //! `No matching lot`. The expected holdings are beancount's.
 
-use rustledger_core::{Decimal, Directive, Inventory, Position};
+use rustledger_core::{Directive, Inventory, Number, Position};
 use rustledger_loader::{LoadOptions, load};
 use std::io::Write;
 
 /// Load `source` and return the errors plus every `Assets:Stock` position as
 /// `(units, per-unit cost)`, sorted.
-fn load_stock(source: &str) -> (Vec<String>, Vec<(Decimal, Decimal)>) {
+fn load_stock(source: &str) -> (Vec<String>, Vec<(Number, Number)>) {
     let mut f = tempfile::Builder::new()
         .prefix("same-txn-short-")
         .suffix(".beancount")
@@ -31,15 +31,19 @@ fn load_stock(source: &str) -> (Vec<String>, Vec<(Decimal, Decimal)>) {
                     continue;
                 }
                 let units = p.amount().expect("booked postings are complete");
-                inv.add(Position::from_posting(units, p.cost.as_deref(), txn.date))
-                    .expect("no overflow");
+                inv.add(Position::from_posting(units, p.cost.as_deref(), txn.date));
             }
         }
     }
-    let mut held: Vec<(Decimal, Decimal)> = inv
+    let mut held: Vec<(Number, Number)> = inv
         .positions()
         .filter(|p| !p.units.number.is_zero())
-        .map(|p| (p.units.number, p.cost.as_ref().expect("cost").number))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().expect("cost").number.clone(),
+            )
+        })
         .collect();
     held.sort();
     (
@@ -65,7 +69,7 @@ fn buying_then_selling_past_the_buy_opens_a_short() {
         errors.is_empty(),
         "beancount accepts this ledger; got {errors:?}"
     );
-    assert_eq!(held, vec![(Decimal::from(-10), Decimal::new(10000, 2))]);
+    assert_eq!(held, vec![(Number::from(-10), Number::new(10000, 2))]);
 }
 
 #[test]
@@ -93,8 +97,8 @@ fn selling_a_lot_out_then_past_it_opens_a_short() {
     assert_eq!(
         held,
         vec![
-            (Decimal::from(-2), Decimal::from(100)),
-            (Decimal::from(9), Decimal::from(101)),
+            (Number::from(-2), Number::from(100)),
+            (Number::from(9), Number::from(101)),
         ],
     );
 }
@@ -159,7 +163,7 @@ fn a_cost_less_buy_does_not_join_an_average_sale_in_its_own_transaction() {
     );
     assert_eq!(
         booked.cost.map(|c| c.number),
-        Some(Decimal::from(100)),
+        Some(Number::from(100)),
         "the pool the next sale saw included the cost-less units",
     );
 }

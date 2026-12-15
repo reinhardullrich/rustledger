@@ -65,8 +65,8 @@
 use super::output::CellRenderer;
 use crate::cmd::report_cmd::NumberFormats;
 use anyhow::Result;
-use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
+use rustledger_core::Number;
 use rustledger_core::{AmountNumberFormat, DisplayContext, Position};
 use rustledger_plugin::escape_untrusted_line;
 use rustledger_query::{QueryResult, Value};
@@ -222,8 +222,6 @@ enum Kind<'k> {
     /// `ObjectRenderer` / `StringRenderer`, and every value shown through
     /// [`CellRenderer`].
     Object { width: usize },
-    /// `IntRenderer`: an object right-aligned.
-    Int { width: usize },
     /// `BoolRenderer`.
     Bool { width: usize },
     /// `DateRenderer`.
@@ -244,7 +242,6 @@ impl Kind<'_> {
     /// The renderer for a column whose first non-NULL value is `value`.
     fn for_value(value: &Value, ctx: &DisplayContext, numberify: bool) -> Self {
         match value {
-            Value::Integer(_) => Self::Int { width: 0 },
             Value::Boolean(_) => Self::Bool { width: 0 },
             Value::Date(_) => Self::Date { width: 0 },
             Value::StringSet(_) => Self::Set { width: 0 },
@@ -262,7 +259,6 @@ impl Kind<'_> {
         matches!(
             (self, value),
             (Self::Object { .. }, _)
-                | (Self::Int { .. }, Value::Integer(_))
                 | (Self::Bool { .. }, Value::Boolean(_))
                 | (Self::Date { .. }, Value::Date(_))
                 | (Self::Set { .. }, Value::StringSet(_))
@@ -296,9 +292,6 @@ impl<'k> Column<'k> {
             return;
         }
         match (kind, value) {
-            (Kind::Int { width }, Value::Integer(i)) => {
-                *width = (*width).max(integer_width(*i));
-            }
             (Kind::Bool { width }, Value::Boolean(b)) => {
                 *width = (*width).max(if *b { 4 } else { 5 });
             }
@@ -312,12 +305,12 @@ impl<'k> Column<'k> {
                     .sum();
                 *width = (*width).max(joined.saturating_sub(LIST_SEP.len()));
             }
-            (Kind::Number(column), Value::Number(n)) => column.update(*n, ctx),
+            (Kind::Number(column), Value::Number(n)) => column.update(n.clone(), ctx),
             (Kind::Amount(column), Value::Amount(a)) => {
-                column.update(a.number, a.currency.as_str(), ledger);
+                column.update(a.number.clone(), a.currency.as_str(), ledger);
             }
             (Kind::Position(column), Value::Position(p)) => {
-                column.update(p.units.number, p, ledger);
+                column.update(p.units.number.clone(), p, ledger);
             }
             (Kind::Inventory(column), Value::Inventory(inv)) => column.update(inv, ctx, ledger),
             (Kind::Object { width }, value) => *width = (*width).max(plain_width(value, cells)),
@@ -333,7 +326,6 @@ impl<'k> Column<'k> {
             None => 0,
             Some(
                 Kind::Object { width }
-                | Kind::Int { width }
                 | Kind::Bool { width }
                 | Kind::Date { width }
                 | Kind::Set { width },
@@ -348,7 +340,7 @@ impl<'k> Column<'k> {
 
     /// Whether the column's cells are right-aligned (integers only).
     const fn right_aligned(&self) -> bool {
-        matches!(self.kind, Some(Kind::Int { .. }))
+        matches!(self.kind, Some(Kind::Number(_)))
     }
 
     /// Append `value`'s cell, unpadded to the column (pass 2).
@@ -380,26 +372,17 @@ impl<'k> Column<'k> {
                     out.push_str(&escape_untrusted_line(s));
                 }
             }
-            (Kind::Number(column), Value::Number(n)) => column.format(*n, ctx, out),
+            (Kind::Number(column), Value::Number(n)) => column.format(n.clone(), ctx, out),
             (Kind::Amount(column), Value::Amount(a)) => {
-                column.format(a.number, a.currency.as_str(), out);
+                column.format(a.number.clone(), a.currency.as_str(), out);
             }
             (Kind::Position(column), Value::Position(p)) => {
-                column.format(p.units.number, p, out);
+                column.format(p.units.number.clone(), p, out);
             }
             (Kind::Inventory(column), Value::Inventory(inv)) => column.format(inv, out),
             (_, value) => push_plain(value, cells, out),
         }
     }
-}
-
-/// The number of characters `i` prints as.
-fn integer_width(i: i64) -> usize {
-    let digits = i
-        .unsigned_abs()
-        .checked_ilog10()
-        .map_or(1, |d| d as usize + 1);
-    digits + usize::from(i < 0)
 }
 
 /// Append `value` as a plain string, escaped for the terminal.
@@ -430,7 +413,7 @@ fn plain_width<'k>(value: &'k Value, cells: &mut CellRenderer<'_, 'k>) -> usize 
 /// the decimal point.
 ///
 /// A number is shown as `DisplayContext::format_default` renders it (Python's
-/// `str(Decimal)`), so the alignment is measured on that string: the
+/// `str(Number)`), so the alignment is measured on that string: the
 /// characters before the point (sign included), and the digits after it.
 #[derive(Default)]
 struct NumberColumn {
@@ -442,7 +425,7 @@ struct NumberColumn {
 }
 
 /// How a rendered number splits around its decimal point, as bean-query's
-/// `DecimalRenderer` measures it from the `Decimal`'s tuple.
+/// `DecimalRenderer` measures it from the `Number`'s tuple.
 struct NumberShape {
     /// `max(1, len(digits) + exponent) + sign`.
     integral: usize,
@@ -491,7 +474,7 @@ impl NumberShape {
 }
 
 impl NumberColumn {
-    fn update(&mut self, number: Decimal, ctx: &DisplayContext) {
+    fn update(&mut self, number: Number, ctx: &DisplayContext) {
         let text = ctx.format_default(number);
         let shape = NumberShape::of(&text);
         self.integral = self.integral.max(shape.integral);
@@ -505,7 +488,7 @@ impl NumberColumn {
         self.width
     }
 
-    fn format(&self, number: Decimal, ctx: &DisplayContext, out: &mut String) {
+    fn format(&self, number: Number, ctx: &DisplayContext, out: &mut String) {
         let text = ctx.format_default(number);
         let shape = NumberShape::of(&text);
         let start = out.len();
@@ -646,7 +629,7 @@ impl<'k> AmountColumn<'k> {
     /// Observe `number` in `currency`: quantized as the ledger quantizes it
     /// (bean-query's `dcontext.quantize`), then counted towards the
     /// column's precision and integer width.
-    fn update(&mut self, number: Decimal, currency: &'k str, ledger: &mut NumberFormats<'_, 'k>) {
+    fn update(&mut self, number: Number, currency: &'k str, ledger: &mut NumberFormats<'_, 'k>) {
         let mut added = None;
         let slot = self.currencies.get_or_insert_with(currency, || {
             let chars = currency.chars().count();
@@ -659,15 +642,22 @@ impl<'k> AmountColumn<'k> {
             }
         });
         let quantized = slot.ledger.quantize(number);
-        let digits = quantized
-            .mantissa()
-            .unsigned_abs()
-            .checked_ilog10()
-            .map_or(1, |d| i64::from(d) + 1);
-        let integer = usize::try_from(digits - i64::from(quantized.scale())).unwrap_or(0);
+        let integer = quantized
+            .abs()
+            .to_string()
+            .split('.')
+            .next()
+            .map_or(1, str::len);
         slot.integer_max = slot.integer_max.max(integer);
         if let Some(chars) = added {
             self.currency_width = self.currency_width.max(chars);
+            // The inventory renderer can already have requested extra places
+            // to keep a nonzero holding visible. Preserve that choice.
+            if let Some(dp) = slot.ledger.precision()
+                && self.ctx.get_precision(currency).is_none()
+            {
+                self.ctx.set_fixed_precision(currency, dp);
+            }
         }
         self.ctx.update(quantized, currency);
     }
@@ -719,7 +709,7 @@ impl<'k> AmountColumn<'k> {
     }
 
     /// Append `number currency`, aligned.
-    fn format(&mut self, number: Decimal, currency: &str, out: &mut String) {
+    fn format(&mut self, number: Number, currency: &str, out: &mut String) {
         let Some((format, chars)) = self
             .currencies
             .get_mut(currency)
@@ -764,12 +754,12 @@ impl<'k> PositionColumn<'k> {
     }
 
     /// Observe `number` units of `lot`'s currency at `lot`'s cost.
-    fn update(&mut self, number: Decimal, lot: &'k Position, ledger: &mut NumberFormats<'_, 'k>) {
+    fn update(&mut self, number: Number, lot: &'k Position, ledger: &mut NumberFormats<'_, 'k>) {
         self.units
             .update(number, lot.units.currency.as_str(), ledger);
         if let Some(cost) = &lot.cost {
             self.cost
-                .update(cost.number, cost.currency.as_str(), ledger);
+                .update(cost.number.clone(), cost.currency.as_str(), ledger);
         }
     }
 
@@ -781,13 +771,14 @@ impl<'k> PositionColumn<'k> {
     }
 
     /// Append `number` units of `lot`'s currency at `lot`'s cost.
-    fn format(&mut self, number: Decimal, lot: &Position, out: &mut String) {
+    fn format(&mut self, number: Number, lot: &Position, out: &mut String) {
         let start = out.len();
         self.units.format(number, lot.units.currency.as_str(), out);
         match &lot.cost {
             Some(cost) => {
                 out.push_str(" {");
-                self.cost.format(cost.number, cost.currency.as_str(), out);
+                self.cost
+                    .format(cost.number.clone(), cost.currency.as_str(), out);
                 out.push('}');
             }
             None => pad_from(out, start, self.width),
@@ -833,6 +824,13 @@ impl<'k> InventoryColumn<'k> {
                     most: 0,
                     in_row: 0,
                 });
+            let format = ledger.inventory_format(pos.number.clone(), units);
+            let ctx = &mut currency.column.units.ctx;
+            if format != ledger.get(units)
+                && let Some(dp) = format.precision()
+            {
+                ctx.set_fixed_precision(units, dp.max(ctx.get_precision(units).unwrap_or(0)));
+            }
             currency.column.update(pos.number, pos.lot, ledger);
             currency.in_row += 1;
         }
@@ -865,7 +863,7 @@ impl<'k> InventoryColumn<'k> {
                     out.push_str(LIST_SEP);
                 }
                 if let Some(currency) = self.currencies.get_mut(pos.currency()) {
-                    currency.column.format(pos.number, pos.lot, out);
+                    currency.column.format(pos.number.clone(), pos.lot, out);
                 }
             }
             pad_from(out, start, self.width);
@@ -885,7 +883,7 @@ impl<'k> InventoryColumn<'k> {
                     out.push_str(LIST_SEP);
                 }
                 first = false;
-                column.format(pos.number, pos.lot, out);
+                column.format(pos.number.clone(), pos.lot, out);
                 shown += 1;
                 next += 1;
             }
@@ -903,7 +901,7 @@ impl<'k> InventoryColumn<'k> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{Amount, Cost, Inventory};
     use std::sync::Arc;
 
@@ -1040,10 +1038,10 @@ mod tests {
     /// each currency in its own slot, alphabetical, an absent one blank.
     #[test]
     fn test_inventory_slots_align_currencies_across_rows() {
-        let inv = |amounts: &[(rust_decimal::Decimal, &str)]| {
+        let inv = |amounts: &[(rustledger_core::Number, &str)]| {
             let mut inv = Inventory::new();
             for (n, c) in amounts {
-                inv.add(Position::simple(Amount::new(*n, *c))).expect("add");
+                inv.add(Position::simple(Amount::new(n.clone(), *c)));
             }
             Value::Inventory(Arc::new(inv))
         };
@@ -1085,13 +1083,13 @@ mod tests {
             "tags".into(),
         ]);
         result.add_row(vec![
-            Value::Integer(7),
+            Value::Number(7.into()),
             Value::Boolean(true),
             Value::Date(rustledger_core::NaiveDate::constant(2024, 1, 2)),
             Value::StringSet(vec!["trip".into(), "food".into()]),
         ]);
         result.add_row(vec![
-            Value::Integer(-120),
+            Value::Number((-120).into()),
             Value::Boolean(false),
             Value::Null,
             Value::StringSet(Vec::new()),

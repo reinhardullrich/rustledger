@@ -36,7 +36,7 @@ rustledger-plugin-types = "0.25"
 rmp-serde = "1"
 ```
 
-**Version compatibility**: Use the same minor version as your target rustledger host (e.g., `0.25.x` types for rustledger `0.25.x`). What must match is the wire ABI, `ABI_VERSION`, which the host checks before it runs the plugin: it is 3 since rustledger 0.25 (notes carry tags and links, and `PluginOptions` carries the ledger's tolerance options), so a guest built against `0.24` or older types is refused with an error asking for a rebuild.
+**Version compatibility**. This fork uses wire ABI 4. Rebuild guests against the matching plugin types. The host checks `ABI_VERSION` before running a plugin. Legacy tolerance options are no longer part of the wire format.
 
 ## Directive Plugin Quick Start
 

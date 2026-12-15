@@ -362,7 +362,7 @@ fn tfidf_row(tokens: &[String], vocab: &HashMap<String, usize>, idf: &[f64]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal::Decimal;
+    use rustledger_core::Number;
     use rustledger_core::{Amount, NaiveDate, Posting, Transaction};
 
     fn make_txn(
@@ -376,7 +376,7 @@ mod tests {
         let mut txn = Transaction::new("2024-01-15".parse::<NaiveDate>().unwrap(), narration)
             .with_synthesized_posting(Posting::new(
                 from_account,
-                Amount::new("-50.00".parse::<Decimal>().unwrap(), "USD"),
+                Amount::new("-50.00".parse::<Number>().unwrap(), "USD"),
             ))
             .with_synthesized_posting(Posting::auto(to_account));
         if let Some(payee) = payee {

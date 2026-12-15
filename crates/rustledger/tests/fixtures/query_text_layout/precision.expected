@@ -3,7 +3,7 @@ account                     position
 --------  -------------------------------------------
 Assets:A          -0.004    USD                      
 Assets:A           1.500    USD                      
-Income:X          -1.500    USD                      
+Income:X          -1.496    USD                      
 Assets:B           1        AA                       
 Assets:B           0.000001 BTC                      
 Assets:B           1        HOOL         { 1.000 USD}
@@ -26,7 +26,7 @@ account                     position                       cost(position)       
 --------  -------------------------------------------  ---------------------  ------------------------------
 Assets:A          -0.004    USD                                -0.004    USD          -0.004    USD         
 Assets:A           1.500    USD                                 1.500    USD           1.500    USD         
-Income:X          -1.500    USD                                -1.500    USD          -1.500    USD         
+Income:X          -1.496    USD                                -1.496    USD          -1.496    USD         
 Assets:B           1        AA                                  1        AA            1        AA          
 Assets:B           0.000001 BTC                                 0.000001 BTC           0.000001 BTC         
 Assets:B           1        HOOL         { 1.000 USD}           1.000    USD           1        HOOL        
@@ -49,7 +49,7 @@ Income:X           0.000    USD                                 0.000    USD    
 ----------  -  -  --------------------------  --------  -------------------------------------------
 2020-01-01  *  p  Ünïcödé payee with àccents  Assets:A          -0.004    USD                      
 2020-01-01  *  p  Ünïcödé payee with àccents  Assets:A           1.500    USD                      
-2020-01-01  *  p  Ünïcödé payee with àccents  Income:X          -1.500    USD                      
+2020-01-01  *  p  Ünïcödé payee with àccents  Income:X          -1.496    USD                      
 2020-01-02  *  q  big                         Assets:B           1        AA                       
 2020-01-02  *  q  big                         Assets:B           0.000001 BTC                      
 2020-01-02  *  q  big                         Assets:B           1        HOOL         { 1.000 USD}
@@ -72,7 +72,7 @@ Income:X           0.000    USD                                 0.000    USD    
 ----------  --------  -----------------  ------------
 2020-01-01  Assets:A          -0.004     USD         
 2020-01-01  Assets:A           1.5       USD         
-2020-01-01  Income:X          -1.5       USD         
+2020-01-01  Income:X          -1.496     USD         
 2020-01-02  Assets:B           1         AA          
 2020-01-02  Assets:B           0.000001  BTC         
 2020-01-02  Assets:B           1         HOOL        
@@ -95,17 +95,17 @@ account                                                                         
 --------  ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 Assets:A           1.496 USD                                                                                                                                                                                          
 Assets:B   1 AA   0.000001 BTC   2 HOOL { 4.00  EUR}   1 HOOL { 3.500 USD}   1 HOOL { 2.000 USD}   1 HOOL { 1.000 USD}   7 LONGCURRENCY { 2.25 EUR}  -7 LONGCURRENCY { 2.25 EUR}   123456789.120 USD  -1 ZZ           
-Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.120 USD   1 ZZ                                                                                                                                                  
+Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.116 USD   1 ZZ                                                                                                                                                  
 ### QUERY: SELECT account, sum(position) AS total GROUP BY account ORDER BY account
 account                                                                                                      total                                                                                                    
 --------  ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 Assets:A           1.496 USD                                                                                                                                                                                          
 Assets:B   1 AA   0.000001 BTC   2 HOOL { 4.00  EUR}   1 HOOL { 3.500 USD}   1 HOOL { 2.000 USD}   1 HOOL { 1.000 USD}   7 LONGCURRENCY { 2.25 EUR}  -7 LONGCURRENCY { 2.25 EUR}   123456789.120 USD  -1 ZZ           
-Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.120 USD   1 ZZ                                                                                                                                                  
+Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.116 USD   1 ZZ                                                                                                                                                  
 ### QUERY: SELECT sum(position)
                                                                              sum(position)                                                                             
 -----------------------------------------------------------------------------------------------------------------------------------------------------------------------
--8.00 EUR   2 HOOL { 4.00  EUR}   1 HOOL { 3.500 USD}   1 HOOL { 2.000 USD}   1 HOOL { 1.000 USD}   7 LONGCURRENCY { 2.25 EUR}  -7 LONGCURRENCY { 2.25 EUR}  -6.504 USD
+-8.00 EUR   2 HOOL { 4.00  EUR}   1 HOOL { 3.500 USD}   1 HOOL { 2.000 USD}   1 HOOL { 1.000 USD}   7 LONGCURRENCY { 2.25 EUR}  -7 LONGCURRENCY { 2.25 EUR}  -6.500 USD
 ### QUERY: SELECT currency, sum(number) GROUP BY currency ORDER BY currency
   currency    sum(numbe
 ------------  ---------
@@ -114,7 +114,7 @@ BTC            0.000000
 EUR           -8       
 HOOL           5       
 LONGCURRENCY   0       
-USD           -6.5040  
+USD           -6.5000  
 ZZ             0       
 ### QUERY: SELECT account, count(*) GROUP BY account ORDER BY account
 account   co
@@ -197,7 +197,7 @@ Income:X  FALSE  FALSE
 -----------------  -----------------  -----------------
         -0.004             -0.008              0.004   
          1.5                3.0               -1.5     
-        -1.5               -3.0                1.5     
+        -1.496             -2.992              1.496   
          1                  2                 -1       
          0.000001           0.000002          -0.000001
          1                  2                 -1       
@@ -266,7 +266,7 @@ account                           units(sum(position))                          
 --------  -------------------------------------------------------------------  ----------------------------------------------------------
 Assets:A           1.496 USD                                                                                             1.496 USD       
 Assets:B   1 AA   0.000001 BTC   5 HOOL   123456789.120 USD  -1 ZZ              1 AA   0.000001 BTC   8.00 EUR   123456795.620 USD  -1 ZZ
-Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.120 USD   1 ZZ           -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.120 USD   1 ZZ
+Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.116 USD   1 ZZ           -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.116 USD   1 ZZ
 ### QUERY: SELECT date, narration WHERE FALSE
 ### QUERY: SELECT length(narration), narration ORDER BY date, account, currency, number
 le          narration         
@@ -304,14 +304,14 @@ account    first(position)    last(posit
 --------  ------------------  ----------
 Assets:A           1.500 USD  -0.000 USD
 Assets:B   123456789.120 USD   1     AA 
-Income:X          -1.500 USD   0.000 USD
+Income:X          -1.496 USD   0.000 USD
 ### QUERY: SELECT account, number ORDER BY number, account
 account         number     
 --------  -----------------
 Income:X  -123456795.62    
 Income:X          -8       
 Assets:B          -7       
-Income:X          -1.5     
+Income:X          -1.496   
 Assets:B          -1       
 Income:X          -1       
 Assets:A          -0.004   
@@ -367,14 +367,14 @@ account                           sum(units(position))
 --------  -------------------------------------------------------------------
 Assets:A           1.496 USD                                                 
 Assets:B   1 AA   0.000001 BTC   5 HOOL   123456789.120 USD  -1 ZZ           
-Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.120 USD   1 ZZ         
+Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.116 USD   1 ZZ         
 ### QUERY: SELECT narration, number WHERE number < 0 ORDER BY number, narration
         narration                 number     
 --------------------------  -----------------
 big                         -123456795.62    
 big                                 -8       
 big                                 -7       
-Ünïcödé payee with àccents          -1.5     
+Ünïcödé payee with àccents          -1.496   
 big                                 -1       
 big                                 -1       
 Ünïcödé payee with àccents          -0.004   
@@ -418,7 +418,7 @@ big                                 -0.000001
 -7             LONGCURRENCY
 7              LONGCURRENCY
 -123456795.62  USD         
--1.5           USD         
+-1.496         USD         
 -0.004         USD         
 -0.0001        USD         
 0.0001         USD         
@@ -442,13 +442,13 @@ account                                                                         
 --------  ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 Assets:A           1.496 USD                                                                                                                                                                                          
 Assets:B   1 AA   0.000001 BTC   2 HOOL { 4.00  EUR}   1 HOOL { 3.500 USD}   1 HOOL { 2.000 USD}   1 HOOL { 1.000 USD}   7 LONGCURRENCY { 2.25 EUR}  -7 LONGCURRENCY { 2.25 EUR}   123456789.120 USD  -1 ZZ           
-Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.120 USD   1 ZZ                                                                                                                                                  
+Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.116 USD   1 ZZ                                                                                                                                                  
 ### QUERY: BALANCES AT cost
 account                      SUM(cost(position))                    
 --------  ----------------------------------------------------------
 Assets:A                                            1.496 USD       
 Assets:B   1 AA   0.000001 BTC   8.00 EUR   123456795.620 USD  -1 ZZ
-Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.120 USD   1 ZZ
+Income:X  -1 AA  -0.000001 BTC  -8.00 EUR  -123456797.116 USD   1 ZZ
 ### QUERY: JOURNAL 'Assets'
    date     f  M   MAXWIDTH(narration, 80)    account                     position                                                                                                                balance                                                                                             
 ----------  -  -  --------------------------  --------  -------------------------------------------  -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

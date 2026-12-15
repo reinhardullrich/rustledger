@@ -570,16 +570,41 @@ fn check_and_verify_accept(posted: &str) -> (bool, bool) {
 }
 
 #[test]
-fn test_verify_balance_tolerance_agrees_with_check_on_extra_precision() {
-    // A four-decimal FX amount 0.0049 away from the 2-decimal statement:
-    // `check` accepts the assertion, so `verify` must too.
-    assert_eq!(check_and_verify_accept("100.0049"), (true, true));
+fn check_and_verify_reject_an_unexplained_subcent_difference() {
+    assert_eq!(check_and_verify_accept("100.0049"), (false, false));
 }
 
 #[test]
-fn test_verify_balance_tolerance_agrees_with_check_at_the_boundary() {
-    // Beancount's tolerance for a 2-decimal `balance` is 0.01, inclusive:
-    // 0.01 off is accepted by both, 0.02 off is rejected by both.
-    assert_eq!(check_and_verify_accept("100.01"), (true, true));
+fn check_and_verify_require_exact_agreement() {
+    assert_eq!(check_and_verify_accept("100.00"), (true, true));
+    assert_eq!(check_and_verify_accept("100.01"), (false, false));
     assert_eq!(check_and_verify_accept("100.02"), (false, false));
+}
+
+#[test]
+fn failed_mid_period_assertion_blocks_linking_even_when_the_close_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = tolerance_ledger(dir.path(), "100.00");
+    let source = std::fs::read_to_string(&ledger).unwrap()
+        + "\n2026-11-18 balance Assets:Wise  100.01 ~ 0 USD\n";
+    std::fs::write(&ledger, &source).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout(&verify_in(dir.path(), &["-f", "json"]), 1)).unwrap();
+    let account = &report["accounts"][0];
+    assert_eq!(account["ok"], false);
+    assert_eq!(account["statements"][0]["would_settle"], false);
+    assert!(
+        account["statements"][0]["issues"][0]
+            .as_str()
+            .unwrap()
+            .contains("2026-11-18")
+    );
+    let result = Command::new(common::rledger_binary())
+        .arg("settle")
+        .arg(&ledger)
+        .arg("--write")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), source);
 }

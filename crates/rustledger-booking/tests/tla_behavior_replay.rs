@@ -20,8 +20,8 @@
 //! exactly the implementation's unused-pad error (beancount-aligned) and
 //! nothing else; all other behaviors must be error-free.
 
-use rust_decimal::Decimal;
 use rustledger_booking::process_pads;
+use rustledger_core::Number;
 use rustledger_core::{
     Amount, Balance, Directive, IncompleteAmount, NaiveDate, Pad, Posting, Spanned, Transaction,
     naive_date,
@@ -64,7 +64,7 @@ fn txn(date: NaiveDate, amount: i64) -> Directive {
         Spanned::synthesized(Posting {
             account: account.into(),
             units: Some(IncompleteAmount::Complete(Amount::new(
-                Decimal::from(number),
+                Number::from(number),
                 "USD",
             ))),
             cost: None,
@@ -87,12 +87,12 @@ fn txn(date: NaiveDate, amount: i64) -> Directive {
 }
 
 /// Sum a transaction's postings on ACCOUNT.
-fn account_units(t: &Transaction) -> Decimal {
+fn account_units(t: &Transaction) -> Number {
     t.postings
         .iter()
         .filter(|p| p.account.as_ref() == ACCOUNT)
         .filter_map(|p| p.amount())
-        .map(|a| a.number)
+        .map(|a| a.number.clone())
         .sum()
 }
 
@@ -157,7 +157,7 @@ fn replay_every_pad_behavior() {
                     directives.push(Directive::Balance(Balance::new(
                         date,
                         ACCOUNT,
-                        Amount::new(Decimal::from(asserted), "USD"),
+                        Amount::new(Number::from(asserted), "USD"),
                     )));
                     if pad_pending {
                         if asserted == actual {
@@ -199,25 +199,25 @@ fn replay_every_pad_behavior() {
 
         // Zero-difference pads may or may not synthesize a transaction; only
         // nonzero expected pads are structural.
-        let synthesized: Vec<Decimal> = result
+        let synthesized: Vec<Number> = result
             .padding_transactions
             .iter()
             .map(account_units)
             .collect();
-        let expected: Vec<Decimal> = expected_pads
+        let expected: Vec<Number> = expected_pads
             .iter()
             .filter(|p| **p != 0)
-            .map(|p| Decimal::from(*p))
+            .map(|p| Number::from(*p))
             .collect();
         assert_eq!(
             synthesized, expected,
             "PadCorrect behavior {bi}: synthesized pad amounts diverged"
         );
 
-        let final_balance = Decimal::from(txn_sum) + synthesized.iter().sum::<Decimal>();
+        let final_balance = Number::from(txn_sum) + synthesized.iter().sum::<Number>();
         assert_eq!(
             final_balance,
-            Decimal::from(actual),
+            Number::from(actual),
             "PadCorrect behavior {bi}: final balance diverged from the model"
         );
     }

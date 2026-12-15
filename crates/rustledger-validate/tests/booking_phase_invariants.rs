@@ -19,8 +19,8 @@
 //!    fixed point that validation agrees on.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
 use rustledger_booking::book;
+use rustledger_core::Number;
 use rustledger_core::{
     Amount, BookingMethod, CostNumber, CostSpec, Directive, NaiveDate, Open, Posting,
     PriceAnnotation, Transaction,
@@ -40,7 +40,7 @@ const ACCOUNTS: &[&str] = &[
 
 fn amount(currency: &'static str) -> impl Strategy<Value = Amount> {
     (1i64..100_000, 0u32..3)
-        .prop_map(move |(n, scale)| Amount::new(Decimal::new(n, scale), currency))
+        .prop_map(move |(n, scale)| Amount::new(Number::new(n, scale), currency))
 }
 
 /// Transactions that exercise the booker:
@@ -84,7 +84,7 @@ fn txn() -> impl Strategy<Value = Transaction> {
         (1u32..28, amount("HOOL"), 1i64..100_000, 0u32..3).prop_map(|(day, units, n, scale)| {
             let cost = CostSpec::empty()
                 .with_number(CostNumber::PerUnit {
-                    value: Decimal::new(n, scale),
+                    value: Number::new(n, scale),
                 })
                 .with_currency("USD");
             Transaction::new(date(day), "cost")
@@ -100,7 +100,7 @@ fn txn() -> impl Strategy<Value = Transaction> {
         (1u32..28, amount("HOOL"), 1i64..1_000_000, 0u32..2).prop_map(|(day, units, n, scale)| {
             let cost = CostSpec::empty()
                 .with_number(CostNumber::Total {
-                    value: Decimal::new(n, scale),
+                    value: Number::new(n, scale),
                 })
                 .with_currency("USD");
             Transaction::new(date(day), "total_cost")

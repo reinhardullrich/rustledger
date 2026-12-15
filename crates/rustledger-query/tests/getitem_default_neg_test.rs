@@ -4,8 +4,8 @@
 //! `beanquery/query_env.py`. Expected values are bean-query's (beanquery
 //! 0.2.0 on beancount 3.2.3) on the same ledger.
 
-use rust_decimal_macros::dec;
 use rustledger_booking::BookingEngine;
+use rustledger_core::dec;
 use rustledger_core::{Amount, BookingMethod, Cost, Directive, Inventory, Position};
 use rustledger_query::{Executor, Value, parse};
 
@@ -64,14 +64,12 @@ fn s(text: &str) -> Value {
     Value::String(text.to_string())
 }
 
-fn amount(number: rust_decimal::Decimal, currency: &str) -> Amount {
+fn amount(number: rustledger_core::Number, currency: &str) -> Amount {
     Amount::new(number, currency)
 }
 
 fn inventory(positions: Vec<Position>) -> Value {
-    Value::Inventory(std::sync::Arc::new(
-        Inventory::try_from_positions(positions).unwrap(),
-    ))
+    Value::Inventory(std::sync::Arc::new(Inventory::from_positions(positions)))
 }
 
 /// The #2699 query: the default stands in for the missing key.
@@ -94,7 +92,7 @@ fn getitem_default_for_a_missing_key() {
         .into_iter()
         .map(|row| row[0].clone())
         .collect();
-    assert_eq!(got, vec![s("priced"), Value::Integer(5)]);
+    assert_eq!(got, vec![s("priced"), Value::Number(5.into())]);
 }
 
 /// Python's `dict.get(key, default)`: a key that is present keeps its value
@@ -121,7 +119,7 @@ fn getitem_default_on_an_inventory() {
     assert_eq!(
         rows("SELECT getitem(balance, 'JPY', 0), getitem(balance, 'EUR', 0) LIMIT 1"),
         vec![vec![
-            Value::Integer(0),
+            Value::Number(0.into()),
             Value::Amount(amount(dec!(-10.00), "EUR")),
         ]]
     );

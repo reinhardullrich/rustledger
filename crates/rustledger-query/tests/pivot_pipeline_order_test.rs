@@ -28,7 +28,7 @@
 //! So matching bean-query here is a package deal that includes silently
 //! ignoring an explicit clause. Recorded in `docs/reference/compatibility.md`.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, QueryResult, parse};
 

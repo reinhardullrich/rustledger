@@ -1109,14 +1109,14 @@ mod tests {
         ignore = "rkyv#436: Stacked Borrows rejects rkyv relative pointers; miri.yml runs this under Tree Borrows"
     )]
     fn test_boxed_decimal_tolerance_roundtrips_through_the_archive() {
-        use crate::{Amount, Balance, Decimal, NaiveDate};
-        let tol = Decimal::new(15, 3);
+        use crate::{Amount, Balance, NaiveDate, Number};
+        let tol = Number::new(15, 3);
         let bal = Balance::new(
             NaiveDate::constant(2024, 1, 2),
             "Assets:A",
-            Amount::new(Decimal::new(100, 2), "USD"),
+            Amount::new(Number::new(100, 2), "USD"),
         )
-        .with_tolerance(tol);
+        .with_tolerance(tol.clone());
         let bytes = to_bytes_with_string_table(&bal).unwrap();
         let back: Balance = from_bytes_with_string_table(&bytes).unwrap();
         assert_eq!(back.tolerance(), Some(tol));
@@ -1164,92 +1164,57 @@ mod tests {
     }
 }
 
-// rkyv wrapper for rust_decimal::Decimal - serialize as fixed 16 bytes
+// Cache exact numeric text, including reduced rational numbers.
 #[cfg(feature = "rkyv")]
-pub use rkyv_decimal::AsDecimal;
-
+pub use rkyv_number::AsNumber;
 #[cfg(feature = "rkyv")]
-mod rkyv_decimal {
-    use rkyv::Place;
-    use rkyv::rancor::Fallible;
-    use rkyv::with::{ArchiveWith, DeserializeWith, SerializeWith};
-    use rust_decimal::Decimal;
+mod rkyv_number {
+    use crate::Number;
+    use rkyv::{
+        Place, SerializeUnsized,
+        rancor::{Fallible, Source},
+        string::{ArchivedString, StringResolver},
+        with::{ArchiveWith, DeserializeWith, SerializeWith},
+    };
+    /// Archive exact numbers without a fixed-width coefficient limit.
+    pub struct AsNumber;
 
-    /// Wrapper to serialize `Decimal` as fixed 16-byte binary with rkyv.
-    /// This is more compact and faster than string serialization.
-    pub struct AsDecimal;
-
-    impl ArchiveWith<Decimal> for AsDecimal {
-        type Archived = [u8; 16];
-        type Resolver = [(); 16];
-
-        fn resolve_with(field: &Decimal, resolver: Self::Resolver, out: Place<Self::Archived>) {
-            let bytes = field.serialize();
-            // Use rkyv's Archive impl for [u8; 16] which handles this safely
-            rkyv::Archive::resolve(&bytes, resolver, out);
-        }
+    macro_rules! archive_number {
+        ($ty:ty) => {
+            impl ArchiveWith<$ty> for AsNumber {
+                type Archived = ArchivedString;
+                type Resolver = StringResolver;
+                fn resolve_with(field: &$ty, resolver: Self::Resolver, out: Place<Self::Archived>) {
+                    ArchivedString::resolve_from_str(&field.to_string(), resolver, out);
+                }
+            }
+            impl<S: Fallible + ?Sized> SerializeWith<$ty, S> for AsNumber
+            where
+                S::Error: Source,
+                str: SerializeUnsized<S>,
+            {
+                fn serialize_with(field: &$ty, s: &mut S) -> Result<StringResolver, S::Error> {
+                    ArchivedString::serialize_from_str(&field.to_string(), s)
+                }
+            }
+            impl<D: Fallible + ?Sized> DeserializeWith<ArchivedString, $ty, D> for AsNumber
+            where
+                D::Error: Source,
+            {
+                fn deserialize_with(field: &ArchivedString, _: &mut D) -> Result<$ty, D::Error> {
+                    field
+                        .as_str()
+                        .parse::<Number>()
+                        .map(Into::into)
+                        .map_err(|e| {
+                            D::Error::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                        })
+                }
+            }
+        };
     }
-
-    impl<S> SerializeWith<Decimal, S> for AsDecimal
-    where
-        S: Fallible + ?Sized,
-    {
-        fn serialize_with(
-            _field: &Decimal,
-            _serializer: &mut S,
-        ) -> Result<Self::Resolver, S::Error> {
-            // No extra serialization needed - data is inlined
-            Ok([(); 16])
-        }
-    }
-
-    impl<D> DeserializeWith<[u8; 16], Decimal, D> for AsDecimal
-    where
-        D: Fallible + ?Sized,
-    {
-        fn deserialize_with(field: &[u8; 16], _deserializer: &mut D) -> Result<Decimal, D::Error> {
-            Ok(Decimal::deserialize(*field))
-        }
-    }
-
-    // A boxed decimal (`Balance`'s rare tolerance) archives exactly as an
-    // inline one: the box is a memory-layout choice, not part of the cache.
-    impl ArchiveWith<Box<Decimal>> for AsDecimal {
-        type Archived = [u8; 16];
-        type Resolver = [(); 16];
-
-        fn resolve_with(
-            field: &Box<Decimal>,
-            resolver: Self::Resolver,
-            out: Place<Self::Archived>,
-        ) {
-            <Self as ArchiveWith<Decimal>>::resolve_with(field, resolver, out);
-        }
-    }
-
-    impl<S> SerializeWith<Box<Decimal>, S> for AsDecimal
-    where
-        S: Fallible + ?Sized,
-    {
-        fn serialize_with(
-            _field: &Box<Decimal>,
-            _serializer: &mut S,
-        ) -> Result<Self::Resolver, S::Error> {
-            Ok([(); 16])
-        }
-    }
-
-    impl<D> DeserializeWith<[u8; 16], Box<Decimal>, D> for AsDecimal
-    where
-        D: Fallible + ?Sized,
-    {
-        fn deserialize_with(
-            field: &[u8; 16],
-            _deserializer: &mut D,
-        ) -> Result<Box<Decimal>, D::Error> {
-            Ok(Box::new(Decimal::deserialize(*field)))
-        }
-    }
+    archive_number!(Number);
+    archive_number!(Box<Number>);
 }
 
 // rkyv wrapper for jiff::civil::Date (re-exported as NaiveDate) - serialize

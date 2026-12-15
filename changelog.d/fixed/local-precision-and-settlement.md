@@ -1,0 +1,7 @@
+- **Preserve precision and existing links during import and reconciliation.**
+  - Keep small amounts across large offsetting postings in balances, holdings and queries. Reject lossy journal arithmetic and OFX amounts.
+  - Stop reports on failed balance assertions and prevent settlement when a statement contains a failed assertion. Keep existing transfer pairs intact when importing another account.
+  - Reject CSV rows with conflicting currency markers or amounts that exceed a custom pattern. Check debit and credit fields before subtracting them.
+  - Reject incomplete CSV digit groups and ambiguous formats such as `0,00`. Use a locale for decimal commas.
+  - Apply the same lot merges to position sums and running balances from the default query source and the postings table. Preserve booking order through sorted subqueries, saved tables and unchanged positions in `COALESCE`.
+  - Share unchanged FIFO lots across running balances when a later sale merges lots.

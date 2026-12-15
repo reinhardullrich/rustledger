@@ -52,7 +52,7 @@ pub use compare::{
 // `mismatched_currency_errors`' case — an argument no public API can even
 // build.
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Account, CalendarPeriod, Currency, Directive, MetaValue, NaiveDate};
 use std::collections::BTreeMap;
 
@@ -166,7 +166,7 @@ pub struct BudgetEntry {
     /// The interval the amount is stated over.
     pub interval: Interval,
     /// The budgeted amount per interval.
-    pub amount: Decimal,
+    pub amount: Number,
     /// The currency the amount is stated in.
     pub currency: Currency,
 }
@@ -358,12 +358,9 @@ pub fn read_budget(c: &rustledger_core::Custom) -> BudgetRead {
     // a second one. `Int` belongs in this list as much as `Number` and
     // `Amount`: a bare `23` parses as `Int`, and leaving it out let exactly that
     // directive be half-read with no warning.
-    let second_figure = rest.iter().any(|v| {
-        matches!(
-            v,
-            MetaValue::Amount(_) | MetaValue::Number(_) | MetaValue::Int(_)
-        )
-    });
+    let second_figure = rest
+        .iter()
+        .any(|v| matches!(v, MetaValue::Amount(_) | MetaValue::Number(_)));
     let Some(interval) = Interval::parse(interval_raw) else {
         return BudgetRead::Invalid(BudgetError {
             date: c.date,
@@ -386,7 +383,7 @@ pub fn read_budget(c: &rustledger_core::Custom) -> BudgetRead {
             from: c.date,
             account,
             interval,
-            amount: amount.number,
+            amount: amount.number.clone(),
             currency: amount.currency.clone(),
         },
         note,
@@ -400,7 +397,6 @@ fn value_text(v: &MetaValue) -> String {
         MetaValue::Account(a) => a.as_str().to_string(),
         MetaValue::Currency(c) => c.as_str().to_string(),
         MetaValue::Number(n) => n.to_string(),
-        MetaValue::Int(i) => i.to_string(),
         MetaValue::Bool(b) => b.to_string(),
         MetaValue::Date(d) => d.to_string(),
         MetaValue::Amount(a) => format!("{} {}", a.number, a.currency),
@@ -665,38 +661,16 @@ impl Budgets {
 
     /// Accrue the budgeted amount for one `(account, currency)` over `[from, to)`.
     ///
-    /// Conceptually this is Fava's per-day accrual — every day contributes
-    /// `amount / days_in_its_calendar_interval` — which is what makes an arbitrary
-    /// window pro-rate with no special case. It is evaluated **per contiguous
-    /// segment** rather than per day, though, because summing `400/29` twenty-nine
-    /// times does not recover exactly `400` in decimal arithmetic: the residue
-    /// surfaced as `399.99999999999999999999999997` in machine output. A segment
-    /// contributes `amount × days_in_segment / days_in_interval` — multiplying
-    /// before dividing, so a fully covered interval is exactly `amount` — which is
-    /// mathematically identical to the day-by-day sum but exact at the boundaries
-    /// that matter most (a whole month of a monthly budget IS the monthly figure).
-    ///
-    /// Segments break at whichever comes first: the end of the calendar interval,
-    /// the start of a superseding budget, or the end of the window.
+    /// Each segment contributes its exact share of the calendar interval.
+    /// Split at each budget change or calendar boundary.
     #[must_use]
-    /// `None` if the arithmetic leaves `Decimal`'s range, which only an absurd
-    /// declared amount can cause. Saturating instead would print a figure wrong
-    /// by an unbounded factor as though it were authoritative — a two-month
-    /// window and a one-month window both clamping to `Decimal::MAX` look
-    /// identical on screen.
-    pub fn accrue(
-        &self,
-        account: &str,
-        currency: &str,
-        from: NaiveDate,
-        to: NaiveDate,
-    ) -> Option<Decimal> {
+    pub fn accrue(&self, account: &str, currency: &str, from: NaiveDate, to: NaiveDate) -> Number {
         let next_day = |d: NaiveDate| d.checked_add(jiff::Span::new().days(1)).unwrap_or(d);
         let days_between = |a: NaiveDate, b: NaiveDate| {
             i64::from(a.until((jiff::Unit::Day, b)).map_or(0, |s| s.get_days()))
         };
 
-        let mut total = Decimal::ZERO;
+        let mut total = Number::ZERO;
         let mut cursor = from;
         while cursor < to {
             let Some(b) = self.in_force(account, currency, cursor) else {
@@ -723,7 +697,7 @@ impl Budgets {
             //
             // Two earlier spellings were both wrong. Propagating `None` threw away
             // the whole total, so `--to 9999-12-31` reported nothing for a budget
-            // that had accrued 9,570,000.00, and the caller blamed `Decimal`
+            // that had accrued 9,570,000.00, and the caller blamed `Number`
             // overflow. Breaking out kept the earlier periods but silently dropped
             // the final one: extending the window by a month added 0.00 budget,
             // and a window lying entirely inside that period reported a live
@@ -754,21 +728,13 @@ impl Budgets {
             // test is kept because skipping the arithmetic entirely is clearer
             // than relying on `0 * amount / days` to vanish.
             if seg_days > 0 {
-                let num = Decimal::from(seg_days);
-                let den = Decimal::from(interval_days);
-                // Multiply-before-divide is what makes a fully covered interval
-                // come to exactly `amount`, and the fallback for when that
-                // product overflows — above about MAX/366 for a budget amount,
-                // which comes from the ledger and must never panic the CLI —
-                // both live in `prorate`. This was the first of the two
-                // independent copies of that reasoning; the other was in
-                // `rustledger-booking`'s gains (#2346).
-                let seg = rustledger_booking::prorate(b.amount, num, den)?;
-                total = total.checked_add(seg)?;
+                let num = Number::from(seg_days);
+                let den = Number::from(interval_days);
+                total += &b.amount * num / den;
             }
             cursor = seg_end;
         }
-        Some(total)
+        total
     }
 }
 

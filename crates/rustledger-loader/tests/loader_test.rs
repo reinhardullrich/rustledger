@@ -2306,7 +2306,7 @@ fn same_date_reordering_does_not_change_which_lot_hifo_selects() {
     };
     assert_eq!(
         *value,
-        rust_decimal::Decimal::new(5000, 2),
+        rustledger_core::Number::new(5000, 2),
         "HIFO must take the 50.00 lot -- the only one bought before this sale. \
          Taking 80.00 means a same-date buy written later was floated ahead of it."
     );
@@ -2455,7 +2455,7 @@ fn test_non_zero_interpolated_posting_is_preserved() {
         .as_ref()
         .and_then(|u| u.as_amount())
         .expect("filled");
-    assert_eq!(amount.number, rust_decimal::Decimal::from(-50));
+    assert_eq!(amount.number, rustledger_core::Number::from(-50));
 }
 
 // (Test for the INTERPOLATED_MARKER side channel was deleted with the
@@ -2877,11 +2877,7 @@ fn test_units_number_elided_with_cost_is_solved_and_booked() {
         .expect("the cost-carrying posting was not pruned");
     let units = stock.amount().expect("units were filled in");
 
-    assert_eq!(
-        units.number,
-        rust_decimal_macros::dec!(2),
-        "600.00 / 300.00"
-    );
+    assert_eq!(units.number, rustledger_core::dec!(2), "600.00 / 300.00");
     assert_eq!(
         units.currency, "HOOL",
         "written in the posting's own commodity, not the cost currency"
@@ -2938,11 +2934,7 @@ fn test_bare_price_sigil_is_solved_from_the_residual() {
         .and_then(rustledger_core::IncompleteAmount::as_amount)
         .expect("the bare sigil was answered");
 
-    assert_eq!(
-        price.number,
-        rust_decimal_macros::dec!(0.5),
-        "50.00 / 100.00"
-    );
+    assert_eq!(price.number, rustledger_core::dec!(0.5), "50.00 / 100.00");
     assert_eq!(price.currency, "EUR");
 }
 
@@ -2995,7 +2987,7 @@ fn test_units_number_without_currency_keeps_its_number_and_reports_imbalance() {
 
     assert_eq!(
         units.number,
-        rust_decimal_macros::dec!(120.00),
+        rustledger_core::dec!(120.00),
         "the author's number, not the residual"
     );
     assert_eq!(units.currency, "USD");
@@ -3022,7 +3014,7 @@ fn booked_cost(
     ledger: &rustledger_loader::Ledger,
     narration: &str,
     account: &str,
-) -> (rustledger_core::Decimal, Option<rustledger_core::NaiveDate>) {
+) -> (rustledger_core::Number, Option<rustledger_core::NaiveDate>) {
     for directive in &ledger.directives {
         let rustledger_core::Directive::Transaction(txn) = &directive.value else {
             continue;
@@ -3040,6 +3032,7 @@ fn booked_cost(
                 .unwrap_or_else(|| panic!("{narration}: {account} posting has no cost"));
             let per_unit = cost
                 .number
+                .clone()
                 .and_then(|n| n.per_unit())
                 .unwrap_or_else(|| panic!("{narration}: cost carries no per-unit value"));
             return (per_unit, cost.date);
@@ -3067,7 +3060,7 @@ fn test_total_cost_reduction_books_the_lot_its_total_names() {
     let (per_unit, acquired) = booked_cost(&ledger, "sell the dear lot by total", "Assets:Pick");
     assert_eq!(
         per_unit,
-        rust_decimal_macros::dec!(60.00),
+        rustledger_core::dec!(60.00),
         "the total named the 60.00 lot",
     );
     assert_eq!(

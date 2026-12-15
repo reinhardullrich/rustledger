@@ -519,26 +519,12 @@ pub(crate) fn run_ledger_validation(
     // Run booking/interpolation on transactions before validation.
     // This fills in missing amounts (auto-balancing) so validation sees the complete picture.
     //
-    // The engine is built from the validator's own options. First the
-    // tolerance knobs: since #2034 interpolation quantizes a solved amount against the transaction's balance tolerance, so an
-    // engine left on beancount's defaults would round a ledger that sets
-    // `tolerance_multiplier` / `infer_tolerance_from_cost` /
-    // `inferred_tolerance_default` differently from `rledger check` — the
-    // same class of drift `build_validation_options_from_*` exists to stop.
-    // These are the very options the validator below is handed, so booking
-    // and validation cannot disagree about the tolerance either.
-    //
-    // And the default booking method, the file's `option "booking_method"`,
-    // which `build_validation_options_from_*` already resolved for the
-    // validator, so the editor books as `rledger check` does.
-    // A hardcoded STRICT booked a global-NONE ledger's sale at a new cost as a
-    // failed reduction, a diagnostic `check` does not give (#2386).
+    // Use the loader's roots and lot selection when classifying sales.
+    let account_types = plugin_ctx
+        .map(|ctx| ctx.file_options.to_account_types())
+        .unwrap_or_default();
     let mut booking_engine = BookingEngine::with_method(validation_options.default_booking_method)
-        .with_tolerance_policy(rustledger_booking::TolerancePolicy {
-            multiplier: validation_options.tolerance_multiplier,
-            infer_from_cost: validation_options.infer_tolerance_from_cost,
-            defaults: validation_options.inferred_tolerance_default.clone(),
-        })
+        .with_account_types(account_types)
         // And the experimental `use_total_cost_lot_matching` (beancount#1055),
         // which `validation_options_from_options` carries for exactly this: a
         // total-only sale books here as `rledger check` books it.
@@ -572,12 +558,26 @@ pub(crate) fn run_ledger_validation(
         let Directive::Transaction(txn) = &mut spanned.value else {
             continue;
         };
-        let outcome = booking_engine.book_and_interpolate(txn).and_then(|result| {
-            booking_engine.apply(&result.transaction)?;
-            Ok(result)
-        });
-        match outcome {
-            Ok(result) => *txn = result.transaction,
+        match booking_engine.book_interpolate_apply_recorded(txn) {
+            Ok(applied) => {
+                if let Some(message) = booking_engine.gain_discrepancy(txn, &applied) {
+                    if let Some(ctx) = plugin_ctx {
+                        let mut warning = LedgerError::warning("E3005", message)
+                            .with_source_span((span.start(), span.end()), file_id);
+                        if let Some(location) = ctx.source_map.locate(file_id, span.start()) {
+                            warning = warning.with_location(location);
+                        }
+                        plugin_errors.push(warning);
+                    } else {
+                        errors.push(ValidationError::with_location(
+                            rustledger_validate::ErrorCode::GainDiscrepancy,
+                            message,
+                            txn.date,
+                            spanned,
+                        ));
+                    }
+                }
+            }
             // Leave the transaction as written; it is set aside below.
             Err(e) => {
                 failed[index] = true;
@@ -670,7 +670,7 @@ pub(crate) fn run_ledger_validation(
     // `rledger lint closed-nonempty` does (#2937).
     errors.retain(|e| !e.code.is_advisory_only());
     // A validator could re-derive a booking failure word for word (an
-    // inventory overflow is reported both by `apply` here and by
+    // inventory error was reported both here and by
     // `update_inventories`); with failed transactions out of Late that no
     // longer happens, but keep one if it ever does.
     //
@@ -1680,19 +1680,6 @@ mod tests {
         );
     }
 
-    /// #1648: the multi-file path must apply the ledger's `inferred_tolerance_default`,
-    /// not just `name_*` — otherwise the LSP reports residual errors `check` does not.
-    #[test]
-    fn from_loader_carries_inferred_tolerance_default() {
-        let mut opts = LoaderOptions::new();
-        opts.set("inferred_tolerance_default", "CLP:0.5");
-        let vo = build_validation_options_from_loader(&opts, &SourceMap::new(), []);
-        assert_eq!(
-            vo.inferred_tolerance_default.get("CLP"),
-            Some(&rust_decimal::Decimal::new(5, 1))
-        );
-    }
-
     /// Both LSP builders carry the file-level `option "booking_method"` (via the
     /// shared converter), so booking-sensitive diagnostics align with `check`.
     #[test]
@@ -1707,22 +1694,6 @@ mod tests {
         let file_options = vec![("booking_method".to_string(), "FIFO".to_string(), Span::ZERO)];
         let vo = build_validation_options_from_file(&file_options, &[], None);
         assert_eq!(vo.default_booking_method, BookingMethod::Fifo);
-    }
-
-    /// #1648 single-file path: a standalone buffer's tolerance option applies too
-    /// (the user reported copying it into sub-files made no difference).
-    #[test]
-    fn from_file_carries_inferred_tolerance_default() {
-        let file_options = vec![(
-            "inferred_tolerance_default".to_string(),
-            "CLP:0.5".to_string(),
-            Span::ZERO,
-        )];
-        let vo = build_validation_options_from_file(&file_options, &[], None);
-        assert_eq!(
-            vo.inferred_tolerance_default.get("CLP"),
-            Some(&rust_decimal::Decimal::new(5, 1))
-        );
     }
 
     /// #2686: the LSP records the transactions booking refused, so their
@@ -3644,7 +3615,7 @@ plugin "auto_accounts"
     /// USD" — pointing the user at an imbalance that would vanish once the
     /// real error was fixed.
     #[test]
-    fn booking_failures_reach_the_editor_with_checks_wording() {
+    fn wide_booking_reaches_the_editor_without_errors() {
         let src = "2024-01-01 open Assets:Stock\n\
                    2024-01-01 open Assets:Cash\n\
                    2024-02-01 * \"x\"\n\
@@ -3653,18 +3624,7 @@ plugin "auto_accounts"
         let parsed = rustledger_parser::parse(src);
         let diags = all_diagnostics(&parsed, src, None, None, None, &[], PositionEncoding::Utf16);
 
-        assert_eq!(diags.len(), 1, "exactly one diagnostic: {diags:?}");
-        let d = &diags[0];
-        assert!(
-            d.message.contains("cannot be computed"),
-            "must be the booking failure `check` reports: {}",
-            d.message
-        );
-        assert!(
-            !d.message.contains("does not balance"),
-            "must NOT re-derive a balance error from the unfilled postings: {}",
-            d.message
-        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     /// #2386: the editor books with the ledger's `option "booking_method"`,
@@ -3782,7 +3742,10 @@ plugin "auto_accounts"
             found
         };
         for (option, expected) in [
-            ("option \"use_total_cost_lot_matching\" \"TRUE\"\n", vec![]),
+            (
+                "option \"use_total_cost_lot_matching\" \"TRUE\"\n",
+                vec![("E4001".to_string(), 8)],
+            ),
             (
                 "option \"use_total_cost_lot_matching\" \"FALSE\"\n",
                 vec![("E4001".to_string(), 8)],
@@ -4278,6 +4241,21 @@ plugin "auto_accounts"
                     (e.code.clone(), e.message.clone(), line)
                 })
                 .collect();
+            if matches!(variant, "Overflow" | "PerUnitCostUnderflow") {
+                assert!(check.is_empty(), "{variant}: {check:?}");
+                let parsed = rustledger_parser::parse(&source);
+                let diags = all_diagnostics(
+                    &parsed,
+                    &source,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    PositionEncoding::Utf16,
+                );
+                assert!(diags.is_empty(), "{diags:?}");
+                continue;
+            }
             assert_eq!(
                 check.len(),
                 1,

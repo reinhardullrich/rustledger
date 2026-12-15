@@ -442,58 +442,6 @@ impl DeviationOverlay<Lexeme> for DivideByZero {
     }
 }
 
-/// A number beyond the ~28 significant digits rledger's decimal type holds is
-/// rledger's own error (beancount's decimals are arbitrary precision), in
-/// every place a number stands: an amount, a price, a cost, a balance and its
-/// tolerance, a metadata, `custom` or `pushmeta` value. Told by its
-/// `number_error`, never by its wording.
-///
-/// Claimed only on a line beancount reads and reports nothing on. On a line
-/// beancount reports, its errors there are the line's, and the reconciler
-/// pairs them with rledger's diagnostics on their tokens (an invalid token
-/// after the number keeps its name); on a line its recovery skips, it reads
-/// no number either.
-pub(super) struct DecimalPrecision;
-
-impl DeviationOverlay<Lexeme> for DecimalPrecision {
-    fn name(&self) -> &'static str {
-        "decimal-precision"
-    }
-    fn compatibility_section(&self) -> &'static str {
-        "p10-numbers-beyond-28-digits"
-    }
-    fn claim_own_errors(
-        &self,
-        src: &str,
-        errors: &[ParseError],
-        reference: &Reference,
-        own: &mut [bool],
-    ) {
-        // The line index, the quiet lines and the lines with slots (sorted),
-        // built once on the first such error.
-        let mut index: Option<(LineIndex, Vec<u32>, Vec<u32>)> = None;
-        for (e, own) in errors.iter().zip(own.iter_mut()) {
-            if e.number_error == Some(crate::NumberError::BeyondPrecision) {
-                let (lines, quiet, reported) = index.get_or_insert_with(|| {
-                    let lines = LineIndex::new(src);
-                    let quiet = reference.quiet_lines(&lines);
-                    let mut reported: Vec<u32> = reference
-                        .slots
-                        .iter()
-                        .filter(|s| s.kind != SlotKind::StandIn)
-                        .map(|s| s.line)
-                        .collect();
-                    reported.sort_unstable();
-                    (lines, quiet, reported)
-                });
-                let line = lines.line_of(e.span.start());
-                *own =
-                    quiet.binary_search(&line).is_err() && reported.binary_search(&line).is_err();
-            }
-        }
-    }
-}
-
 /// Every overlay, constructed for one parse (some keep per-parse state).
 #[derive(Default)]
 pub(super) struct Overlays {
@@ -517,7 +465,6 @@ impl Overlays {
             &self.bom_in_account,
             &CostMerge,
             &DivideByZero,
-            &DecimalPrecision,
         ]
     }
 }

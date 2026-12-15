@@ -405,7 +405,7 @@ fn balance_tolerance_accepts_one_reading_and_diagnoses_none() {
     );
 }
 
-fn dec_str(s: &str) -> rustledger_core::Decimal {
+fn dec_str(s: &str) -> rustledger_core::Number {
     s.parse().expect("test decimal")
 }
 
@@ -599,11 +599,10 @@ fn test_commodity_precision_metadata_round_trips() {
     let Directive::Commodity(comm) = &parsed.directives[0].value else {
         panic!("expected commodity");
     };
-    // First parse: an unquoted integer literal is `Int(2)`, not a Number/string.
     assert_eq!(
         comm.meta.get("precision"),
-        Some(&MetaValue::Int(2)),
-        "parser must produce Int(2) for unquoted integer metadata"
+        Some(&MetaValue::Number(2.into())),
+        "parser must produce Number(2) for unquoted integer metadata"
     );
 
     // Format the directive and re-parse — the value must survive unchanged.
@@ -614,8 +613,8 @@ fn test_commodity_precision_metadata_round_trips() {
     };
     assert_eq!(
         comm2.meta.get("precision"),
-        Some(&MetaValue::Int(2)),
-        "round-tripped precision must remain Int(2); got formatted: {formatted:?}"
+        Some(&MetaValue::Number(2.into())),
+        "round-tripped precision must remain Number(2); got formatted: {formatted:?}"
     );
 }
 
@@ -653,7 +652,7 @@ fn test_parse_custom_directive() {
 /// covered by `custom_and_pushmeta_reject_taglinks_by_their_own_rules`.
 #[test]
 fn test_custom_directive_preserves_sign_and_tag_link() {
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{Amount, Currency, MetaValue};
 
     let source = r#"2024-01-01 custom "budget" -50.00 USD TRUE"#;
@@ -726,7 +725,7 @@ fn test_parse_custom_string_values_decode_escapes() {
 /// dropped the currency (`5 USD` became `Number(5)`).
 #[test]
 fn test_pushmeta_value_with_currency_is_amount() {
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{Amount, Currency, MetaValue};
 
     let source = r#"
@@ -819,7 +818,7 @@ fn test_parse_transaction_with_cost() {
         assert!(posting.cost.is_some());
         let cost = posting.cost.as_deref().unwrap();
         assert_eq!(
-            cost.number.unwrap().per_unit().unwrap().to_string(),
+            cost.number.clone().unwrap().per_unit().unwrap().to_string(),
             "185.50"
         );
         assert_eq!(cost.currency.as_deref(), Some("USD"));
@@ -1495,8 +1494,8 @@ fn test_reject_incomplete_final_directive_at_eof() {
 /// corrected the parse to carry both components as written.
 #[test]
 fn test_cost_spec_n_hash_t_parses_compound() {
-    use rust_decimal_macros::dec;
     use rustledger_core::CostNumber;
+    use rustledger_core::dec;
 
     let source = "
 2024-01-01 open Assets:Stock

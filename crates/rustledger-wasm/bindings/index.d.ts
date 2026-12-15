@@ -94,7 +94,6 @@ export type BeancountError = {
 export type CellValue =
   | null
   | string
-  | number
   | boolean
   | { number: string; currency: string }
   | { units: AmountValue; cost?: CostValue }
@@ -566,23 +565,8 @@ export type LedgerOptions = {
  * `serde_json::Value` (untyped), this crate emits a typed enum.
  * Unifying the source-of-truth is tracked by issue #1200 item 2.
  *
- * The host's [`rustledger_core::MetaValue`] is richer than the wire
- * type — `Account`/`Currency`/`Tag`/`Link`/`Date`/`Number` all
- * flatten to JSON strings here, matching FFI-WASI behavior. JS
- * consumers that need the strong type info should query the host
- * via a typed API; this enum is the lossy-but-portable view.
- *
- * Untagged on the wire: `"hello"` serializes as a string,
- * `true` as a boolean, `null` as null, and an [`AmountValue`]
- * `{number,currency}` as a plain object. The TypeScript union is
- * `Record<string, string | boolean | {number, currency} | null>` —
- * no raw JSON number arm because `MetaValue::Number` (`Decimal`)
- * stringifies to preserve precision. Issue #1168 proposed
- * `string | number | boolean | null`; we substitute the
- * `{number,currency}` shape for `number` so cost-bearing metadata
- * round-trips cleanly and so JS numeric literals don't silently
- * alias into the wire (see the `meta_value_json_rejects_raw_json_number`
- * test).
+ * Numbers use an exact string inside a single-field object. Amounts also
+ * carry a currency. Plain strings, including numeric-looking text, stay strings.
  */
 export type MetaValueJson =
   | string
@@ -596,6 +580,12 @@ export type MetaValueJson =
        * The currency code.
        */
       currency: string;
+    }
+  | {
+      /**
+       * Decimal or reduced fraction in journal syntax.
+       */
+      number: string;
     }
   | null;
 

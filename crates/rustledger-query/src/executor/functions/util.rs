@@ -2,7 +2,7 @@
 //!
 //! This module includes metadata, conversion, casting, and helper functions.
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{MetaValue, Metadata};
 
 use crate::ast::FunctionCall;
@@ -75,13 +75,7 @@ impl Executor<'_> {
         let loc = loc?;
         match key {
             "filename" => Some(MetaValue::String(loc.filename.clone())),
-            // beanquery's lineno is an integer; emit a true `Int` (the `lineno`
-            // column is also `Integer`). Falls back to `Number` only on the
-            // practically-impossible case of a line number exceeding i64.
-            "lineno" => Some(i64::try_from(loc.lineno).map_or_else(
-                |_| MetaValue::Number(Decimal::from(loc.lineno as u64)),
-                MetaValue::Int,
-            )),
+            "lineno" => Some(MetaValue::Number(Number::from(loc.lineno))),
             _ => None,
         }
     }
@@ -91,28 +85,9 @@ impl Executor<'_> {
         loc.map_or(Value::Null, |l| Value::String(l.filename.clone()))
     }
 
-    /// The line number as an `i64`, saturating to `i64::MAX` only on the
-    /// practically-impossible case of a line number exceeding `i64` — the single,
-    /// overflow-checked replacement for the unchecked `loc.lineno as i64` casts
-    /// (bug #4). Shared by the `lineno` and `location` columns so they can never
-    /// disagree on the same posting.
-    fn lineno_i64(loc: &SourceLocation) -> i64 {
-        i64::try_from(loc.lineno).unwrap_or(i64::MAX)
-    }
-
-    /// The synthetic `lineno` source-location column value, as an `Integer`.
-    /// Reads the `SourceLocation`, never the directive's metadata.
-    ///
-    /// bean-query stores the location in the same dict users write to, so a
-    /// directive carrying `lineno: 999` makes its `lineno` COLUMN report 999
-    /// instead of the real line. We do not match that: a column named
-    /// `lineno` should say where the directive is, not what someone typed.
-    /// Immune by construction rather than by a guard (#2168).
-    ///
-    /// The `meta` map itself does let the user's value win, which DOES match
-    /// bean-query -- `augmented_meta` only fills keys that are absent.
+    /// Source line numbers enter query results as exact numbers.
     pub(crate) fn source_lineno_value(loc: Option<&SourceLocation>) -> Value {
-        loc.map_or(Value::Null, |l| Value::Integer(Self::lineno_i64(l)))
+        loc.map_or(Value::Null, |l| Value::Number(Number::from(l.lineno)))
     }
 
     /// The synthetic `location` source-location column value, `filename:lineno:`
@@ -121,7 +96,7 @@ impl Executor<'_> {
     /// line number as [`Self::source_lineno_value`].
     pub(crate) fn source_location_value(loc: Option<&SourceLocation>) -> Value {
         loc.map_or(Value::Null, |l| {
-            Value::String(format!("{}:{}:", l.filename, Self::lineno_i64(l)))
+            Value::String(format!("{}:{}:", l.filename, l.lineno))
         })
     }
 
@@ -165,8 +140,7 @@ impl Executor<'_> {
         match mv {
             None => Value::Null,
             Some(MetaValue::String(s)) => Value::String(s.clone()),
-            Some(MetaValue::Number(n)) => Value::Number(*n),
-            Some(MetaValue::Int(i)) => Value::Integer(*i),
+            Some(MetaValue::Number(n)) => Value::Number(n.clone()),
             Some(MetaValue::Date(d)) => Value::Date(*d),
             Some(MetaValue::Bool(b)) => Value::Boolean(*b),
             Some(MetaValue::Amount(a)) => Value::Amount(a.clone()),
@@ -189,7 +163,6 @@ impl Executor<'_> {
     pub(crate) fn value_to_str(val: &Value) -> Result<Value, QueryError> {
         match val {
             Value::String(s) => Ok(Value::String(s.clone())),
-            Value::Integer(i) => Ok(Value::String(i.to_string())),
             Value::Number(n) => Ok(Value::String(n.to_string())),
             Value::Boolean(b) => Ok(Value::String(if *b { "TRUE" } else { "FALSE" }.to_string())),
             Value::Date(d) => Ok(Value::String(d.to_string())),
@@ -216,23 +189,24 @@ impl Executor<'_> {
 
     /// Convert a Value to integer.
     pub(crate) fn value_to_int(val: &Value) -> Result<Value, QueryError> {
-        use rust_decimal::prelude::ToPrimitive;
         match val {
-            Value::Integer(i) => Ok(Value::Integer(*i)),
-            Value::Number(n) => {
-                let truncated = n.trunc();
-                truncated.to_i64().map(Value::Integer).ok_or_else(|| {
-                    QueryError::Type(format!("INT: cannot convert '{n}' to integer"))
-                })
+            Value::Number(n) => Ok(Value::Number(n.trunc())),
+            Value::Boolean(b) => Ok(Value::Number(Number::from(u8::from(*b)))),
+            Value::String(s) => {
+                let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+                if !digits.is_empty()
+                    && digits.bytes().all(|c| c.is_ascii_digit())
+                    && let Ok(n) = s.parse::<Number>()
+                {
+                    return Ok(Value::Number(n));
+                }
+                Err(QueryError::Type(format!(
+                    "INT: cannot parse '{s}' as integer"
+                )))
             }
-            Value::Boolean(b) => Ok(Value::Integer(i64::from(*b))),
-            Value::String(s) => s
-                .parse::<i64>()
-                .map(Value::Integer)
-                .map_err(|_| QueryError::Type(format!("INT: cannot parse '{s}' as integer"))),
             Value::Null => Ok(Value::Null),
             _ => Err(QueryError::Type(
-                "INT expects a number, integer, boolean, or string".to_string(),
+                "INT expects a number, boolean, or string".to_string(),
             )),
         }
     }
@@ -240,11 +214,10 @@ impl Executor<'_> {
     /// Convert a Value to decimal.
     pub(crate) fn value_to_decimal(val: &Value) -> Result<Value, QueryError> {
         match val {
-            Value::Number(n) => Ok(Value::Number(*n)),
-            Value::Integer(i) => Ok(Value::Number(Decimal::from(*i))),
-            Value::Boolean(b) => Ok(Value::Number(if *b { Decimal::ONE } else { Decimal::ZERO })),
+            Value::Number(n) => Ok(Value::Number(n.clone())),
+            Value::Boolean(b) => Ok(Value::Number(if *b { Number::ONE } else { Number::ZERO })),
             Value::String(s) => s
-                .parse::<Decimal>()
+                .parse::<Number>()
                 .map(Value::Number)
                 .map_err(|_| QueryError::Type(format!("DECIMAL: cannot parse '{s}' as decimal"))),
             Value::Null => Ok(Value::Null),
@@ -258,7 +231,6 @@ impl Executor<'_> {
     pub(crate) fn value_to_bool(val: &Value) -> Result<Value, QueryError> {
         match val {
             Value::Boolean(b) => Ok(Value::Boolean(*b)),
-            Value::Integer(i) => Ok(Value::Boolean(*i != 0)),
             Value::Number(n) => Ok(Value::Boolean(!n.is_zero())),
             Value::String(s) => {
                 let s_upper = s.to_uppercase();
@@ -309,25 +281,21 @@ mod tests {
     fn source_lineno_value_basics() {
         assert_eq!(
             Executor::source_lineno_value(Some(&loc(42))),
-            Value::Integer(42)
+            Value::Number(42.into())
         );
         assert_eq!(Executor::source_lineno_value(None), Value::Null);
     }
 
-    // bug #4: a line number exceeding `i64` must saturate to `i64::MAX`, not wrap
-    // negative as the old unchecked `loc.lineno as i64` cast did. Only reachable
-    // where `usize` is wider than `i64`.
     #[cfg(target_pointer_width = "64")]
     #[test]
-    fn source_lineno_value_saturates_on_overflow() {
+    fn source_lineno_value_is_exact() {
         assert_eq!(
             Executor::source_lineno_value(Some(&loc(usize::MAX))),
-            Value::Integer(i64::MAX)
+            Value::Number(usize::MAX.into())
         );
-        // `location` must use the same saturated value so the two columns agree.
         assert_eq!(
             Executor::source_location_value(Some(&loc(usize::MAX))),
-            Value::String(format!("f.bean:{}:", i64::MAX))
+            Value::String(format!("f.bean:{}:", usize::MAX))
         );
     }
 
@@ -353,8 +321,8 @@ mod tests {
         // is what renders; a hash map gave an arbitrary one.
         use rustledger_core::{MetaValue, Metadata};
         let mut raw = Metadata::new();
-        raw.insert("zeta", MetaValue::Int(1));
-        raw.insert("alpha", MetaValue::Int(2));
+        raw.insert("zeta", MetaValue::Number((1).into()));
+        raw.insert("alpha", MetaValue::Number((2).into()));
         let meta = Executor::augmented_meta(&raw, Some(&loc(7)));
         let keys: Vec<&str> = meta
             .keys()
@@ -365,13 +333,13 @@ mod tests {
         // A written `lineno` wins with its own value, in the place beancount
         // gives it: its dict starts with `lineno`, and updating a key keeps
         // its position.
-        raw.insert("lineno", MetaValue::Int(99));
+        raw.insert("lineno", MetaValue::Number((99).into()));
         let meta = Executor::augmented_meta(&raw, Some(&loc(7)));
         let keys: Vec<&str> = meta
             .keys()
             .map(rustledger_core::InternedStr::as_str)
             .collect();
         assert_eq!(keys, ["filename", "lineno", "zeta", "alpha"]);
-        assert_eq!(meta.get("lineno"), Some(&MetaValue::Int(99)));
+        assert_eq!(meta.get("lineno"), Some(&MetaValue::Number((99).into())));
     }
 }

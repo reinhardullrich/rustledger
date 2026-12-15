@@ -1,30 +1,4 @@
-//! Every digit rledger computes at the division points of
-//! `docs/reference/compatibility.md` §18 ("Total Prices and Total Costs That
-//! Do Not Divide Evenly"), pinned in full (#3340).
-//!
-//! Semantic parity (`scripts/compat-semantic-parity.py`) compares numbers to
-//! 20 significant digits, by decision, so it cannot see digits 21–28: exactly
-//! where beancount's 28-digit quotients and rledger's exact values part.
-//! `-999.9999999999999999999999999` and `-1000.00` are the same number to 20
-//! digits. This test is the guard for those digits: each expected string is
-//! the whole value, so a change in any digit fails it.
-//!
-//! Each row records what beancount 3.2.3 produces beside rledger's value
-//! (`beancount.loader.load_file`, then `p.units`, `p.cost.number`,
-//! `p.price.number` and `beancount.core.convert.get_weight(p)`, run on this
-//! ledger). Where they differ, the difference is the deliberate one §18
-//! documents: rledger weighs a total or an interpolated balance exactly,
-//! beancount multiplies back a quotient rounded to 28 digits.
-//!
-//! Pinned at two surfaces, because they render differently: the booked
-//! postings through the library (`rustledger_loader::load`, the weight from
-//! `rustledger_booking::posting_weight`, which BQL's `weight` column calls),
-//! and what `rledger query` prints (`PRINT`, and `str()` of the BQL columns,
-//! which shows every digit where the default table display rounds).
-//!
-//! Neighbouring pins: `rustledger-loader/tests/per_unit_python_division_test.rs`
-//! (per-unit quotients from totals), `total_price_face_value_test.rs` and
-//! `exact_lot_total_test.rs` (the balance verdicts and the half-cent gain).
+//! Check exact quotients and their products in booking, queries and text output.
 
 mod common;
 
@@ -87,7 +61,7 @@ const LEDGER: &str = r#"2024-01-01 open Assets:Bank
 "#;
 
 /// One booked posting: `(narration, account, units, cost, price, weight)`,
-/// each number the full `Decimal` string. `cost` is the per-unit cost, then
+/// each number the full `Number` string. `cost` is the per-unit cost, then
 /// ` / total T` when booking keeps the lot's exact total beside it.
 type Row = (
     &'static str,
@@ -98,21 +72,15 @@ type Row = (
     &'static str,
 );
 
-/// rledger's booked values. The comment above each case is beancount 3.2.3's
-/// result for the same posting, where it differs.
+/// Exact amounts, including the two proportional sales from the average-cost pool.
 const BOOKED: &[Row] = &[
-    // Price interpolation by division, `10 / 3`. beancount: price
-    // 3.333333333333333333333333333 (28 digits), weight
-    // 9.999999999999999999999999999, and `Transaction does not balance:
-    // (-0.000000000000000000000000001 USD)`. rledger keeps the 29th digit, so
-    // its interpolation balances.
     (
         "interpolated price",
         "Assets:X",
         "3",
         None,
-        Some("3.3333333333333333333333333333"),
-        "10.000000000000000000000000000",
+        Some("(10 / 3)"),
+        "10",
     ),
     (
         "interpolated price",
@@ -122,28 +90,22 @@ const BOOKED: &[Row] = &[
         None,
         "-10",
     ),
-    // Cost interpolation by division. beancount: the same per-unit cost, but
-    // weight 9.999999999999999999999999999 and the same unbalanced error;
-    // rledger keeps the exact total 10.
     (
         "interpolated cost",
         "Assets:Stock",
         "3",
-        Some("3.333333333333333333333333333 / total 10"),
+        Some("(10 / 3) / total 10"),
         None,
         "10",
     ),
     ("interpolated cost", "Assets:Bank", "-10", None, None, "-10"),
-    // `@@` total price. beancount: the same per-unit price and weight; the
-    // elided leg is -999.9999999999999999999999999. rledger interpolates the
-    // elided leg from the total as written.
     (
         "total price",
         "Assets:X",
         "3",
         None,
-        Some("333.3333333333333333333333333"),
-        "999.9999999999999999999999999",
+        Some("(1000 / 3)"),
+        "1000",
     ),
     (
         "total price",
@@ -153,13 +115,11 @@ const BOOKED: &[Row] = &[
         None,
         "-1000.00",
     ),
-    // `{{T}}` total cost. beancount: the same per-unit cost, weight
-    // 999.9999999999999999999999999, elided leg -999.9999999999999999999999999.
     (
         "total cost",
         "Assets:Stock",
         "3",
-        Some("333.3333333333333333333333333 / total 1000.00"),
+        Some("(1000 / 3) / total 1000.00"),
         None,
         "1000.00",
     ),
@@ -171,14 +131,11 @@ const BOOKED: &[Row] = &[
         None,
         "-1000.00",
     ),
-    // `{per # total}` compound cost: `(2.75 + 286.04 × 17.125) / 17.125`.
-    // beancount: the same per-unit cost, weight and elided leg
-    // ±4901.185000000000000000000001 (the 28th digit).
     (
         "compound cost",
         "Assets:Stock",
         "17.125",
-        Some("286.2005839416058394160583942 / total 4901.18500"),
+        Some("(980237 / 3425) / total 4901.18500"),
         None,
         "4901.18500",
     ),
@@ -190,15 +147,13 @@ const BOOKED: &[Row] = &[
         None,
         "-4901.18500",
     ),
-    // The `{{T}}` lot sold whole. beancount: the same per-unit cost, weight
-    // -999.9999999999999999999999999; the gain -200.00 in both.
     (
         "total-cost lot sold whole",
         "Assets:Stock",
         "-3",
-        Some("333.3333333333333333333333333 / total 1000.00"),
+        Some("(1000 / 3)"),
         Some("400.00"),
-        "-1000.00",
+        "-1000",
     ),
     (
         "total-cost lot sold whole",
@@ -216,37 +171,37 @@ const BOOKED: &[Row] = &[
         None,
         "-200.00",
     ),
-    // AVERAGE booking divides the pool's cost by its units, `32.00 / 3`.
-    // beancount 3.2.3 refuses the sale (`AVERAGE method is not supported`,
-    // §20), so it has no number here; Python's 28-digit division gives
-    // 10.66666666666666666666666667, and 2 × that 21.33333333333333333333333334.
-    // rledger keeps a 29-digit per-unit cost and, beside it, each sale's
-    // total; the second sale's total is the pool's remainder, so the two
-    // sales' weights add up to the 32.00 the pool cost.
     (
         "average sell",
         "Assets:Avg",
         "-1",
-        Some("10.666666666666666666666666667 / total 10.66666666666666666666666667"),
+        Some("(32 / 3)"),
         None,
-        "-10.66666666666666666666666667",
+        "(-32 / 3)",
     ),
-    ("average sell", "Income:Gains", "-1.33", None, None, "-1.33"),
+    (
+        "average sell",
+        "Income:Gains",
+        "(-4 / 3)",
+        None,
+        None,
+        "(-4 / 3)",
+    ),
     (
         "average sell rest",
         "Assets:Avg",
         "-2",
-        Some("10.666666666666666666666666667 / total 21.33333333333333333333333333"),
+        Some("(32 / 3)"),
         None,
-        "-21.33333333333333333333333333",
+        "(-64 / 3)",
     ),
     (
         "average sell rest",
         "Income:Gains",
-        "-2.67",
+        "(-8 / 3)",
         None,
         None,
-        "-2.67",
+        "(-8 / 3)",
     ),
 ];
 
@@ -286,7 +241,6 @@ fn cost_string(number: &CostNumber) -> String {
 fn test_booked_quotients_keep_every_digit() {
     let file = write_ledger();
     let ledger = load(file.path(), &LoadOptions::default()).expect("the ledger loads");
-    // Both interpolations balance here; beancount refuses them (above).
     let errors: Vec<String> = ledger.errors.iter().map(|e| format!("{e:?}")).collect();
     assert!(errors.is_empty(), "{errors:#?}");
 
@@ -356,24 +310,24 @@ fn test_query_prints_every_digit_of_the_quotients() {
     assert_eq!(
         got,
         "narration,account,str(number),str(cost_number),str(number(price)),str(number(weight))\n\
-         interpolated price,Assets:X,3,,3.3333333333333333333333333333,10.000000000000000000000000000\n\
+         interpolated price,Assets:X,3,,(10 / 3),10\n\
          interpolated price,Assets:Bank,-10,,,-10\n\
-         interpolated cost,Assets:Stock,3,3.333333333333333333333333333,,10\n\
+         interpolated cost,Assets:Stock,3,(10 / 3),,10\n\
          interpolated cost,Assets:Bank,-10,,,-10\n\
-         total price,Assets:X,3,,333.3333333333333333333333333,999.9999999999999999999999999\n\
-         total cost,Assets:Stock,3,333.3333333333333333333333333,,1000.00\n\
-         compound cost,Assets:Stock,17.125,286.2005839416058394160583942,,4901.18500\n\
-         total-cost lot sold whole,Assets:Stock,-3,333.3333333333333333333333333,400.00,-1000.00\n\
+         total price,Assets:X,3,,(1000 / 3),1000\n\
+         total cost,Assets:Stock,3,(1000 / 3),,1000.00\n\
+         compound cost,Assets:Stock,17.125,(980237 / 3425),,4901.18500\n\
+         total-cost lot sold whole,Assets:Stock,-3,(1000 / 3),400.00,-1000\n\
          average buy 1,Assets:Avg,1,10.00,,10.00\n\
          average buy 2,Assets:Avg,2,11.00,,22.00\n\
-         average sell,Assets:Avg,-1,10.666666666666666666666666667,,-10.66666666666666666666666667\n\
-         average sell rest,Assets:Avg,-2,10.666666666666666666666666667,,-21.33333333333333333333333333\n"
+         average sell,Assets:Avg,-1,(32 / 3),,(-32 / 3)\n\
+         average sell rest,Assets:Avg,-2,(32 / 3),,(-64 / 3)\n"
     );
 }
 
 /// `PRINT` renders the booked transactions with every digit of the quotients
 /// and the elided legs rledger interpolated exactly (beancount books those
-/// three legs at `-999.9999999999999999999999999 USD` twice and
+/// three legs at `-1000 USD` twice and
 /// `-4901.185000000000000000000001 USD`).
 #[test]
 fn test_print_renders_every_digit_of_the_quotients() {
@@ -391,16 +345,275 @@ fn test_print_renders_every_digit_of_the_quotients() {
     assert_eq!(
         lines,
         [
-            "Assets:X       3 X @ 3.3333333333333333333333333333 USD",
+            "Assets:X       3 X @ (10 / 3) USD",
             "Assets:Bank  -10 USD",
-            "Assets:Stock    3 Y {3.333333333333333333333333333 USD, 2024-01-03}",
+            "Assets:Stock    3 Y {(10 / 3) USD, 2024-01-03}",
             "Assets:Bank   -10 USD",
-            "Assets:X            3 HOOL @ 333.3333333333333333333333333 USD",
+            "Assets:X            3 HOOL @ (1000 / 3) USD",
             "Assets:Bank  -1000.00 USD",
-            "Assets:Stock         3 Z {333.3333333333333333333333333 USD, 2024-01-05}",
+            "Assets:Stock         3 Z {(1000 / 3) USD, 2024-01-05}",
             "Assets:Bank   -1000.00 USD",
-            "Assets:Stock       17.125 ACME {286.2005839416058394160583942 USD, 2024-01-06}",
+            "Assets:Stock       17.125 ACME {(980237 / 3425) USD, 2024-01-06}",
             "Assets:Bank   -4901.18500 USD",
         ]
     );
+}
+
+#[test]
+fn query_whole_numbers_fractions_and_exports_share_one_type() {
+    let mut f = tempfile::Builder::new().suffix(".bean").tempfile().unwrap();
+    f.write_all(
+        br#"option "display_precision" "EUR:0.01"
+2024-01-01 open Assets:A
+2024-01-01 open Equity:B
+2024-01-02 * "first"
+  sample: 5
+  minimum: -9223372036854775808
+  Assets:A (1 / 3) EUR
+  Equity:B
+2024-01-03 * "second"
+  sample: 5.0
+  minimum: -9223372036854775808
+  Assets:A (2 / 3) EUR
+  Equity:B
+"#,
+    )
+    .unwrap();
+    let bin = common::rledger_binary();
+    let query = |sql: &str| rledger_query(&bin, f.path(), sql);
+    let arithmetic = query(
+        "SELECT 3 * number, number * 3, int(3) * number, 3 * 0.00000000000000000000000000001, abs(entry_meta('minimum')), -entry_meta('minimum'), int(9223372036854775808) WHERE account = 'Assets:A' LIMIT 1",
+    );
+    assert_eq!(
+        arithmetic.lines().nth(1),
+        Some(
+            "1,1,1,0.00000000000000000000000000003,9223372036854775808,9223372036854775808,9223372036854775808"
+        )
+    );
+    let distinct = query("SELECT DISTINCT entry_meta('sample')");
+    assert_eq!(distinct.lines().skip(1).collect::<Vec<_>>(), ["5"]);
+    let groups = query("SELECT entry_meta('sample'), count(*) GROUP BY entry_meta('sample')");
+    assert_eq!(groups.lines().skip(1).collect::<Vec<_>>(), ["5,4"]);
+    let sql = "SELECT number, units(position), position, cost(position), balance WHERE account = 'Assets:A'";
+    assert_eq!(
+        query(sql).lines().nth(1),
+        Some("0.3333333333333333333333333333,0.33 EUR,0.33 EUR,0.33 EUR,0.33 EUR")
+    );
+    let raw = Command::new(&bin)
+        .args(["query", "--no-cache", "-f", "csv", "-m"])
+        .arg(f.path())
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        raw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(raw.stdout).unwrap().lines().nth(1),
+        Some("0.3333333333333333333333333333,0.33,0.33,0.33,0.33")
+    );
+}
+
+#[test]
+fn spreadsheet_rounding_uses_each_currency_after_aggregation() {
+    let mut file = tempfile::Builder::new().suffix(".bean").tempfile().unwrap();
+    file.write_all(
+        br#"option "display_precision" "EUR:0.01"
+option "display_precision" "BTC:0.00000001"
+option "display_precision" "JPY:1"
+2024-01-01 open Assets:Cash
+2024-01-01 open Assets:Stock
+2024-01-01 open Equity:Start
+2024-01-02 * "stock"
+  Assets:Stock (1 / 3) BTC {(10 / 3) EUR}
+  Equity:Start
+2024-01-03 * "cash"
+  Assets:Cash (1 / 3) EUR
+  Assets:Cash (1 / 3) EUR
+  Assets:Cash (1 / 3) EUR
+  Equity:Start
+2024-01-04 * "tiny"
+  Assets:Cash (1 / 3000) EUR
+  Equity:Start
+2024-01-05 * "yen"
+  Assets:Cash (2 / 3) JPY
+  Equity:Start
+"#,
+    )
+    .unwrap();
+    let bin = common::rledger_binary();
+    let query = |sql: &str| rledger_query(&bin, file.path(), sql);
+    let sql = "SELECT position, cost(position) WHERE account = 'Assets:Stock'";
+    assert_eq!(
+        query(sql).lines().nth(1),
+        Some("0.33333333 BTC { 3.33 EUR},1.11 EUR")
+    );
+    assert_eq!(
+        query("SELECT units(position), balance WHERE account = 'Assets:Cash'")
+            .lines()
+            .nth(3),
+        Some("0.33 EUR,1.00 EUR")
+    );
+    assert_eq!(
+        query("SELECT units(position) WHERE account = 'Assets:Cash'")
+            .lines()
+            .skip(4)
+            .collect::<Vec<_>>(),
+        ["0.00 EUR", "1 JPY"]
+    );
+    for fmt in ["json", "beancount"] {
+        let out = Command::new(&bin)
+            .args(["query", "--no-cache", "-f", fmt])
+            .arg(file.path())
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let exact = String::from_utf8(out.stdout).unwrap();
+        for value in ["(1 / 3)", "(10 / 3)", "(10 / 9)"] {
+            assert!(exact.contains(value), "{fmt} {exact}");
+        }
+    }
+}
+
+fn query_source(source: &str, format: &str, query: &str) -> String {
+    let mut file = tempfile::Builder::new().suffix(".bean").tempfile().unwrap();
+    file.write_all(source.as_bytes()).unwrap();
+    let out = Command::new(common::rledger_binary())
+        .args(["query", "--no-cache", "-f", format])
+        .arg(file.path())
+        .arg(query)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{query}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+const TWO_LOTS: &str = r#"2020-01-01 open Assets:A "FIFO"
+2020-01-01 open Equity:B
+2020-01-02 * "first"
+  Assets:A  1 X {10 EUR}
+  Equity:B
+2020-01-03 * "second"
+  Assets:A  1 X {50 EUR}
+  Equity:B
+"#;
+
+#[test]
+fn grouping_preserves_cost_and_inventory_and_ignores_written_scale() {
+    let money = TWO_LOTS
+        .replace("1 X {10 EUR}", "1 EUR")
+        .replace("1 X {50 EUR}", "1.00 EUR");
+    for from in ["", "FROM #postings"] {
+        for (src, key, groups) in [
+            (TWO_LOTS, "position", 2),
+            (&money, "units(position)", 1),
+            (&money, "balance", 2),
+        ] {
+            let result = query_source(
+                src,
+                "csv",
+                &format!("SELECT {key}, count(*) {from} WHERE account = 'Assets:A' GROUP BY {key}"),
+            );
+            assert_eq!(result.lines().count(), groups + 1, "{key} {from}: {result}");
+            if groups == 1 {
+                assert!(result.trim_end().ends_with(",2"), "{result}");
+            }
+        }
+    }
+}
+
+#[test]
+fn distinct_uses_only_visible_columns_after_ordering() {
+    for from in ["", "FROM #postings"] {
+        let result = query_source(
+            TWO_LOTS,
+            "csv",
+            &format!("SELECT DISTINCT account {from} WHERE account = 'Assets:A' ORDER BY date"),
+        );
+        assert_eq!(result.lines().collect::<Vec<_>>(), ["account", "Assets:A"]);
+    }
+    let many = format!(
+        "2020-01-01 open Assets:A\n2020-01-01 open Equity:B\n{}",
+        "2020-01-02 * \"repeat\"\n  Assets:A  1 EUR\n  Equity:B\n".repeat(501)
+    );
+    let result = query_source(
+        &many,
+        "csv",
+        "SELECT DISTINCT account ORDER BY number LIMIT 2",
+    );
+    assert_eq!(
+        result.lines().collect::<Vec<_>>(),
+        ["account", "Equity:B", "Assets:A"]
+    );
+    let lots = TWO_LOTS.replace("50 EUR", "10 EUR");
+    let result = query_source(
+        &lots,
+        "csv",
+        "SELECT DISTINCT position WHERE account = 'Assets:A'",
+    );
+    assert_eq!(result.lines().count(), 3, "{result}");
+}
+
+#[test]
+fn print_preserves_the_global_average_booking_method() {
+    let source = r#"option "booking_method" "AVERAGE"
+2020-01-01 open Assets:A
+2020-01-01 open Assets:Cash
+2020-01-01 open Income:Gain
+2020-01-02 * "first"
+  Assets:A  3 X {{10 EUR}}
+  Assets:Cash
+2020-01-03 * "second"
+  Assets:A  2 X {7 EUR}
+  Assets:Cash
+2020-01-04 * "sale"
+  Assets:A  -1 X {} @ 11 EUR
+  Assets:Cash  11 EUR
+  Income:Gain
+"#;
+    let printed = query_source(source, "beancount", "PRINT");
+    assert_eq!(
+        printed
+            .matches("option \"booking_method\" \"AVERAGE\"")
+            .count(),
+        1,
+        "{printed}"
+    );
+    let query = "SELECT units(position) WHERE account = 'Income:Gain'";
+    let original = query_source(source, "json", query);
+    assert!(original.contains("-6.2"), "{original}");
+    assert_eq!(query_source(&printed, "json", query), original, "{printed}");
+}
+
+#[test]
+fn scalar_and_currency_display_can_exceed_28_digits() {
+    let large = "79228162514264337593543950335";
+    let result = query_source(
+        TWO_LOTS,
+        "text",
+        &format!("SELECT {large} AS amount LIMIT 1"),
+    );
+    assert!(result.contains(large), "{result}");
+    for places in [29, 30] {
+        let zeros = "0".repeat(places);
+        let source = format!(
+            "option \"display_precision\" \"EUR:0.{zeros}\"\n{}",
+            TWO_LOTS.replace("1 X {10 EUR}", "1 EUR")
+        );
+        for format in ["text", "csv"] {
+            let result = query_source(
+                &source,
+                format,
+                "SELECT units(position) WHERE account = 'Assets:A' LIMIT 1",
+            );
+            assert!(result.contains(&format!("1.{zeros} EUR")), "{result}");
+        }
+    }
 }

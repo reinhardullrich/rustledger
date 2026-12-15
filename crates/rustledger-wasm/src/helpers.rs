@@ -369,7 +369,7 @@ pub fn load_and_book(source: &str) -> ProcessedLedger {
     let mut raw = match loader.load(Path::new("<string>")) {
         Ok(raw) => raw,
         Err(e) => {
-            let options = extract_options(&parse_result.options);
+            let options = extract_loader_options(&options_from_parse(&parse_result));
             let option_errors = validate_option_tuples(&parse_result.options, &lookup);
             return ProcessedLedger {
                 directives: Vec::new(),
@@ -789,10 +789,24 @@ pub fn extract_options(options: &[(String, String, rustledger_parser::Span)]) ->
 }
 
 /// Extract [`LedgerOptions`] from loader's [`rustledger_loader::Options`] struct.
-fn extract_loader_options(options: &rustledger_loader::Options) -> LedgerOptions {
+pub(crate) fn extract_loader_options(options: &rustledger_loader::Options) -> LedgerOptions {
     LedgerOptions {
         title: options.title.clone(),
+        render_commas: options.render_commas,
+        raw_plugins: options.raw_plugins(),
+        display_precision: options.display_precision.clone().into_iter().collect(),
         operating_currencies: options.operating_currency.clone(),
+    }
+}
+
+impl LedgerOptions {
+    pub(crate) fn journal(&self) -> rustledger_query::executor::JournalOptions {
+        rustledger_query::executor::JournalOptions {
+            display_precision: self.display_precision.iter().cloned().collect(),
+            operating_currency: self.operating_currencies.clone(),
+            render_commas: self.render_commas,
+            raw_plugins: self.raw_plugins.clone(),
+        }
     }
 }
 
@@ -892,11 +906,13 @@ pub fn lazy_query_context<'a>(
     account_types: rustledger_core::AccountTypes,
     booking_method: rustledger_core::BookingMethod,
     summary_accounts: rustledger_query::executor::SummaryAccounts,
+    options: &LedgerOptions,
 ) -> rustledger_query::executor::LedgerContext<'a> {
     rustledger_query::executor::LedgerContext {
         account_types,
         booking_method,
         summary_accounts,
+        journal: options.journal(),
         balance_discrepancies: rustledger_query::executor::BalanceDiscrepancies::recomputed_from(
             source_map,
             LoadOptions::default(),

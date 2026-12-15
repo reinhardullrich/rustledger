@@ -1,7 +1,6 @@
 //! Balance and pad validation.
 
 // ratchet: fxhash-only — hot path; use FxHashMap/FxHashSet, not std SipHash collections (#1237).
-use rustledger_booking::balance_tolerance;
 use rustledger_core::{Amount, Balance, Pad, Position};
 
 use super::helpers::require_account_open;
@@ -90,40 +89,24 @@ pub fn validate_pad(
         ..
     } = state;
     for padding in pads.padding_of(index) {
-        let number = padding.units.number;
+        let number = padding.units.number.clone();
         let currency = &padding.units.currency;
-        // A pad amount that cannot be represented is reported, not clamped:
-        // padding to a clamped figure would silently satisfy the very
-        // assertion being checked (#1863).
-        let mut pad_into = |account, number| {
+        // Both legs are exact additions, including totals beyond the compact range.
+        for (account, delta) in [
+            (&padding.target, number.clone()),
+            (&padding.source, -number.clone()),
+        ] {
             crate::account_inventory(inventories, inventory_accounts, account)
-                .add(Position::simple(Amount::new(number, currency)))
-                .err()
-        };
-        // Add to the target account, subtract from the source. A pad is two
-        // halves of one entry, so if the source half overflows the target
-        // half is UNDONE; otherwise the target carries a credit with no
-        // matching debit, and a later assertion on it could pass off a pad
-        // that never happened. The undo restores a total that existed a
-        // moment ago, so it cannot itself overflow.
-        let overflow = pad_into(&padding.target, number).or_else(|| {
-            pad_into(&padding.source, -number).inspect(|_| {
-                drop(pad_into(&padding.target, -number));
-            })
-        });
-        if let Some(e) = overflow {
-            errors.push(
-                ValidationError::new(ErrorCode::ArithmeticOverflow, e.to_string(), pad.date)
-                    .with_context(format!("account: {}", padding.target)),
-            );
-        } else if tally_padding {
-            applied.push((padding.target.clone(), currency.clone(), number));
+                .add(Position::simple(Amount::new(delta, currency)));
+        }
+        if tally_padding {
+            applied.push((padding.target.clone(), currency.clone(), number.clone()));
             applied.push((padding.source.clone(), currency.clone(), -number));
         }
     }
     for (account, currency, number) in applied {
         let tally = pads.applied.entry((account, currency)).or_default();
-        *tally = tally.saturating_add(number);
+        *tally += number;
     }
     // Unused in the first run. Each later run finds every balance this pad
     // served already met (the first run padded it exactly), so it reports
@@ -219,7 +202,7 @@ pub fn validate_balance_duplicate(
             }
         }
         std::collections::hash_map::Entry::Vacant(slot) => {
-            slot.insert(bal.amount.number);
+            slot.insert(bal.amount.number.clone());
         }
     }
 }
@@ -251,22 +234,6 @@ pub fn validate_balance_late(
         // plugin's, so it is reported once, however many times that runs:
         // a later run has nothing left to pad.
         check_padding_at_cost(state, bal, index, errors);
-
-        // A pad amount for this balance that could not be computed or
-        // applied is reported, not clamped, and nothing was padded;
-        // comparing would only add a balance failure for the same cause
-        // (#1863).
-        if let Some(failure) = state.pads.failure_of(index) {
-            errors.push(
-                ValidationError::new(
-                    ErrorCode::ArithmeticOverflow,
-                    failure.message.clone(),
-                    bal.date,
-                )
-                .with_context(format!("account: {}", bal.account)),
-            );
-            return;
-        }
     }
     // The comparison is beancount's `balance` plugin, which raw mode does
     // not run unless the file declares it.
@@ -285,10 +252,8 @@ pub fn validate_balance_late(
     );
     // What a run before the first `pad` run sees: the padding taken back
     // out (`PadState::applied`, kept only when such a run exists).
-    // Saturating: a sum past the decimal range is no reason to panic, and
-    // a figure that large fails the comparison either way.
-    let unpadded = padded.saturating_sub(
-        state
+    let unpadded = &padded
+        - state
             .pads
             .applied
             .iter()
@@ -296,24 +261,13 @@ pub fn validate_balance_late(
                 *currency == bal.amount.currency
                     && rustledger_core::is_subaccount_or_equal(account, &bal.account)
             })
-            .fold(rust_decimal::Decimal::ZERO, |sum, (_, number)| {
-                sum.saturating_add(*number)
-            }),
-    );
+            .map(|(_, number)| number)
+            .sum::<rustledger_core::Number>();
 
     // Always check balance assertions, even for accounts with no transactions.
     // This matches Python beancount behavior where `balance Account 1 USD` fails
     // if the account has 0 USD (no transactions).
-    let expected = bal.amount.number;
-
-    // Determine tolerance via the shared helper so out-of-pipeline
-    // consumers (LSP code lens) and the validator stay in lockstep.
-    let is_explicit = bal.tolerance().is_some();
-    let tolerance = balance_tolerance(
-        expected,
-        bal.tolerance(),
-        state.options.tolerance_multiplier,
-    );
+    let expected = bal.amount.number.clone();
 
     // Record the computed result so consumers can render per-assertion pass/fail
     // without re-deriving the balance (#1663). `diff` is signed (`computed −
@@ -321,60 +275,37 @@ pub fn validate_balance_late(
     // surfaces can't diverge from the check. Once, from the last run: the
     // padded comparison when one runs.
     //
-    // Recorded AFTER the tolerance is resolved so `exceeds_tolerance` comes
-    // from the same comparison that raises the error below. A consumer that
-    // re-derived "did this fail" from `diff` alone would be a second
-    // implementation of the tolerance rule, and would disagree the moment
-    // either changed (#2180).
     let recorded = if runs.padded_balance_runs > 0 {
-        padded
+        &padded
     } else {
-        unpadded
+        &unpadded
     };
+    let asserted = expected.clone();
+    let diff = recorded - &asserted;
     state.balance_actuals.push(crate::BalanceActual {
         date: bal.date,
         account: bal.account.clone(),
         currency: bal.amount.currency.clone(),
-        asserted: expected,
-        diff: recorded - expected,
-        exceeds_tolerance: (recorded - expected).abs() > tolerance,
+        asserted: expected.clone(),
+        diff: diff.clone(),
     });
 
     for (actual, times) in [
         (unpadded, runs.unpadded_balance_runs),
         (padded, runs.padded_balance_runs),
     ] {
-        let difference = (actual - expected).abs();
-        if times == 0 || difference <= tolerance {
+        let difference = (&actual - &asserted).abs();
+        if times == 0 || difference.is_zero() {
             continue;
         }
-        // Use E2002 for explicit tolerance, E2001 for inferred
-        let error_code = if is_explicit {
-            ErrorCode::BalanceToleranceExceeded
-        } else {
-            ErrorCode::BalanceAssertionFailed
-        };
-
-        let message = if is_explicit {
-            format!(
-                "Balance exceeds explicit tolerance for {}: expected {} {} ~ {}, got {} {} (difference: {})",
-                bal.account,
-                expected,
-                bal.amount.currency,
-                tolerance,
-                actual,
-                bal.amount.currency,
-                difference
-            )
-        } else {
-            format!(
-                "Balance failed for {}: expected {} {}, got {} {}",
-                bal.account, expected, bal.amount.currency, actual, bal.amount.currency
-            )
-        };
-
-        let error = ValidationError::new(error_code, message, bal.date)
-            .with_context(format!("difference: {difference}, tolerance: {tolerance}"));
+        let actual = actual.to_plain_string();
+        let difference = difference.to_plain_string();
+        let message = format!(
+            "Balance failed for {}: expected {} {}, got {} {}",
+            bal.account, expected, bal.amount.currency, actual, bal.amount.currency
+        );
+        let error = ValidationError::new(ErrorCode::BalanceAssertionFailed, message, bal.date)
+            .with_context(format!("difference: {difference}"));
         for _ in 1..times {
             errors.push(error.clone());
         }

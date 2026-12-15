@@ -576,18 +576,10 @@ fn ambiguous_strict_reduction_is_refused() {
     );
 }
 
-/// A `@@` total split UNEVENLY across lots must carry Python's scale into the
-/// exports (#2349).
-///
-/// The fixture above splits `@@ 700` into `350 + 350`, an even split with no
-/// fraction, so it could not see what an uneven one does. Here `@@ 900` over
-/// 1 + 999 units gives shares of `0.9` and `899.1`. Before the fix
-/// `rust_decimal`'s division kept a non-minimal scale and the CSV and JSON
-/// read `0.90` and `899.10` — trailing zeros no input carried and Python's
-/// `decimal` does not produce. TEXT renders through `DisplayContext` at display
-/// precision, so only the verbatim exports showed it.
+/// Splitting 900 across lots of 1 and 999 units gives 0.9 and 899.1.
+/// CSV uses the inferred whole-dollar precision. JSON keeps the exact split.
 #[test]
-fn an_uneven_total_price_split_carries_pythons_scale_into_the_exports() {
+fn uneven_total_price_split_separates_display_from_exact_values() {
     let bin = common::rledger_binary();
     let f = write_fixture(
         r#"option "booking_method" "FIFO"
@@ -616,8 +608,8 @@ fn an_uneven_total_price_split_carries_pythons_scale_into_the_exports() {
         rows.get(1..),
         Some(
             &[
-                "2024-06-01,Assets:Stock,CORP,1,2024-01-02,151,short,USD,0.9,1,-0.1",
-                "2024-06-01,Assets:Stock,CORP,999,2024-01-03,150,short,USD,899.1,999,-99.9",
+                "2024-06-01,Assets:Stock,CORP,1,2024-01-02,151,short,USD,1,1,-0",
+                "2024-06-01,Assets:Stock,CORP,999,2024-01-03,150,short,USD,899,999,-100",
             ][..]
         ),
         "{csv}"
@@ -665,13 +657,13 @@ fn capgains(path: &str, extra: &[&str]) -> (String, String) {
 /// The report's net realized gain per cost currency, summed from its JSON rows.
 fn report_gain_by_currency(
     path: &str,
-) -> std::collections::BTreeMap<String, rust_decimal::Decimal> {
+) -> std::collections::BTreeMap<String, rustledger_core::Number> {
     let (out, _) = capgains(path, &["--format", "json"]);
     let v: serde_json::Value =
         serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid JSON ({e}): {out}"));
     let mut by_currency = std::collections::BTreeMap::new();
     for d in v["disposals"].as_array().expect("disposals array") {
-        let gain: rust_decimal::Decimal = d["gain"].as_str().unwrap().parse().unwrap();
+        let gain: rustledger_core::Number = d["gain"].as_str().unwrap().parse().unwrap();
         *by_currency
             .entry(d["currency"].as_str().unwrap().to_owned())
             .or_default() += gain;
@@ -685,7 +677,7 @@ fn report_gain_by_currency(
 fn income_gain_by_currency(
     path: &str,
     income_root: &str,
-) -> std::collections::BTreeMap<String, rust_decimal::Decimal> {
+) -> std::collections::BTreeMap<String, rustledger_core::Number> {
     let out = Command::new(common::rledger_binary())
         .args([
             "query",
@@ -711,7 +703,7 @@ fn income_gain_by_currency(
         .filter(|l| !l.trim().is_empty())
         .map(|line| {
             let (currency, total) = line.split_once(',').expect("two columns");
-            let total: rust_decimal::Decimal = total.trim().parse().unwrap();
+            let total: rustledger_core::Number = total.trim().parse().unwrap();
             (currency.trim().to_owned(), -total)
         })
         .collect()
@@ -845,7 +837,7 @@ fn test_capgains_total_equals_income_gain_accounts_3358() {
     let report = report_gain_by_currency(&path);
     assert_eq!(report, income_gain_by_currency(&path, "Income"));
     // 4 × (15 − 10) + (140 − 6×10 − 4×12) + (200 − 150)
-    assert_eq!(report["USD"], rust_decimal::Decimal::from(20 + 32 + 50));
+    assert_eq!(report["USD"], rustledger_core::Number::from(20 + 32 + 50));
 }
 
 #[test]
@@ -916,5 +908,32 @@ fn unpriced_sale_cannot_treat_a_separate_dividend_as_gain() {
     assert!(
         stderr.contains("1 sale(s) without a sale price omitted"),
         "{stderr}"
+    );
+}
+
+#[test]
+fn unpriced_break_even_after_pruning_reports_both_lots() {
+    let (_dir, path) = write_ledger(
+        r#"2024-01-01 open Assets:Broker ABC "LIFO"
+2024-01-01 open Assets:Cash EUR
+2024-01-01 open Income:Gains EUR
+2024-01-02 * "first"
+  Assets:Broker 3 ABC {10 EUR}
+  Assets:Cash
+2024-01-03 * "second"
+  Assets:Broker 2 ABC {20 EUR}
+  Assets:Cash
+2024-01-04 * "sale"
+  Assets:Broker -4 ABC {}
+  Assets:Cash 60 EUR
+  Income:Gains
+"#,
+    );
+    let (out, warnings) = capgains(&path, &["--format", "csv"]);
+    assert_eq!(out.lines().count(), 3, "{out} {warnings}");
+    assert!(!warnings.contains("omitted"));
+    assert_eq!(
+        report_gain_by_currency(&path)["EUR"],
+        rustledger_core::Number::ZERO
     );
 }

@@ -8,7 +8,7 @@
 //! left carrying a cost of 50), and FIFO and STRICT refused a ledger beancount
 //! accepts. Beancount's reduction matching skips positions not held at cost.
 
-use rustledger_core::{Decimal, Directive, Position};
+use rustledger_core::{Directive, Number, Position};
 use rustledger_loader::{LoadOptions, load};
 use std::io::Write;
 
@@ -70,7 +70,7 @@ fn a_cost_spec_sale_leaves_cost_less_units_alone_under_every_method() {
         assert_eq!(gains.len(), 1, "{method} {spec}: one disposal: {gains:?}");
         assert_eq!(
             gains[0].cost_basis.number,
-            Decimal::from(400),
+            Number::from(400),
             "{method} {spec}: 4 sold from the lot at 100",
         );
 
@@ -78,7 +78,7 @@ fn a_cost_spec_sale_leaves_cost_less_units_alone_under_every_method() {
         // cost number. (By number, not full lot identity: an AVERAGE sale is
         // booked at the undated pool, so it would not net against the dated
         // buy as a lot.)
-        let mut by_cost: std::collections::BTreeMap<Option<Decimal>, Decimal> =
+        let mut by_cost: std::collections::BTreeMap<Option<Number>, Number> =
             std::collections::BTreeMap::new();
         for d in &ledger.directives {
             if let Directive::Transaction(txn) = &d.value {
@@ -97,7 +97,7 @@ fn a_cost_spec_sale_leaves_cost_less_units_alone_under_every_method() {
                 }
             }
         }
-        let held: Vec<(Decimal, Option<Decimal>)> = by_cost
+        let held: Vec<(Number, Option<Number>)> = by_cost
             .into_iter()
             .filter(|(_, units)| !units.is_zero())
             .map(|(cost, units)| (units, cost))
@@ -105,8 +105,8 @@ fn a_cost_spec_sale_leaves_cost_less_units_alone_under_every_method() {
         assert_eq!(
             held,
             vec![
-                (Decimal::from(10), None),
-                (Decimal::from(6), Some(Decimal::from(100))),
+                (Number::from(10), None),
+                (Number::from(6), Some(Number::from(100))),
             ],
             "{method} {spec}: the cost-less units are untouched",
         );

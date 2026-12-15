@@ -49,7 +49,7 @@ impl NativePlugin for UniquePricesPlugin {
         }
 
         let number = |w: &DirectiveWrapper| match &w.data {
-            DirectiveData::Price(p) => p.amount.number.parse::<rust_decimal::Decimal>().ok(),
+            DirectiveData::Price(p) => p.amount.number.parse::<rustledger_core::Number>().ok(),
             _ => None,
         };
         let mut errors = Vec::new();

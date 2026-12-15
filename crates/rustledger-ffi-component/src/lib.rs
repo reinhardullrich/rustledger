@@ -45,7 +45,9 @@ use exports::rustledger::ledger::ledger::{
 };
 use exports::rustledger::ledger::util::{Guest as UtilGuest, TypesInfo};
 
-/// The Component-Model api-version this build implements. 5.0: `ledger-options`
+/// The Component-Model api-version this build implements.
+/// 6.0 exposes exact usage fractions on budget rows and totals.
+/// 5.0: `ledger-options`
 /// gains `use-total-cost-lot-matching`, the ledger's experimental option of that
 /// name (beancount#1055), and the free `builder` / `format` functions that take
 /// directives back gain a parameter of the same name, so a sale booked at its
@@ -88,7 +90,7 @@ use exports::rustledger::ledger::util::{Guest as UtilGuest, TypesInfo};
 /// encrypted (`.gpg`/`.asc`) ledgers can be decrypted by the host (#1667);
 /// 3.1 added the `diff` field on `balance-dir` (#1663); 3.0 was the breaking
 /// `expand-pads` parameter on `load`/`load-file` (#1628).
-const API_VERSION: &str = "5.0";
+const API_VERSION: &str = "6.0";
 
 struct Component;
 

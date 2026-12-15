@@ -170,7 +170,8 @@ use serde::{Deserialize, Serialize};
 ///   `inferred_tolerance_default`, `tolerance_multiplier` and
 ///   `infer_tolerance_from_cost` (issue #2653). A version-2 guest cannot
 ///   decode the longer options array, and fails on every input.
-pub const ABI_VERSION: u32 = 3;
+/// - 4: exact arithmetic removes the three legacy tolerance fields from the options array.
+pub const ABI_VERSION: u32 = 4;
 
 /// The WASM export symbol a guest uses to advertise [`ABI_VERSION`].
 /// The `wasm_*_main!` macros emit it; the host looks it up by this
@@ -378,14 +379,6 @@ impl PluginAccountTypes {
     }
 }
 
-/// beancount's default `tolerance_multiplier`, as a [`PluginOptions`] holds
-/// it.
-pub const DEFAULT_TOLERANCE_MULTIPLIER: &str = "0.5";
-
-fn default_tolerance_multiplier() -> String {
-    DEFAULT_TOLERANCE_MULTIPLIER.to_string()
-}
-
 /// Ledger options passed to plugins.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginOptions {
@@ -402,29 +395,7 @@ pub struct PluginOptions {
     /// nothing and reproduce the bug this exists to fix.
     #[serde(default)]
     pub account_types: PluginAccountTypes,
-    /// Per-currency tolerance floors (`option "inferred_tolerance_default"
-    /// "USD:0.005"`), as `(currency, number)` pairs sorted by currency; the
-    /// currency `*` is the tolerance of a currency left with none (not a
-    /// floor on every currency, issue #2685). Empty when the
-    /// ledger sets none. Added in ABI version 3 (issue #2653).
-    #[serde(default)]
-    pub inferred_tolerance_default: Vec<(String, String)>,
-    /// The multiplier of the smallest digit a tolerance is inferred from
-    /// (`option "tolerance_multiplier"`, or its deprecated name
-    /// `inferred_tolerance_multiplier`), as a decimal string; `"0.5"` when
-    /// the ledger sets none. Added in ABI version 3 (issue #2653).
-    #[serde(default = "default_tolerance_multiplier")]
-    pub tolerance_multiplier: String,
-    /// Whether a posting's cost and price widen the tolerance
-    /// (`option "infer_tolerance_from_cost"`). Added in ABI version 3
-    /// (issue #2653).
-    #[serde(default)]
-    pub infer_tolerance_from_cost: bool,
-    /// The experimental `option "use_total_cost_lot_matching"`
-    /// (beancount#1055): whether a booked cost whose total is the one the
-    /// author stated (`BookedCost::try_new_stated`) is accepted when a
-    /// plugin's output is converted back, and by a native plugin that
-    /// rebuilds a booked cost (`implicit_prices`, `sell_gains`).
+    /// Host lot selection option. Imported costs always use exact equality.
     ///
     /// HOST-SIDE ONLY: `#[serde(skip)]`, so it never crosses the wire and the
     /// options array a WASM guest decodes is unchanged (no ABI bump). A guest
@@ -444,16 +415,11 @@ pub struct PluginOptions {
 }
 
 impl Default for PluginOptions {
-    /// What a ledger that sets no option has: beancount's account roots and
-    /// tolerance options.
     fn default() -> Self {
         Self {
             operating_currencies: Vec::new(),
             title: None,
             account_types: PluginAccountTypes::default(),
-            inferred_tolerance_default: Vec::new(),
-            tolerance_multiplier: default_tolerance_multiplier(),
-            infer_tolerance_from_cost: false,
             use_total_cost_lot_matching: false,
             booking_method: None,
         }
@@ -2281,57 +2247,10 @@ mod account_root_tests {
                 .expect("an older payload still loads");
         assert_eq!(opts.account_types.expenses, "Expenses");
         assert!(opts.account_types.is_expense("Expenses:Food"));
-        // Nor do the tolerance options (#2653): an empty multiplier would
-        // not parse, where beancount's default is 0.5.
-        assert_eq!(opts.tolerance_multiplier, "0.5");
-        assert_eq!(
-            opts.inferred_tolerance_default,
-            [] as [(std::string::String, std::string::String); 0]
-        );
-        assert!(!opts.infer_tolerance_from_cost);
-        assert_eq!(
-            super::PluginOptions::default().tolerance_multiplier,
-            super::DEFAULT_TOLERANCE_MULTIPLIER
-        );
-    }
-
-    /// The tolerance options cross the WASM wire intact, and a version-2
-    /// guest cannot read them: options are a `MessagePack` array, so the
-    /// longer one fails to decode as the old shape. That failure is why
-    /// [`super::ABI_VERSION`] is 3 (#2653).
-    #[test]
-    fn tolerance_options_cross_the_wire_and_break_abi_2() {
-        #[derive(serde::Deserialize)]
-        #[allow(dead_code)]
-        struct AbiTwoOptions {
-            operating_currencies: Vec<String>,
-            title: Option<String>,
-            account_types: PluginAccountTypes,
-        }
-
-        let options = super::PluginOptions {
-            inferred_tolerance_default: vec![
-                ("*".to_string(), "0.5".to_string()),
-                ("USD".to_string(), "0.003".to_string()),
-            ],
-            tolerance_multiplier: "0.6".to_string(),
-            infer_tolerance_from_cost: true,
-            ..Default::default()
-        };
-        let bytes = rmp_serde::to_vec(&options).unwrap();
+        let bytes = rmp_serde::to_vec(&opts).unwrap();
         let decoded: super::PluginOptions = rmp_serde::from_slice(&bytes).unwrap();
-        assert_eq!(
-            decoded.inferred_tolerance_default,
-            options.inferred_tolerance_default
-        );
-        assert_eq!(decoded.tolerance_multiplier, "0.6");
-        assert!(decoded.infer_tolerance_from_cost);
-
-        assert!(
-            rmp_serde::from_slice::<AbiTwoOptions>(&bytes).is_err(),
-            "a version-2 guest decoded version-3 options; the ABI bump is unneeded"
-        );
-        assert_eq!(super::ABI_VERSION, 3);
+        assert_eq!(decoded.operating_currencies, ["USD"]);
+        assert_eq!(super::ABI_VERSION, 4);
     }
 
     /// `failed` never crosses the wire: a marked error encodes exactly as an

@@ -20,7 +20,7 @@
 use proptest::prelude::*;
 use rustledger_booking::BookingEngine;
 use rustledger_core::{
-    Amount, BookingMethod, CostNumber, CostSpec, Decimal, NaiveDate, Posting, Transaction,
+    Amount, BookingMethod, CostNumber, CostSpec, NaiveDate, Number, Posting, Transaction,
     naive_date,
 };
 use std::collections::BTreeMap;
@@ -36,7 +36,7 @@ fn date(d: u32) -> NaiveDate {
 fn per_unit(cost: u32) -> CostSpec {
     CostSpec {
         number: Some(CostNumber::PerUnit {
-            value: Decimal::from(cost),
+            value: Number::from(cost),
         }),
         currency: Some(COST_CURRENCY.into()),
         date: None,
@@ -64,7 +64,7 @@ fn merge_spec() -> CostSpec {
 
 /// `(units, cost basis)` per commodity, the two quantities both
 /// representations must agree on.
-type Totals = BTreeMap<String, (Decimal, Decimal)>;
+type Totals = BTreeMap<String, (Number, Number)>;
 
 /// What the ENGINE holds.
 fn engine_totals(engine: &BookingEngine) -> Totals {
@@ -76,9 +76,10 @@ fn engine_totals(engine: &BookingEngine) -> Totals {
         for p in inv.positions() {
             let e = out
                 .entry(p.units.currency.to_string())
-                .or_insert((Decimal::ZERO, Decimal::ZERO));
-            e.0 += p.units.number;
-            e.1 += p.units.number * p.cost.as_ref().map_or(Decimal::ZERO, |c| c.number);
+                .or_insert((Number::ZERO, Number::ZERO));
+            e.0 += p.units.number.clone();
+            e.1 +=
+                p.units.number.clone() * p.cost.as_ref().map_or(Number::ZERO, |c| c.number.clone());
         }
     }
     out
@@ -100,34 +101,15 @@ fn add_booked_postings(totals: &mut Totals, txn: &Transaction) {
         let cost = posting
             .cost
             .as_ref()
-            .and_then(|c| c.number)
+            .and_then(|c| c.number.clone())
             .and_then(|n| n.per_unit())
-            .unwrap_or(Decimal::ZERO);
+            .unwrap_or(Number::ZERO);
         let e = totals
             .entry(units.currency.to_string())
-            .or_insert((Decimal::ZERO, Decimal::ZERO));
-        e.0 += units.number;
-        e.1 += units.number * cost;
+            .or_insert((Number::ZERO, Number::ZERO));
+        e.0 += units.number.clone();
+        e.1 += units.number.clone() * cost;
     }
-}
-
-/// Basis equality, ignoring the residue a weighted average cannot represent.
-///
-/// A pooled cost like `7939/79` does not terminate, so the engine stores it
-/// rounded on the remainder while the journal keeps the un-rounded sum of what
-/// was booked. They then differ in the last digits of `rust_decimal`'s 28 —
-/// inherent to per-unit average costing, not a decision the two halves disagree
-/// about, and it is what this predicate exists to ignore.
-///
-/// The tolerance is far below anything the divergence this file hunts produces:
-/// #2070's shape is off by 50 whole units of cost currency, which is roughly
-/// twenty orders of magnitude above this bar. Widening it further would start
-/// masking real disagreement, so it stays pinned to representation error.
-fn within_rounding_residue(a: Decimal, b: Decimal) -> bool {
-    let scale = a.abs().max(b.abs()).max(Decimal::ONE);
-    let tolerance = scale
-        * Decimal::from_str_exact("0.00000000000000000001").expect("literal is a valid decimal");
-    (a - b).abs() <= tolerance
 }
 
 /// One posting in a generated transaction.
@@ -164,22 +146,22 @@ fn leg_strategy() -> impl Strategy<Value = Leg> {
 fn posting_for(leg: &Leg) -> Posting {
     match leg {
         Leg::Buy { units, cost } => {
-            let mut p = Posting::new(ACCOUNT, Amount::new(Decimal::from(*units), CURRENCY));
+            let mut p = Posting::new(ACCOUNT, Amount::new(Number::from(*units), CURRENCY));
             p.cost = Some(Box::new(per_unit(*cost)));
             p
         }
         Leg::SellAt { units, cost } => {
-            let mut p = Posting::new(ACCOUNT, Amount::new(-Decimal::from(*units), CURRENCY));
+            let mut p = Posting::new(ACCOUNT, Amount::new(-Number::from(*units), CURRENCY));
             p.cost = Some(Box::new(per_unit(*cost)));
             p
         }
         Leg::SellAny { units } => {
-            let mut p = Posting::new(ACCOUNT, Amount::new(-Decimal::from(*units), CURRENCY));
+            let mut p = Posting::new(ACCOUNT, Amount::new(-Number::from(*units), CURRENCY));
             p.cost = Some(Box::new(empty_spec()));
             p
         }
         Leg::SellMerged { units } => {
-            let mut p = Posting::new(ACCOUNT, Amount::new(-Decimal::from(*units), CURRENCY));
+            let mut p = Posting::new(ACCOUNT, Amount::new(-Number::from(*units), CURRENCY));
             p.cost = Some(Box::new(merge_spec()));
             p
         }
@@ -211,7 +193,7 @@ fn run_sized(
     let mut journal = Totals::new();
 
     for (i, cost) in seeds.iter().enumerate() {
-        let mut buy = Posting::new(ACCOUNT, Amount::new(Decimal::from(seed_units), CURRENCY));
+        let mut buy = Posting::new(ACCOUNT, Amount::new(Number::from(seed_units), CURRENCY));
         buy.cost = Some(Box::new(per_unit(*cost)));
         let txn = Transaction::new(date(u32::try_from(i).unwrap_or(0) + 1), "seed")
             .with_synthesized_posting(buy);
@@ -265,17 +247,17 @@ proptest! {
         for (currency, (j_units, j_basis)) in &journal {
             let (e_units, e_basis) = engine
                 .get(currency)
-                .copied()
-                .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+                .cloned()
+                .unwrap_or((Number::ZERO, Number::ZERO));
             prop_assert_eq!(
                 j_units, &e_units,
                 "unit counts disagree for {} under {:?}\n  seeds: {:?}\n  txns: {:?}",
                 currency, method, seeds, txns,
             );
             prop_assert!(
-                within_rounding_residue(*j_basis, e_basis),
+*j_basis == e_basis,
                 "cost basis disagrees for {} under {:?} by {}\n  journal {} vs engine {}\n                   seeds: {:?}\n  txns: {:?}",
-                currency, method, (*j_basis - e_basis).abs(), j_basis, e_basis, seeds, txns,
+                currency, method, (j_basis.clone() - e_basis.clone()).abs(), j_basis, e_basis, seeds, txns,
             );
         }
     }
@@ -312,11 +294,11 @@ proptest! {
         for (currency, (j_units, j_basis)) in &journal {
             let (e_units, e_basis) = engine
                 .get(currency)
-                .copied()
-                .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+                .cloned()
+                .unwrap_or((Number::ZERO, Number::ZERO));
             prop_assert_eq!(j_units, &e_units, "unit counts disagree for {}", currency);
             prop_assert!(
-                within_rounding_residue(*j_basis, e_basis),
+*j_basis == e_basis,
                 "cost basis disagrees for {}: journal {} engine {}",
                 currency, j_basis, e_basis
             );
@@ -397,14 +379,14 @@ fn a_transaction_that_sells_past_a_lot_applies_as_it_booked() {
             for (currency, (j_units, j_basis)) in &journal {
                 let (e_units, e_basis) = engine
                     .get(currency)
-                    .copied()
-                    .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+                    .cloned()
+                    .unwrap_or((Number::ZERO, Number::ZERO));
                 assert_eq!(
                     *j_units, e_units,
                     "{method:?}, {name}: unit counts disagree"
                 );
                 assert!(
-                    within_rounding_residue(*j_basis, e_basis),
+                    *j_basis == e_basis,
                     "{method:?}, {name}: cost basis disagrees: journal {j_basis} engine {e_basis}"
                 );
             }
@@ -479,11 +461,11 @@ fn the_disagreements_found_after_2368_apply_as_booked() {
         for (currency, (j_units, j_basis)) in &journal {
             let (e_units, e_basis) = engine
                 .get(currency)
-                .copied()
-                .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+                .cloned()
+                .unwrap_or((Number::ZERO, Number::ZERO));
             assert_eq!(*j_units, e_units, "{name}: unit counts disagree");
             assert!(
-                within_rounding_residue(*j_basis, e_basis),
+                *j_basis == e_basis,
                 "{name}: cost basis disagrees: journal {j_basis} engine {e_basis}"
             );
         }
@@ -528,14 +510,11 @@ fn a_buy_at_a_long_side_cost_applies_as_it_booked_beside_a_short() {
     ];
     // `run_sized` panics if a booked transaction fails to apply.
     let (journal, engine) = run_sized(BookingMethod::Strict, 2, &[100], &txns);
-    let (j_units, j_basis) = journal[CURRENCY];
-    let (e_units, e_basis) = engine[CURRENCY];
+    let (j_units, j_basis) = journal[CURRENCY].clone();
+    let (e_units, e_basis) = engine[CURRENCY].clone();
     assert_eq!(j_units, e_units, "unit counts disagree");
-    assert!(
-        within_rounding_residue(j_basis, e_basis),
-        "cost basis: {j_basis} vs {e_basis}"
-    );
-    assert_eq!(e_units, Decimal::from(2), "-2 short, +3 and +1 long");
+    assert!(j_basis == e_basis, "cost basis: {j_basis} vs {e_basis}");
+    assert_eq!(e_units, Number::from(2), "-2 short, +3 and +1 long");
 }
 
 /// The comparison can report DIRTY.
@@ -553,8 +532,8 @@ fn the_comparison_can_report_dirty() {
         t.insert(
             "X".to_string(),
             (
-                Decimal::from(units),
-                Decimal::from_str_exact(basis).expect("literal is a valid decimal"),
+                Number::from(units),
+                Number::from_str_exact(basis).expect("literal is a valid decimal"),
             ),
         );
         t
@@ -563,23 +542,17 @@ fn the_comparison_can_report_dirty() {
     // #2070's magnitude: 50 whole units of cost currency.
     let journal = one(15, "1700");
     let engine = one(15, "1650");
-    let (j_basis, e_basis) = (journal["X"].1, engine["X"].1);
+    let (j_basis, e_basis) = (journal["X"].1.clone(), engine["X"].1.clone());
     assert!(
-        !within_rounding_residue(j_basis, e_basis),
+        j_basis != e_basis,
         "a 50-unit basis gap must be reported, not absorbed as rounding",
     );
 
     // Unit counts are compared exactly, with no tolerance at all.
     assert_ne!(one(15, "1700")["X"].0, one(14, "1700")["X"].0);
 
-    // ...and the residue a weighted average cannot represent is absorbed.
-    assert!(
-        within_rounding_residue(
-            Decimal::from_str_exact("7838.5063291139240506329113924")
-                .expect("literal is a valid decimal"),
-            Decimal::from_str_exact("7838.5063291139240506329113920")
-                .expect("literal is a valid decimal"),
-        ),
-        "representation residue must not be reported as disagreement",
+    assert_ne!(
+        one(1, "7838.5063291139240506329113924")["X"].1,
+        one(1, "7838.5063291139240506329113920")["X"].1
     );
 }

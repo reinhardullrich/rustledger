@@ -426,6 +426,7 @@ impl ParsedLedger {
                 crate::helpers::account_types_from_raw(options),
                 crate::helpers::booking_method_from_raw(options),
                 crate::helpers::summary_accounts_from_raw(options),
+                &self.options,
             ),
             query_str,
             &self.created_tables,
@@ -745,7 +746,11 @@ impl Ledger {
     /// The pad expansion `expandPads` answers with: the directives padded
     /// with their kept lines (#2901), which a restored ledger keeps too.
     pub(crate) fn pad_result(&self) -> rustledger_booking::PadResult {
-        crate::helpers::pad_expansion(&self.directives, &self.directive_positions, self.padding)
+        crate::helpers::pad_expansion(
+            &self.directives,
+            &self.directive_positions,
+            self.padding.clone(),
+        )
     }
 
     /// The options `getOptions` answers with.
@@ -815,10 +820,7 @@ impl Ledger {
             }
         };
 
-        let options = LedgerOptions {
-            title: load_result.options.title.clone(),
-            operating_currencies: load_result.options.operating_currency.clone(),
-        };
+        let options = crate::helpers::extract_loader_options(&load_result.options);
         let account_types = load_result.options.to_account_types();
         let summary_accounts =
             rustledger_query::executor::SummaryAccounts::from_options(&load_result.options);
@@ -1023,7 +1025,7 @@ impl Ledger {
             &self.query_directives,
             &self.directives,
             &self.directive_spans,
-            self.padding,
+            self.padding.clone(),
         );
         execute_query(
             expanded,
@@ -1032,6 +1034,7 @@ impl Ledger {
                 account_types: self.account_types.clone(),
                 booking_method: self.booking_method,
                 summary_accounts: self.summary_accounts.clone(),
+                journal: self.options.journal(),
                 balance_discrepancies: rustledger_query::executor::BalanceDiscrepancies::Known(
                     self.balance_discrepancies.clone(),
                 ),
@@ -1097,8 +1100,7 @@ impl Ledger {
                 self.account_types.expenses.clone(),
             ],
             booking_method: self.booking_method.to_string(),
-            tolerance_multiplier: self.padding.tolerance_multiplier().to_string(),
-            pads: self.padding.is_inserted(),
+            pads: self.padding.clone().is_inserted(),
             directive_lines: self
                 .directive_positions
                 .iter()
@@ -1159,15 +1161,7 @@ impl Ledger {
             .booking_method
             .parse()
             .unwrap_or(rustledger_core::BookingMethod::Strict);
-        // Written by `serialize` from the loaded option, so it parses back; the
-        // fallback, beancount's default, only covers a hand-built blob.
-        let padding = rustledger_booking::Padding::new(
-            payload
-                .tolerance_multiplier
-                .parse()
-                .unwrap_or(rustledger_booking::DEFAULT_TOLERANCE_MULTIPLIER),
-            payload.pads,
-        );
+        let padding = rustledger_booking::Padding::new(payload.pads);
         let summary_accounts = match <[String; 6]>::try_from(payload.summary_account_names) {
             Ok(
                 [
@@ -1785,8 +1779,7 @@ pub mod option_warning_severity_tests {
 /// entry can hold, survives `serialize` / `fromCache` on both cached types
 /// (#2934).
 ///
-/// A `custom` directive or any metadata entry archives a `MetaValue`, whose
-/// `Int(i64)` variant gives it 8-byte alignment. The blob's 12-byte header
+/// Archived metadata previously required eight-byte alignment. The 12-byte header
 /// left the archive at offset 12, so every such value sat 4 bytes off its
 /// alignment and `fromCache` threw `Deserialization failed: unaligned
 /// pointer`. The round trip only ever ran on ledgers without either, so

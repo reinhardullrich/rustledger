@@ -99,11 +99,11 @@ fn process_directives(input: PluginInput) -> PluginOutput {
     let mut errors = Vec::new();
 
     // Parse config (example: "threshold=1000")
-    let threshold: f64 = input
+    let threshold: rustledger_core::Number = input
         .config
         .as_ref()
         .and_then(|c| c.strip_prefix("threshold=").and_then(|s| s.parse().ok()))
-        .unwrap_or(1000.0);
+        .unwrap_or_else(|| rustledger_core::Number::from(1000));
 
     for (i, wrapper) in input.directives.into_iter().enumerate() {
         match wrapper.data {
@@ -119,7 +119,7 @@ fn process_directives(input: PluginInput) -> PluginOutput {
                 // Check for large transactions and missing expense tags
                 for posting in &txn.postings {
                     if let Some(ref units) = posting.units {
-                        if let Ok(amount) = units.number.parse::<f64>() {
+                        if let Ok(amount) = units.number.parse::<rustledger_core::Number>() {
                             if amount.abs() > threshold {
                                 errors.push(PluginError::warning(format!(
                                     "Large transaction: {} {} in {} (threshold: {})",
@@ -205,7 +205,7 @@ mod tests {
                     price: None,
                     flag: None,
                     metadata: vec![],
-                                    span: None,
+                    span: None,
                 }],
             }),
         }
@@ -263,6 +263,35 @@ mod tests {
     }
 
     #[test]
+    fn exact_threshold_comparison() {
+        for (amount, warn) in [
+            ("(3001 / 3)", true),
+            ("1000.00000000000000000000000001", true),
+            ("(3000 / 3)", false),
+        ] {
+            let input = PluginInput {
+                directives: vec![make_transaction(
+                    "2024-01-15",
+                    None,
+                    "Purchase",
+                    "Expenses:Shopping",
+                    amount,
+                )],
+                options: PluginOptions::default(),
+                config: Some("threshold=1000".into()),
+            };
+            let output = process_directives(input);
+            assert_eq!(
+                output
+                    .errors
+                    .iter()
+                    .any(|e| e.message.contains("Large transaction")),
+                warn
+            );
+        }
+    }
+
+    #[test]
     fn test_large_transaction_warning() {
         let input = PluginInput {
             directives: vec![make_transaction(
@@ -282,11 +311,9 @@ mod tests {
 
         let output = process_directives(input);
 
-        assert!(
-            output
-                .errors
-                .iter()
-                .any(|e| e.message.contains("Large transaction"))
-        );
+        assert!(output
+            .errors
+            .iter()
+            .any(|e| e.message.contains("Large transaction")));
     }
 }

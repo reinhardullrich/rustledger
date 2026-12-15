@@ -196,11 +196,11 @@ proptest! {
     ) {
         let mut inv = Inventory::new();
         for a in amounts {
-            inv.add(Position::simple(Amount::new(Decimal::from(a), "USD")));
+            inv.add(Position::simple(Amount::new(Number::from(a), "USD")));
         }
         // Invariant: all positions have positive units
         for pos in inv.iter() {
-            prop_assert!(pos.units().number() > Decimal::ZERO);
+            prop_assert!(pos.units().number() > Number::ZERO);
         }
     }
 }

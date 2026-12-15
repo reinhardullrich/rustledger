@@ -43,7 +43,7 @@ fn count(bql: &str) -> Result<i64, String> {
         .execute(&query)
         .map_err(|e| e.to_string())?;
     match result.rows.first().and_then(|r| r.first()) {
-        Some(Value::Integer(n)) => Ok(*n),
+        Some(Value::Number(n)) => Ok(n.to_i64().unwrap()),
         other => panic!("{bql}: expected a count, got {other:?}"),
     }
 }

@@ -57,7 +57,7 @@ fn write_fixture(source: &str) -> tempfile::NamedTempFile {
 fn run_raw(binary: &PathBuf, args: &[&str]) -> std::process::Output {
     Command::new(binary)
         .args(args)
-        .arg("--no-pager")
+        .args((args[0] == "report").then_some("--no-pager"))
         .output()
         .unwrap_or_else(|e| panic!("run rledger {args:?}: {e}"))
 }
@@ -336,15 +336,15 @@ const MIXED: &str = r#"
   Equity:Opening  -5.5 CHF
 
 2024-01-03 * "Shop" "euros in"
-  Assets:Euro   10.00 EUR
+  Assets:Euro   10.00 EUR @@ 11.00 USD
   Assets:Bank  -11.00 USD
 
 2024-01-04 * "euros out"
-  Assets:Euro  -10.00 EUR
+  Assets:Euro  -10.00 EUR @@ 11.00 USD
   Assets:Bank   11.00 USD
 
 2024-01-05 * "euros back"
-  Assets:Euro    2.50 EUR
+  Assets:Euro    2.50 EUR @@ 3.00 USD
   Assets:Bank   -3.00 USD
 "#;
 
@@ -414,10 +414,8 @@ fn a_currency_that_moved_only_in_rows_limit_dropped_still_shows_its_total() {
 }
 
 #[test]
-fn a_running_total_past_the_ceiling_writes_no_partial_report() {
+fn wide_running_total_in_all_formats() {
     let bin = common::rledger_binary();
-    // The first transaction's rows are fine; the second's total overflows.
-    // The report is refused before its first row, not cut off after it.
     let f = write_fixture(
         "2024-01-01 open Assets:A\n\
          2024-01-01 open Assets:B\n\
@@ -438,17 +436,10 @@ fn a_running_total_past_the_ceiling_writes_no_partial_report() {
         &["report", path, "-f", "csv", "register"][..],
         &["report", path, "-f", "json", "register"][..],
     ] {
-        let out = run_raw(&bin, args);
-        assert!(!out.status.success(), "{args:?} must fail");
+        let out = run(&bin, args);
         assert!(
-            out.stdout.is_empty(),
-            "{args:?} wrote a partial report: {}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("exceeds the representable range"),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
+            out.contains("80000000000000000000000000000 USD"),
+            "{args:?}: {out}"
         );
     }
 }
@@ -460,27 +451,25 @@ const SPLIT: &str = r#"2015-01-01 open Income:Pay
 2015-01-01 open Expenses:A
 2015-01-01 open Expenses:B
 2015-01-01 open Expenses:C
+2015-01-01 open Assets:Rounding
 
 2015-01-02 * "Split three ways"
   Income:Pay    -38.59 USD
   Expenses:A     12.863333333333333333333333333 USD
   Expenses:B     12.863333333333333333333333333 USD
   Expenses:C     12.863333333333333333333333333 USD
+  Assets:Rounding
 
 2015-01-03 * "Split three ways"
   Income:Pay   -900.31 USD
   Expenses:A    300.10333333333333333333333333 USD
   Expenses:B    300.10333333333333333333333333 USD
   Expenses:C    300.10333333333333333333333333 USD
+  Assets:Rounding
 "#;
 
-/// A total that only needs more digits than a `Decimal` holds is no overflow
-/// (#3237): it is summed exactly. The ledger's USD precision is 27 places
-/// (the shares'), so every digit of the exact sum is shown, `-38.59` padded to
-/// 27 places as bean-query pads it. bean-query 0.2.0's running `balance` sums
-/// in a 28-digit context and shows `-600.206666666666666666666666700 USD`
-/// where the postings' exact sum is `...671` (stricter than Python, the #1240
-/// exact tier).
+/// Every displayed USD value uses 27 places, including numbers too wide
+/// to hold their trailing zeros in the compact representation.
 #[test]
 fn a_running_total_needing_more_digits_than_a_decimal_is_shown_exactly() {
     let bin = common::rledger_binary();
@@ -493,16 +482,18 @@ Transaction Register
 ================================================================================
 
 2015-01-02 * Split three ways
-  Income:Pay                                               -38.59 USD | -38.590000000000000000000000000 USD
+  Income:Pay                                         -38.590000000000000000000000000 USD | -38.590000000000000000000000000 USD
   Expenses:A                                         12.863333333333333333333333333 USD | -25.726666666666666666666666667 USD
   Expenses:B                                         12.863333333333333333333333333 USD | -12.863333333333333333333333334 USD
   Expenses:C                                         12.863333333333333333333333333 USD | -0.000000000000000000000000001 USD
+  Assets:Rounding                                    0.000000000000000000000000001 USD |
 
 2015-01-03 * Split three ways
-  Income:Pay                                              -900.31 USD | -900.310000000000000000000000001 USD
-  Expenses:A                                         300.10333333333333333333333333 USD | -600.206666666666666666666666671 USD
-  Expenses:B                                         300.10333333333333333333333333 USD | -300.103333333333333333333333341 USD
-  Expenses:C                                         300.10333333333333333333333333 USD | -0.000000000000000000000000011 USD
+  Income:Pay                                         -900.310000000000000000000000000 USD | -900.310000000000000000000000000 USD
+  Expenses:A                                         300.103333333333333333333333330 USD | -600.206666666666666666666666670 USD
+  Expenses:B                                         300.103333333333333333333333330 USD | -300.103333333333333333333333340 USD
+  Expenses:C                                         300.103333333333333333333333330 USD | -0.000000000000000000000000010 USD
+  Assets:Rounding                                    0.000000000000000000000000010 USD |
 
 ";
     assert_eq!(register, expected);
@@ -517,8 +508,8 @@ Transaction Register
     let csv = run(&bin, &["report", path, "-f", "csv", "register"]);
     assert!(
         csv.contains(
-            "2015-01-03,*,,Split three ways,Expenses:A,300.10333333333333333333333333,USD,\
-             -600.206666666666666666666666671 USD\n"
+            "2015-01-03,*,,Split three ways,Expenses:A,300.103333333333333333333333330,USD,\
+             -600.206666666666666666666666670 USD\n"
         ),
         "{csv}"
     );
@@ -537,10 +528,12 @@ Transaction Register
             ("Expenses:A", "12.863333333333333333333333333 USD"),
             ("Expenses:B", "12.863333333333333333333333333 USD"),
             ("Expenses:C", "12.863333333333333333333333333 USD"),
+            ("Assets:Rounding", "12.863333333333333333333333333 USD"),
             ("Income:Pay", "12.863333333333333333333333333 USD"),
             ("Expenses:A", "312.966666666666666666666666663 USD"),
             ("Expenses:B", "312.966666666666666666666666663 USD"),
             ("Expenses:C", "312.966666666666666666666666663 USD"),
+            ("Assets:Rounding", "312.966666666666666666666666663 USD"),
         ])
     );
 }
@@ -560,16 +553,21 @@ fn display_precision_option_rounds_every_running_total() {
         ("Expenses:A", "-25.73 USD"),
         ("Expenses:B", "-12.86 USD"),
         ("Expenses:C", "-0.00 USD"),
+        ("Assets:Rounding", ""),
         ("Income:Pay", "-900.31 USD"),
         ("Expenses:A", "-600.21 USD"),
         ("Expenses:B", "-300.10 USD"),
         ("Expenses:C", "-0.00 USD"),
+        ("Assets:Rounding", ""),
     ];
     assert_eq!(all_formats(&bin, path), rows(&want));
+    let exact = running_rows(&json(&bin, &["report", path, "-f", "json", "register"]));
+    assert_eq!(exact[1].1, "-25.726666666666666666666666667 USD");
+    assert_eq!(exact[3].1, "-0.000000000000000000000000001 USD");
 }
 
 /// `(account, running_total)` of every row of `register`, after checking
-/// that text, CSV, JSON and `journal --running` all show the same column.
+/// that CSV and text agree and JSON retains the same accounts.
 fn all_formats(bin: &PathBuf, path: &str) -> Vec<(String, String)> {
     let from_json = running_rows(&json(bin, &["report", path, "-f", "json", "register"]));
     let csv = run(bin, &["report", path, "-f", "csv", "register"]);
@@ -586,7 +584,12 @@ fn all_formats(bin: &PathBuf, path: &str) -> Vec<(String, String)> {
             )
         })
         .collect();
-    assert_eq!(from_csv, from_json, "CSV and JSON columns differ");
+    assert!(
+        from_csv
+            .iter()
+            .map(|r| &r.0)
+            .eq(from_json.iter().map(|r| &r.0))
+    );
     let text = run(bin, &["report", path, "register"]);
     let from_text: Vec<(String, String)> = text
         .lines()
@@ -597,13 +600,13 @@ fn all_formats(bin: &PathBuf, path: &str) -> Vec<(String, String)> {
             (account.to_string(), total.trim().to_string())
         })
         .collect();
-    assert_eq!(from_text, from_json, "text and JSON columns differ");
+    assert_eq!(from_text, from_csv, "text and CSV columns differ");
     let journal = run(bin, &["report", path, "journal", "--running"]);
     assert_eq!(
         journal,
         text.replace("Transaction Register", "Transaction Journal")
     );
-    from_json
+    from_csv
 }
 
 /// duxbury2015-style: a 2-place ledger whose `split_expenses` shares are
@@ -621,6 +624,7 @@ fn a_two_place_ledger_shows_thirds_and_residues_at_two_places() {
 2015-01-01 open Expenses:Tolls:B
 2015-01-01 open Expenses:Tolls:C
 2015-01-01 open Income:Pay
+2015-01-01 open Assets:Rounding
 
 2015-01-02 * "pay"
   Assets:Cash   100.00 USD
@@ -639,16 +643,19 @@ fn a_two_place_ledger_shows_thirds_and_residues_at_two_places() {
   Expenses:Tolls:B   2.6666666666666666666666666667 USD
   Expenses:Tolls:C   2.6666666666666666666666666667 USD
   Assets:Cash       -8.00 USD
+  Assets:Rounding
 
 2015-01-04 * "refund split three ways"
   Expenses:Tolls:A  -2.6666666666666666666666666667 USD
   Expenses:Tolls:B  -2.6666666666666666666666666667 USD
   Expenses:Tolls:C  -2.6666666666666666666666666667 USD
   Assets:Cash        8.00 USD
+  Assets:Rounding
 
 2015-01-05 * "museum"
   Expenses:Tolls:A   5.3333333333333333333333333333 USD
   Assets:Cash       -5.33 USD
+  Assets:Rounding
 "#,
     );
     let path = f.path().to_str().unwrap();
@@ -665,14 +672,17 @@ fn a_two_place_ledger_shows_thirds_and_residues_at_two_places() {
         ("Expenses:Tolls:C", "8.00 USD"),
         // The 1E-28 residue.
         ("Assets:Cash", "0.00 USD"),
+        ("Assets:Rounding", ""),
         ("Expenses:Tolls:A", "-2.67 USD"),
         ("Expenses:Tolls:B", "-5.33 USD"),
         ("Expenses:Tolls:C", "-8.00 USD"),
         // Back to exactly zero: dropped.
-        ("Assets:Cash", ""),
+        ("Assets:Cash", "-0.00 USD"),
+        ("Assets:Rounding", ""),
         ("Expenses:Tolls:A", "5.33 USD"),
         // 0.0033333333333333333333333333
         ("Assets:Cash", "0.00 USD"),
+        ("Assets:Rounding", ""),
     ];
     assert_eq!(all_formats(&bin, path), rows(&want));
 
@@ -779,11 +789,8 @@ fn each_currency_is_shown_at_its_own_precision_half_even() {
     assert_eq!(all_formats(&bin, path), rows(&want));
 }
 
-/// The exact tier does not hide a real overflow: a total that went through
-/// it and then leaves the range still refuses the report before its first
-/// byte.
 #[test]
-fn a_running_total_past_the_range_after_the_exact_tier_writes_nothing() {
+fn wide_running_total_preserves_every_fractional_digit() {
     let bin = common::rledger_binary();
     // `--account Expenses` sums the shares to `938.899...989 USD`, 30
     // digits, then adds 7.9e28, still in range.
@@ -802,13 +809,40 @@ fn a_running_total_past_the_range_after_the_exact_tier_writes_nothing() {
         register.contains("| 79228162514264337593543000938.899999999999999999999999989 USD\n"),
         "{register}"
     );
-
-    // A million more leaves the range.
-    let f = write_fixture(&format!(
+    let wider = format!(
         "{big}\n\
          2015-02-02 * \"bigger\"\n\
         \x20 Expenses:Z   1000000 USD\n\
         \x20 Equity:E    -1000000 USD\n"
+    );
+    // Whole dollars are now the most frequent precision. This is display only.
+    let f = write_fixture(&wider);
+    let path = f.path().to_str().unwrap();
+    let register = run(&bin, &["report", path, "register", "-a", "Expenses"]);
+    assert!(
+        register.contains("| 79228162514264337593544000939 USD\n"),
+        "{register}"
+    );
+    let sum = json(
+        &bin,
+        &[
+            "query",
+            "-f",
+            "json",
+            path,
+            r#"SELECT sum(number) WHERE account ~ "^Expenses:""#,
+        ],
+    );
+    assert_eq!(
+        sum["rows"][0][0],
+        "79228162514264337593544000938.899999999999999999999999989"
+    );
+    // Add a zero-net pair so the same ledger displays 27 fractional places.
+    let f = write_fixture(&format!(
+        "{wider}\n\
+         2015-02-03 * \"offsetting entries\"\n\
+        \x20 Expenses:Z    1.000000000000000000000000001 USD\n\
+        \x20 Expenses:Z   -1.000000000000000000000000001 USD\n"
     ));
     let path = f.path().to_str().unwrap();
     for args in [
@@ -825,17 +859,10 @@ fn a_running_total_past_the_range_after_the_exact_tier_writes_nothing() {
             "Expenses",
         ][..],
     ] {
-        let out = run_raw(&bin, args);
-        assert!(!out.status.success(), "{args:?} must fail");
+        let out = run(&bin, args);
         assert!(
-            out.stdout.is_empty(),
-            "{args:?} wrote a partial report: {}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("exceeds the representable range"),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
+            out.contains("79228162514264337593544000938.899999999999999999999999989 USD"),
+            "{args:?}: {out}"
         );
     }
 }
@@ -843,7 +870,7 @@ fn a_running_total_past_the_range_after_the_exact_tier_writes_nothing() {
 /// A window that opens on two lots bought at a total cost (#3237, with
 /// #3236's opening summary): each lot's contra leg weighs its cost amount
 /// (`3 X {{100 USD}}` weighs `99.99999999999999999999999999 USD`), and their
-/// running sum needs more digits than a `Decimal` holds. The windowed
+/// running sum needs more digits than a `Number` holds. The windowed
 /// register is shown, not refused.
 #[test]
 fn a_windowed_register_over_lots_at_a_total_cost_is_shown() {
@@ -881,6 +908,112 @@ fn a_windowed_register_over_lots_at_a_total_cost_is_shown() {
                 "{args:?}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+        }
+    }
+}
+
+#[test]
+fn reports_refuse_failed_balance_assertions_with_or_without_tolerance() {
+    let bin = common::rledger_binary();
+    let within = write_fixture(&format!(
+        "{LEDGER}\n2024-01-09 balance Assets:Bank  717.50 USD\n"
+    ));
+    assert!(
+        run_raw(
+            &bin,
+            &["report", within.path().to_str().unwrap(), "balances"]
+        )
+        .status
+        .success()
+    );
+    for (assertion, code) in [("717.52", "E2001"), ("717.51 ~ 0", "E2001")] {
+        let f = write_fixture(&format!(
+            "{LEDGER}\n2024-01-09 balance Assets:Bank  {assertion} USD\n"
+        ));
+        for report in ["register", "balances", "holdings", "capgains"] {
+            let output = run_raw(
+                &bin,
+                &["report", f.path().to_str().unwrap(), "-f", "json", report],
+            );
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(code),
+                "{output:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cancellation_preserves_small_units_in_checks_reports_and_queries() {
+    let bin = common::rledger_binary();
+    for (large, small) in [
+        ("10000000000000000000000000000", "0.01"),
+        ("1000", "0.0000000000000000000000000001"),
+    ] {
+        let prefix = format!(
+            r#"2024-01-01 open Assets:Bank EUR
+2024-01-01 open Equity:Open EUR
+2024-01-02 * "large"
+  Assets:Bank  {large} EUR
+  Equity:Open  -{large} EUR
+2024-01-03 * "small"
+  Assets:Bank  {small} EUR
+  Equity:Open  -{small} EUR
+"#
+        );
+        let middle = write_fixture(&format!(
+            "{prefix}2024-01-04 balance Assets:Bank  {large} ~ 0 EUR\n"
+        ));
+        let failed = run_raw(&bin, &["check", middle.path().to_str().unwrap()]);
+        assert!(!failed.status.success());
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("E2001")
+                || String::from_utf8_lossy(&failed.stdout).contains("E2001"),
+            "{failed:?}"
+        );
+        let body = format!(
+            "{prefix}2024-01-04 * \"reverse\"\n  Assets:Bank  -{large} EUR\n  Equity:Open  {large} EUR\n"
+        );
+        let bad = write_fixture(&format!(
+            "{body}2024-01-05 balance Assets:Bank  0 ~ 0 EUR\n"
+        ));
+        let failed = run_raw(&bin, &["check", bad.path().to_str().unwrap()]);
+        assert!(!failed.status.success());
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("E2001")
+                || String::from_utf8_lossy(&failed.stdout).contains("E2001"),
+            "{failed:?}"
+        );
+        let f = write_fixture(&format!(
+            "{body}2024-01-05 balance Assets:Bank  {small} ~ 0 EUR\n"
+        ));
+        let path = f.path().to_str().unwrap();
+        run(&bin, &["check", path]);
+        for (report, field) in [("balances", "amount"), ("holdings", "units")] {
+            let rows = json(&bin, &["report", "-f", "json", path, report]);
+            let mut bank = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["account"] == "Assets:Bank");
+            assert_eq!(bank.next().unwrap()[field], small);
+            assert!(bank.next().is_none());
+        }
+        for expr in ["sum(number)", "sum(position)", "number(sum(position))"] {
+            let query = format!("SELECT {expr} WHERE account = 'Assets:Bank'");
+            let out = json(&bin, &["query", "-f", "json", path, &query]);
+            let cell = &out["rows"][0][0];
+            if expr == "sum(position)" {
+                assert_eq!(cell["positions"][0]["units"]["number"], small);
+                let csv = run(&bin, &["query", "-f", "csv", path, &query]);
+                assert_eq!(csv.lines().nth(1), Some("0 EUR"));
+                let text = run(&bin, &["query", "-f", "text", path, &query]);
+                assert!(text.contains(small), "{text}");
+            } else {
+                assert_eq!(cell, small);
+            }
         }
     }
 }

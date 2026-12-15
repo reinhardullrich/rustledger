@@ -2,7 +2,7 @@
 
 use super::{NumberFormats, OutputFormat, csv_escape, currency_width, json_escape, push_padded};
 use anyhow::Result;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{DisplayContext, Inventory};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -36,11 +36,11 @@ pub(super) fn report_income<W: Write>(
 
     fn sum_by_currency(
         balances: &BTreeMap<rustledger_core::Account, Inventory>,
-    ) -> BTreeMap<rustledger_core::Currency, Decimal> {
-        let mut totals: BTreeMap<rustledger_core::Currency, Decimal> = BTreeMap::new();
+    ) -> BTreeMap<rustledger_core::Currency, Number> {
+        let mut totals: BTreeMap<rustledger_core::Currency, Number> = BTreeMap::new();
         for inv in balances.values() {
             for pos in inv.positions() {
-                *totals.entry(pos.units.currency.clone()).or_default() += pos.units.number;
+                *totals.entry(pos.units.currency.clone()).or_default() += pos.units.number.clone();
             }
         }
         totals
@@ -50,6 +50,7 @@ pub(super) fn report_income<W: Write>(
         section: &str,
         balances: &BTreeMap<rustledger_core::Account, Inventory>,
         ctx: &DisplayContext,
+        format: &OutputFormat,
     ) -> Vec<(String, String, String, String)> {
         let mut rows = Vec::new();
         for (account, inventory) in balances {
@@ -60,7 +61,7 @@ pub(super) fn report_income<W: Write>(
                 rows.push((
                     section.to_string(),
                     account.to_string(),
-                    ctx.format_units_number(position.units.number, &position.units.currency),
+                    format.amount(ctx, &position.units.number, &position.units.currency),
                     position.units.currency.to_string(),
                 ));
             }
@@ -71,15 +72,15 @@ pub(super) fn report_income<W: Write>(
     // The CSV and JSON rows, built only for those formats: text writes its
     // rows straight from the balances.
     let all_rows = || {
-        let mut all_rows = collect_rows("Income", &income, ctx);
-        all_rows.extend(collect_rows("Expenses", &expenses, ctx));
+        let mut all_rows = collect_rows("Income", &income, ctx, format);
+        all_rows.extend(collect_rows("Expenses", &expenses, ctx, format));
         all_rows
     };
 
     // Net income = -(Income) - Expenses (income is negative in double-entry)
     let income_totals = sum_by_currency(&income);
     let expense_totals = sum_by_currency(&expenses);
-    let mut net_income: BTreeMap<rustledger_core::Currency, Decimal> = BTreeMap::new();
+    let mut net_income: BTreeMap<rustledger_core::Currency, Number> = BTreeMap::new();
     for (currency, amount) in &income_totals {
         *net_income.entry(currency.clone()).or_default() -= amount;
     }
@@ -104,7 +105,7 @@ pub(super) fn report_income<W: Write>(
                 )?;
             }
             for (currency, total) in &net_income {
-                let total = csv_escape(&ctx.format_units_number(*total, currency));
+                let total = csv_escape(&format.amount(ctx, total, currency));
                 writeln!(writer, "Net Income,TOTAL,{total},{currency}")?;
             }
         }
@@ -129,7 +130,7 @@ pub(super) fn report_income<W: Write>(
             let ni_vec: Vec<_> = net_income.iter().collect();
             for (i, (currency, total)) in ni_vec.iter().enumerate() {
                 let comma = if i < ni_vec.len() - 1 { "," } else { "" };
-                let total = ctx.format_units_number(**total, currency);
+                let total = total.to_string();
                 writeln!(writer, r#"    "{currency}": "{total}"{comma}"#)?;
             }
             writeln!(writer, "  }}")?;
@@ -142,7 +143,7 @@ pub(super) fn report_income<W: Write>(
                 balances: &BTreeMap<rustledger_core::Account, Inventory>,
                 ctx: &DisplayContext,
                 currency_width: usize,
-            ) -> Result<BTreeMap<rustledger_core::Currency, Decimal>> {
+            ) -> Result<BTreeMap<rustledger_core::Currency, Number>> {
                 writeln!(writer, "{title}")?;
                 writeln!(writer, "{}", "-".repeat(60))?;
                 // Each row laid out by hand into one reused line, its number
@@ -160,7 +161,12 @@ pub(super) fn report_income<W: Write>(
                         let currency = position.units.currency.as_str();
                         line.clear();
                         line.push_str("  ");
-                        formats.push_units_right(position.units.number, currency, 12, &mut line);
+                        formats.push_units_right(
+                            position.units.number.clone(),
+                            currency,
+                            12,
+                            &mut line,
+                        );
                         line.push(' ');
                         push_padded(&mut line, currency, currency_width, false);
                         line.push_str("  ");
@@ -169,15 +175,16 @@ pub(super) fn report_income<W: Write>(
                         writer.write_all(line.as_bytes())?;
                     }
                 }
-                let mut totals: BTreeMap<rustledger_core::Currency, Decimal> = BTreeMap::new();
+                let mut totals: BTreeMap<rustledger_core::Currency, Number> = BTreeMap::new();
                 for inv in balances.values() {
                     for pos in inv.positions() {
-                        *totals.entry(pos.units.currency.clone()).or_default() += pos.units.number;
+                        *totals.entry(pos.units.currency.clone()).or_default() +=
+                            pos.units.number.clone();
                     }
                 }
                 writeln!(writer)?;
                 for (currency, total) in &totals {
-                    let total = ctx.format_units_number(*total, currency);
+                    let total = ctx.format_units_number(total.clone(), currency);
                     let currency = currency.as_str();
                     writeln!(
                         writer,
@@ -199,7 +206,7 @@ pub(super) fn report_income<W: Write>(
             writeln!(writer, "Net Income")?;
             writeln!(writer, "{}", "-".repeat(60))?;
             for (currency, total) in &net_income {
-                let total = ctx.format_units_number(*total, currency);
+                let total = ctx.format_units_number(total.clone(), currency);
                 // Nothing follows the currency here, so it is not padded:
                 // that would only leave trailing blanks.
                 writeln!(writer, "  {total:>12} {currency}")?;

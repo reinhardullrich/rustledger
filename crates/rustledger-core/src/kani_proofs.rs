@@ -26,7 +26,7 @@
 
 #![cfg(kani)]
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 
 // ============================================================================
 // CONSERVATION PROOFS (from Conservation.tla)
@@ -54,11 +54,11 @@ fn proof_conservation_add_reduce() {
     kani::assume(reduced > 0 && reduced < 100_000);
     kani::assume(reduced <= added); // Can't reduce more than added
 
-    let dec_added = Decimal::from(added);
-    let dec_reduced = Decimal::from(reduced);
+    let dec_added = Number::from(added);
+    let dec_reduced = Number::from(reduced);
 
     // Simulate: start at 0, add, then reduce
-    let inventory = Decimal::ZERO;
+    let inventory = Number::ZERO;
     let after_add = inventory + dec_added;
     let final_inventory = after_add - dec_reduced;
 
@@ -93,14 +93,14 @@ fn proof_conservation_multiple_operations() {
     let total_reduced = reduce1 + reduce2;
     kani::assume(total_reduced <= total_added);
 
-    let mut inventory = Decimal::ZERO;
-    inventory = inventory + Decimal::from(add1);
-    inventory = inventory + Decimal::from(add2);
-    inventory = inventory - Decimal::from(reduce1);
-    inventory = inventory - Decimal::from(reduce2);
+    let mut inventory = Number::ZERO;
+    inventory = inventory + Number::from(add1);
+    inventory = inventory + Number::from(add2);
+    inventory = inventory - Number::from(reduce1);
+    inventory = inventory - Number::from(reduce2);
 
     // Conservation: inventory = added - reduced
-    let expected = Decimal::from(total_added - total_reduced);
+    let expected = Number::from(total_added - total_reduced);
 
     kani::assert(
         inventory == expected,
@@ -118,12 +118,12 @@ fn proof_conservation_full_reduction_is_zero() {
     let units: i64 = kani::any();
     kani::assume(units > 0 && units < 1_000_000_000);
 
-    let dec_units = Decimal::from(units);
+    let dec_units = Number::from(units);
 
-    let inventory = Decimal::ZERO + dec_units - dec_units;
+    let inventory = Number::ZERO + dec_units - dec_units;
 
     kani::assert(
-        inventory == Decimal::ZERO,
+        inventory == Number::ZERO,
         "Full reduction must return to zero",
     );
 }
@@ -270,13 +270,13 @@ fn proof_double_entry_two_postings() {
     kani::assume(amount != 0 && amount != i64::MIN);
     kani::assume(amount.abs() < 1_000_000_000);
 
-    let debit = Decimal::from(amount);
-    let credit = Decimal::from(-amount); // Opposite sign
+    let debit = Number::from(amount);
+    let credit = Number::from(-amount); // Opposite sign
 
     let sum = debit + credit;
 
     kani::assert(
-        sum == Decimal::ZERO,
+        sum == Number::ZERO,
         "Double-entry: debit + credit must equal zero",
     );
 }
@@ -297,10 +297,10 @@ fn proof_double_entry_multiple_postings() {
     // posting3 is the balancing posting (negative sum of others)
     let posting3 = -(posting1 + posting2);
 
-    let sum = Decimal::from(posting1) + Decimal::from(posting2) + Decimal::from(posting3);
+    let sum = Number::from(posting1) + Number::from(posting2) + Number::from(posting3);
 
     kani::assert(
-        sum == Decimal::ZERO,
+        sum == Number::ZERO,
         "Double-entry: all postings must sum to zero",
     );
 }
@@ -311,7 +311,7 @@ fn proof_double_entry_multiple_postings() {
 //
 // These verify that rust_decimal maintains properties we rely on.
 
-/// Proof: Decimal addition is commutative.
+/// Proof: Number addition is commutative.
 ///
 /// Required for: inventory calculations where order shouldn't matter.
 #[kani::proof]
@@ -323,8 +323,8 @@ fn proof_decimal_addition_commutative() {
     kani::assume(a != i64::MIN && b != i64::MIN);
     kani::assume(a.abs() < 1_000_000 && b.abs() < 1_000_000);
 
-    let dec_a = Decimal::from(a);
-    let dec_b = Decimal::from(b);
+    let dec_a = Number::from(a);
+    let dec_b = Number::from(b);
 
     kani::assert(
         dec_a + dec_b == dec_b + dec_a,
@@ -332,7 +332,7 @@ fn proof_decimal_addition_commutative() {
     );
 }
 
-/// Proof: Decimal negation is involutive.
+/// Proof: Number negation is involutive.
 ///
 /// Required for: sign flipping in reductions is reversible.
 #[kani::proof]
@@ -342,7 +342,7 @@ fn proof_decimal_negation_involutive() {
     kani::assume(a != i64::MIN);
     kani::assume(a.abs() < 1_000_000_000);
 
-    let dec_a = Decimal::from(a);
+    let dec_a = Number::from(a);
 
     kani::assert(-(-dec_a) == dec_a, "Double negation must return original");
 }
@@ -369,15 +369,15 @@ fn proof_none_shorting_split_exact() {
     kani::assume(available >= 0 && available < 100_000);
     kani::assume(requested > available && requested < 100_000);
 
-    let consumed = Decimal::from(available);
-    let shorted = Decimal::from(requested) - consumed;
+    let consumed = Number::from(available);
+    let shorted = Number::from(requested) - consumed;
     let balance = (consumed - consumed) - shorted;
 
     kani::assert(
-        balance == Decimal::from(available - requested),
+        balance == Number::from(available - requested),
         "NONE shorting split lost units at the zero crossing",
     );
-    kani::assert(balance < Decimal::ZERO, "over-reduction must short");
+    kani::assert(balance < Number::ZERO, "over-reduction must short");
 }
 
 /// Proof: NONE conservation holds across the zero crossing.
@@ -394,10 +394,10 @@ fn proof_none_conservation_across_zero() {
     kani::assume(added >= 0 && added < 100_000);
     kani::assume(reduced > added && reduced < 100_000); // crosses zero
 
-    let balance = Decimal::from(added) - Decimal::from(reduced);
+    let balance = Number::from(added) - Number::from(reduced);
 
     kani::assert(
-        balance + Decimal::from(reduced) == Decimal::from(added),
+        balance + Number::from(reduced) == Number::from(added),
         "Conservation violated when shorting past zero",
     );
 }
@@ -421,5 +421,5 @@ fn proof_none_conservation_across_zero() {
 // vector fast path, implementation-level verification of the booking engine
 // belongs to the TLA+ behavior-replay + proptest layers (which check the
 // same stutter obligation on sampled and model-exhaustive inputs). The
-// proofs in this file intentionally stay at the Decimal-arithmetic level,
+// proofs in this file intentionally stay at the Number-arithmetic level,
 // where CBMC verifies for ALL values in range within seconds.

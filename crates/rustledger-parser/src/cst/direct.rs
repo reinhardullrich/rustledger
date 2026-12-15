@@ -51,14 +51,14 @@
 //!   cases (no negative price, a price only after a number, matching
 //!   currencies), a metadata line passes the recorder's own metadata rules
 //!   (`is_plain_meta_line`, else `first_meta_defect`,
-//!   `unevaluable_meta_value` and `meta_number_beyond_precision`, called
+//!   `unevaluable_meta_value`, called
 //!   here on the same tokens), no key repeats, and no invalid token, BOM,
 //!   unclosed brace, link value or invalid date stands in the item (the
 //!   sink still asks the recorder for the token-level ones,
 //!   `Recorder::is_clean`).
 //! - **The same values.** Every token becomes a value through the canonical
 //!   helper the green converter calls: `parse_date_token`,
-//!   `parse_decimal_token`, `negate_python`, `decode_string_token`,
+//!   `parse_decimal_token`, `decode_string_token`,
 //!   `txn_header::header_strings`, `green::flag_char`,
 //!   `cost_spec_from_tokens`, `meta_value_from_tokens`, `ParseStrings`,
 //!   `MetaKeys` and `drop_posting_location_keys`. What the walk owns is only
@@ -234,7 +234,7 @@ impl<'s> Cursor<'_, 's> {
 
     /// The value of a `NUMBER` at `j` that parses.
     #[inline]
-    fn number(&self, j: usize) -> Option<rust_decimal::Decimal> {
+    fn number(&self, j: usize) -> Option<rustledger_core::Number> {
         if !self.is(j, K::NUMBER) {
             return None;
         }
@@ -272,10 +272,10 @@ impl<'s> Cursor<'_, 's> {
     }
 
     /// `[MINUS] NUMBER WS CURRENCY` at `j`: the amount (a negated zero
-    /// positive, `negate_python`, as `green::simple_amount` reads it), its
+    /// positive, as `green::simple_amount` reads it), its
     /// currency's text and the index past it.
     #[inline]
-    fn amount(&self, mut j: usize) -> Option<(rust_decimal::Decimal, &'s str, usize)> {
+    fn amount(&self, mut j: usize) -> Option<(rustledger_core::Number, &'s str, usize)> {
         let minus = self.is(j, K::MINUS);
         if minus {
             j += 1;
@@ -285,11 +285,7 @@ impl<'s> Cursor<'_, 's> {
             return None;
         }
         let currency = self.currency(j + 2)?;
-        let n = if minus {
-            rustledger_core::negate_python(n)
-        } else {
-            n
-        };
+        let n = if minus { -n } else { n };
         Some((n, currency, j + 3))
     }
 }
@@ -592,10 +588,9 @@ fn posting(
                     }
                 }
             }
-            cost = Some(cost_spec_from_tokens(
-                (open..=at).map(|t| c.tok(t)),
-                |text| strings.currency(text),
-            ));
+            let (spec, failed) =
+                cost_spec_from_tokens((open..=at).map(|t| c.tok(t)), |text| strings.currency(text));
+            cost = Some((!failed).then_some(spec)?);
             k = at + 1;
         }
         if c.is(k, K::WHITESPACE) && matches!(c.kind(k + 1), Some(K::AT | K::AT_AT)) {
@@ -649,8 +644,7 @@ fn posting(
 /// multi-line string and no link (the descendants walk's), and passes the
 /// recorder's metadata rules, which are called here as the recorder calls
 /// them (`Recorder::meta`): a plain line needs no look, any other must give
-/// `first_meta_defect`, `unevaluable_meta_value` and
-/// `meta_number_beyond_precision` nothing.
+/// `first_meta_defect` and `unevaluable_meta_value` nothing.
 fn meta_line<'s>(
     c: &Cursor<'_, 's>,
     j: usize,
@@ -676,7 +670,6 @@ fn meta_line<'s>(
         let end = c.start(k);
         if super::directive_header::first_meta_defect(line, end, c.src).is_some()
             || super::convert::unevaluable_meta_value(line, c.src).is_some()
-            || super::convert::meta_number_beyond_precision(line, c.src).is_some()
         {
             return None;
         }

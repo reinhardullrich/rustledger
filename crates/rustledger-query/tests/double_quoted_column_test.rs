@@ -15,7 +15,7 @@
 //!   Income:Job
 //! ```
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, QueryResult, Value, parse};
 
@@ -170,7 +170,9 @@ fn every_clause_reads_the_column() {
     let result = run("SELECT length(\"account\")");
     assert_eq!(
         result.rows,
-        [13, 11, 11, 10].map(|n| vec![Value::Integer(n)]).to_vec()
+        [13, 11, 11, 10]
+            .map(|n| vec![Value::Number(n.into())])
+            .to_vec()
     );
     assert_eq!(result.columns, vec!["length(\"account\")"]);
     let result = run("SELECT \"number\" + 1");
@@ -182,7 +184,7 @@ fn every_clause_reads_the_column() {
     );
     assert_eq!(result.columns, vec!["\"number\" + 1"]);
     let result = run("SELECT count(*) WHERE \"account\" = account");
-    assert_eq!(result.rows, vec![vec![Value::Integer(4)]]);
+    assert_eq!(result.rows, vec![vec![Value::Number(4.into())]]);
 }
 
 #[test]

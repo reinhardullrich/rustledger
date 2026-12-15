@@ -198,10 +198,7 @@ pub enum ProcessError {
 
 /// A balance assertion that FAILED, with the difference the checker computed.
 ///
-/// One per failing assertion; a passing one produces no entry. That mirrors
-/// beancount, whose checker sets `diff_amount` only on a failing entry and
-/// leaves it `None` otherwise -- and it is why this cannot be derived from the
-/// directive: a small non-zero difference inside the tolerance is a pass.
+/// Each nonzero difference contributes one entry.
 ///
 /// Captured during the loader's validation pass for the same reason
 /// [`Ledger::capital_gains`] is: consumers read it rather than re-deriving the
@@ -223,7 +220,7 @@ pub struct BalanceDiscrepancy {
     /// Part of the identity, not payload: `(date, account, currency)` does not
     /// distinguish two assertions on the same account and currency on one
     /// date, and those can assert different amounts and so fail differently.
-    pub asserted: rustledger_core::Decimal,
+    pub asserted: rustledger_core::Number,
 }
 
 /// A fully processed ledger.
@@ -775,7 +772,7 @@ impl LedgerError {
         self.blocking_load
             || self.booking_failure
             || self.option_refusal
-            || (self.validation_finding && matches!(self.code.as_bytes(), b"E3001"))
+            || (self.validation_finding && matches!(self.code.as_bytes(), b"E3001" | b"E4004"))
     }
 
     /// Whether this is a load error ([`load_error_to_ledger_error`]): a file
@@ -1019,16 +1016,6 @@ pub fn process(raw: LoadResult, options: &LoadOptions) -> Result<Ledger, Process
     // to retain them otherwise.
     let mut capital_gains: Vec<rustledger_booking::CapitalGain> = Vec::new();
     let mut unclassified_disposals: Vec<rustledger_booking::UnclassifiedDisposal> = Vec::new();
-    // Interpolation quantizes solved amounts against the transaction's balance
-    // tolerance, so the booking pass needs the ledger's own tolerance knobs —
-    // the same three the balance validator reads. Left on defaults, a ledger
-    // that customizes them would interpolate to one grid and be validated
-    // against another.
-    let tolerance_policy = rustledger_booking::TolerancePolicy {
-        multiplier: raw.options.inferred_tolerance_multiplier,
-        infer_from_cost: raw.options.infer_tolerance_from_cost,
-        defaults: raw.options.inferred_tolerance_default.clone(),
-    };
     // Booking marks the postings it interpolates for the regular plugins
     // (#2653), which `run_plugins` removes once they have run; when no
     // plugin can run there is nothing to mark for.
@@ -1049,15 +1036,14 @@ pub fn process(raw: LoadResult, options: &LoadOptions) -> Result<Ledger, Process
     let mut booked_balances: Option<rustledger_booking::Balances> = None;
     let (booked, failed, booking_record) = directives.book(
         effective_booking_method,
-        tolerance_policy,
         raw.options.use_total_cost_lot_matching,
         mark_interpolated,
         elision_validated,
         &mut errors,
-        options.collect_capital_gains.then(|| GainsSink {
+        raw.options.to_account_types(),
+        options.collect_capital_gains.then_some(GainsSink {
             gains: &mut capital_gains,
             unclassified: &mut unclassified_disposals,
-            account_types: raw.options.to_account_types(),
         }),
         options.retain_balances.then_some(&mut booked_balances),
         &raw.source_map,
@@ -1335,11 +1321,11 @@ impl crate::Directives<crate::EarlyValidated> {
     pub(crate) fn book(
         mut self,
         effective_method: rustledger_core::BookingMethod,
-        tolerance_policy: rustledger_booking::TolerancePolicy,
         total_cost_lot_matching: bool,
         mark_interpolated: bool,
         elision_validated: bool,
         errors: &mut Vec<LedgerError>,
+        account_types: rustledger_core::AccountTypes,
         gains: Option<GainsSink<'_>>,
         balances: Option<&mut Option<rustledger_booking::Balances>>,
         source_map: &SourceMap,
@@ -1351,11 +1337,11 @@ impl crate::Directives<crate::EarlyValidated> {
         let (booked, failed, record) = run_booking(
             std::mem::take(self.as_vec_mut()),
             effective_method,
-            tolerance_policy,
             total_cost_lot_matching,
             mark_interpolated,
             elision_validated,
             errors,
+            account_types,
             gains,
             balances,
             source_map,
@@ -1491,12 +1477,12 @@ impl crate::Directives<crate::RegularPluginsApplied> {
             discrepancies = session
                 .balance_actuals()
                 .iter()
-                .filter(|a| a.exceeds_tolerance)
+                .filter(|a| !a.diff.is_zero())
                 .map(|a| BalanceDiscrepancy {
                     date: a.date,
                     account: a.account.clone(),
-                    amount: rustledger_core::Amount::new(a.diff, a.currency.clone()),
-                    asserted: a.asserted,
+                    amount: rustledger_core::Amount::new(a.diff.clone(), a.currency.clone()),
+                    asserted: a.asserted.clone(),
                 })
                 .collect();
             let finalize_errors = session.finalize();
@@ -1635,7 +1621,7 @@ fn order_findings_as_beancount(
             "E8001" => 2,
             _ if e.phase == "plugin" => 3,
             "E2003" | "E2005" => 4,
-            "E2001" | "E2002" => 5,
+            "E2001" => 5,
             "E1002" | "E1004" => 6,
             "E1001" | "E1003" if on_close(e) => 6,
             "E1001" | "E1003" => 7,
@@ -1753,8 +1739,6 @@ pub struct GainsSink<'a> {
     /// The sales without a sale price whose gain booking could not attribute
     /// ([`Ledger::unclassified_disposals`]).
     pub unclassified: &'a mut Vec<rustledger_booking::UnclassifiedDisposal>,
-    /// The ledger's account roots, where such a sale's gain is looked for.
-    pub account_types: rustledger_core::AccountTypes,
 }
 
 /// Run booking and interpolation on transactions, returning the
@@ -1780,11 +1764,11 @@ pub struct GainsSink<'a> {
 fn run_booking(
     mut directives: Vec<Spanned<Directive>>,
     booking_method: BookingMethod,
-    tolerance_policy: rustledger_booking::TolerancePolicy,
     total_cost_lot_matching: bool,
     mark_interpolated: bool,
     elision_validated: bool,
     errors: &mut Vec<LedgerError>,
+    account_types: rustledger_core::AccountTypes,
     mut gains: Option<GainsSink<'_>>,
     balances: Option<&mut Option<rustledger_booking::Balances>>,
     source_map: &SourceMap,
@@ -1796,19 +1780,11 @@ fn run_booking(
     use rustledger_booking::BookingEngine;
 
     let mut engine = BookingEngine::with_method(booking_method)
-        .with_tolerance_policy(tolerance_policy)
         // The experimental `use_total_cost_lot_matching` (beancount#1055);
         // off unless the ledger sets it.
         .with_total_cost_lot_matching(total_cost_lot_matching)
         .with_interpolated_marks(mark_interpolated)
-        // Where a sale without a sale price booked its gain (#3358): only
-        // read for the gains the caller collects.
-        .with_account_types(
-            gains
-                .as_ref()
-                .map(|sink| sink.account_types.clone())
-                .unwrap_or_default(),
-        )
+        .with_account_types(account_types)
         // No inventory for an account booking never reads
         // (`rustledger_booking::UnreadInventories`): nothing else reads this
         // engine's, which is dropped at the end of this function, before the
@@ -1824,7 +1800,7 @@ fn run_booking(
             ) {
             None
         } else {
-            rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.value))
+Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.value)))
         });
     engine.register_account_methods(directives.iter().map(|s| &s.value));
 
@@ -1856,13 +1832,7 @@ fn run_booking(
         // Copied out before the mutable borrow of `spanned.value` below.
         let (directive_span, file_id) = (spanned.span, spanned.file_id);
         if let Directive::Transaction(txn) = &mut spanned.value {
-            // Applying is part of booking this transaction: an overflow there
-            // must fail it, not merely warn. Otherwise the transaction counts
-            // as booked while the running balance it should have updated
-            // silently did not (#1863). `book_interpolate_apply` does all
-            // three and leaves `txn` as the author wrote it if any of them
-            // fails, which is what the `failed` partition below hands back to
-            // the ledger.
+            // On failure booking leaves the original transaction intact for the failed partition.
             let booked = match pre {
                 Some(pre) => engine.book_interpolate_apply_pre_booked(txn, pre),
                 None => engine.book_interpolate_apply_recorded(txn),
@@ -1871,6 +1841,16 @@ fn run_booking(
                 Ok(applied) => {
                     if applied.residual_zero {
                         record.note_residual_zero(i);
+                    }
+                    if let Some(message) = engine.gain_discrepancy(txn, &applied) {
+                        let mut warning = LedgerError::warning("E3005", message).with_source_span(
+                            (directive_span.start(), directive_span.end()),
+                            file_id,
+                        );
+                        if let Some(location) = source_map.locate(file_id, directive_span.start()) {
+                            warning = warning.with_location(location);
+                        }
+                        errors.push(warning);
                     }
                     if let Some(sink) = gains.as_mut() {
                         sink.gains.extend(applied.gains);
@@ -1971,9 +1951,8 @@ fn run_booking(
     // the replay then sees a stream this engine never applied.
     if let Some(slot) = balances
         && failed.is_empty()
-        && let Ok(inventories) = engine.into_presented_inventories()
     {
-        *slot = Some(inventories.into_iter().collect());
+        *slot = Some(engine.into_presented_inventories().into_iter().collect());
     }
     (directives, failed, record)
 }
@@ -2403,8 +2382,7 @@ fn dispatch_plugins(
         return Ok(false);
     }
 
-    // The ledger's roots (#1964) and tolerance options (#2653): without them
-    // a plugin silently judges by beancount's defaults.
+    // Share the account roots with the plugins.
     let mut plugin_options = file_options.plugin_options();
     // The method booking used here, over this load's own default.
     plugin_options.booking_method = Some(
@@ -2576,6 +2554,27 @@ fn record_plugin_errors(
     plugin_errors: &[rustledger_plugin::PluginError],
     source_map: &SourceMap,
 ) {
+    // A plugin rejection such as sellgains supersedes the advisory on
+    // the same transaction. Both the CLI and editor use this plugin pass.
+    if !plugin_errors.is_empty() && errors.iter().any(|e| e.code == "E3005") {
+        let rejected: std::collections::HashSet<_> = plugin_errors
+            .iter()
+            .filter(|e| e.severity == rustledger_plugin::PluginErrorSeverity::Error)
+            .filter_map(|e| {
+                Some((
+                    std::path::Path::new(e.source_file.as_ref()?),
+                    e.line_number? as usize,
+                ))
+            })
+            .collect();
+        errors.retain(|e| {
+            e.code != "E3005"
+                || !e
+                    .location
+                    .as_ref()
+                    .is_some_and(|loc| rejected.contains(&(loc.file.as_path(), loc.line)))
+        });
+    }
     errors.extend(
         plugin_errors
             .iter()
@@ -2991,17 +2990,7 @@ fn sanitize_inner_posting_spans(directive: &mut Directive, source_map: &SourceMa
 
 /// Map loader [`Options`] to [`rustledger_validate::ValidationOptions`].
 ///
-/// The single source of truth for the *option-derived* validation settings:
-/// custom account-type names (`name_*`) and the tolerance options
-/// (`inferred_tolerance_default`, `inferred_tolerance_multiplier`,
-/// `infer_tolerance_from_cost`). Path-relative settings (document directories)
-/// and the effective booking method are layered on by callers that hold the
-/// necessary context — see `build_validation_options`.
-///
-/// Both `rledger check` (via `build_validation_options`) and the LSP/MCP
-/// diagnostics path call this, so the two cannot drift. Issue #1648 was exactly
-/// that drift: the LSP built its own `ValidationOptions` that dropped the
-/// tolerance options, so it reported residual errors `check` did not.
+/// The CLI and editor share these account roots. The caller adds paths and booking settings.
 #[cfg(feature = "validation")]
 #[must_use]
 pub fn validation_options_from_options(
@@ -3015,9 +3004,6 @@ pub fn validation_options_from_options(
                 .map(|s| (*s).to_string())
                 .collect(),
         )
-        .with_infer_tolerance_from_cost(options.infer_tolerance_from_cost)
-        .with_tolerance_multiplier(options.inferred_tolerance_multiplier)
-        .with_inferred_tolerance_default(options.inferred_tolerance_default.clone())
         // The effective method, by the one rule `process` uses, against the
         // default `LoadOptions` (callers without a `LoadOptions` of their own,
         // the LSP, load with it). `build_validation_options` overrides this
@@ -3564,11 +3550,7 @@ mod finalize_price_tests {
             .and_then(|a| a.as_amount())
             .expect("normalized per-unit amount present");
         // 10 EUR / 7 USD = 1.4285714… per unit — NOT the raw total `10`.
-        assert!(
-            amount.number.to_string().starts_with("1.42857"),
-            "per-unit price should be 10/7, got {}",
-            amount.number
-        );
+        assert_eq!(amount.number.to_string(), "(10 / 7)");
     }
 }
 
@@ -3576,22 +3558,13 @@ mod finalize_price_tests {
 mod validation_options_tests {
     use super::validation_options_from_options;
     use crate::Options;
-    use rust_decimal_macros::dec;
-
-    /// The shared converter must carry the per-currency tolerance override
-    /// (`inferred_tolerance_default`) and `name_*` account types. This is the
-    /// single source of truth both `check` and the LSP/MCP go through, so they
-    /// cannot drift — issue #1648, where the LSP dropped the tolerance options
-    /// and reported residual errors `check` did not.
     #[test]
-    fn maps_inferred_tolerance_default_and_account_types() {
+    fn maps_account_types() {
         let mut opts = Options::new();
-        opts.set("inferred_tolerance_default", "CLP:0.5");
         opts.set("name_assets", "Activos");
 
         let vo = validation_options_from_options(&opts);
 
-        assert_eq!(vo.inferred_tolerance_default.get("CLP"), Some(&dec!(0.5)));
         assert_eq!(vo.account_types[0], "Activos");
     }
 }
@@ -3842,7 +3815,7 @@ mod option_errors_tests {
 mod sanitize_tests {
     use super::sanitize_inner_posting_spans;
     use crate::source_map::SourceMap;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{
         Amount, Directive, IncompleteAmount, Posting, SYNTHESIZED_FILE_ID, Span, Spanned,
         Transaction,
@@ -3974,15 +3947,15 @@ mod sanitize_tests {
 mod plugin_decision_tests {
     use super::apply_plugin_ops;
     use crate::source_map::SourceMap;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{
         Amount, BookingDecision, CostNumber, CostSpec, Directive, Posting, Spanned, Transaction,
     };
     use rustledger_plugin::PluginOp;
 
-    fn txn(units: rust_decimal::Decimal, decision: BookingDecision) -> Directive {
+    fn txn(units: rustledger_core::Number, decision: BookingDecision) -> Directive {
         let date = rustledger_core::naive_date(2024, 1, 15).unwrap();
-        let mut stock = Posting::new("Assets:Stock", Amount::new(units, "X")).with_cost(
+        let mut stock = Posting::new("Assets:Stock", Amount::new(units.clone(), "X")).with_cost(
             CostSpec::empty()
                 .with_number(CostNumber::PerUnit { value: dec!(100) })
                 .with_currency("USD"),

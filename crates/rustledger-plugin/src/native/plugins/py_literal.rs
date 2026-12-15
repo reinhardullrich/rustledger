@@ -374,21 +374,42 @@ impl Parser {
         } else if let Some(bin) = lower.strip_prefix("0b") {
             based(bin, 2)?
         } else {
-            let value: f64 = lower
-                .parse()
-                .map_err(|_| format!("invalid number `{text}`"))?;
+            // Only syntax and truthiness are needed. A binary float could
+            // underflow a valid nonzero coefficient to zero here.
+            let (coefficient, exponent) = lower
+                .split_once('e')
+                .map_or((lower.as_str(), None), |(c, e)| (c, Some(e)));
+            if let Some(e) = exponent {
+                let digits = e.strip_prefix(['+', '-']).unwrap_or(e);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("invalid number `{text}`"));
+                }
+            }
+            let mut point = false;
+            let mut zero = true;
+            for digit in coefficient.bytes() {
+                match digit {
+                    b'.' if !point => point = true,
+                    b'0' => (),
+                    b'1'..=b'9' => zero = false,
+                    _ => return Err(format!("invalid number `{text}`")),
+                }
+            }
+            if coefficient.is_empty() || coefficient == "." {
+                return Err(format!("invalid number `{text}`"));
+            }
             let integer = !lower.contains(['.', 'e']) && !imaginary;
             // Python rejects a leading zero on a non-zero integer (`07`).
-            if integer && lower.len() > 1 && lower.starts_with('0') && value != 0.0 {
+            if integer && lower.len() > 1 && lower.starts_with('0') && !zero {
                 return Err(format!("invalid number `{text}`"));
             }
             // And a decimal integer of more than 4300 digits ("Exceeds the
             // limit (4300 digits) for integer string conversion"), unless it
             // is all zeros.
-            if integer && lower.len() > 4300 && value != 0.0 {
+            if integer && lower.len() > 4300 && !zero {
                 return Err(format!("`{text:.20}...` has more than 4300 digits"));
             }
-            value == 0.0
+            zero
         };
         Ok(PyValue::Number { text, zero })
     }
@@ -816,6 +837,12 @@ mod tests {
             };
             assert_eq!(got, want, "{name}");
         }
+    }
+
+    #[test]
+    fn exact_number_truthiness_is_independent_of_exponent() {
+        assert_eq!(class("1e-500"), "num:nz");
+        assert_eq!(class("0.0e500"), "num:0");
     }
 
     /// Number forms at the edges of Python's rules, each checked against

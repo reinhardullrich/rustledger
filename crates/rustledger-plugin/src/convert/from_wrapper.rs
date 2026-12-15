@@ -1,9 +1,9 @@
 //! Conversion from plugin serialization types to core directives.
 
 use rustledger_core::{
-    Amount, Balance, Close, Commodity, CostSpec, Custom, Decimal, Document, Event,
-    IncompleteAmount, MetaValue, NaiveDate, Note, Open, Pad, Posting, Price, PriceAnnotation,
-    Query, Span, Spanned, Transaction,
+    Amount, Balance, Close, Commodity, CostSpec, Custom, Document, Event, IncompleteAmount,
+    MetaValue, NaiveDate, Note, Number, Open, Pad, Posting, Price, PriceAnnotation, Query, Span,
+    Spanned, Transaction,
 };
 
 use crate::types::{
@@ -17,7 +17,6 @@ use super::ConversionError;
 pub(super) fn data_to_transaction(
     data: &TransactionData,
     date: NaiveDate,
-    stated_totals: bool,
 ) -> Result<Transaction, ConversionError> {
     let flag = match data.flag.as_str() {
         "*" => '*',
@@ -39,7 +38,7 @@ pub(super) fn data_to_transaction(
     let postings = data
         .postings
         .iter()
-        .map(|p| data_to_spanned_posting(p, stated_totals))
+        .map(data_to_spanned_posting)
         .collect::<Result<Vec<_>, _>>()?;
 
     let meta = data
@@ -63,10 +62,7 @@ pub(super) fn data_to_transaction(
     })
 }
 
-pub(super) fn data_to_posting(
-    data: &PostingData,
-    stated_totals: bool,
-) -> Result<Posting, ConversionError> {
+pub(super) fn data_to_posting(data: &PostingData) -> Result<Posting, ConversionError> {
     let units = data
         .units
         .as_ref()
@@ -80,7 +76,7 @@ pub(super) fn data_to_posting(
     let cost = data
         .cost
         .as_ref()
-        .map(|c| data_to_cost(c, units_number, stated_totals))
+        .map(|c| data_to_cost(c, units_number))
         .transpose()?;
     let price = data
         .price
@@ -113,9 +109,8 @@ pub(super) fn data_to_posting(
 /// [`Spanned::synthesized`].
 pub(super) fn data_to_spanned_posting(
     data: &PostingData,
-    stated_totals: bool,
 ) -> Result<Spanned<Posting>, ConversionError> {
-    let posting = data_to_posting(data, stated_totals)?;
+    let posting = data_to_posting(data)?;
     match data.span {
         Some(s) => {
             // A span holds offsets up to `Span::MAX_OFFSET` (4 GiB, the
@@ -146,7 +141,7 @@ pub(super) fn data_to_incomplete_amount(
     if data.number.is_empty() && !data.currency.is_empty() {
         Ok(IncompleteAmount::CurrencyOnly(data.currency.clone().into()))
     } else if !data.number.is_empty() && data.currency.is_empty() {
-        let number = Decimal::from_str_exact(&data.number)
+        let number = Number::from_str_exact(&data.number)
             .map_err(|_| ConversionError::InvalidNumber(data.number.clone()))?;
         Ok(IncompleteAmount::NumberOnly(number))
     } else {
@@ -156,22 +151,19 @@ pub(super) fn data_to_incomplete_amount(
 }
 
 pub(super) fn data_to_amount(data: &AmountData) -> Result<Amount, ConversionError> {
-    let number = Decimal::from_str_exact(&data.number)
+    let number = Number::from_str_exact(&data.number)
         .map_err(|_| ConversionError::InvalidNumber(data.number.clone()))?;
     Ok(Amount::new(number, &data.currency))
 }
 
-/// `stated_totals` is the ledger's `use_total_cost_lot_matching`: only then
-/// is a `PerUnitFromTotal` whose total is the one the author stated accepted
-/// (`BookedCost::try_new_for`); otherwise the check is `try_new`'s, strict.
+/// Require the same exact product for every booked lot.
 pub(super) fn data_to_cost(
     data: &CostData,
-    units_number: Option<Decimal>,
-    stated_totals: bool,
+    units_number: Option<Number>,
 ) -> Result<CostSpec, ConversionError> {
     use crate::types::CostNumberData;
     let parse = |s: &String| {
-        Decimal::from_str_exact(s).map_err(|_| ConversionError::InvalidNumber(s.clone()))
+        Number::from_str_exact(s).map_err(|_| ConversionError::InvalidNumber(s.clone()))
     };
     let number = match &data.number {
         Some(CostNumberData::PerUnit { value: s }) => {
@@ -200,19 +192,10 @@ pub(super) fn data_to_cost(
             // `b.per_unit` / `b.total` without checking consistency
             // (review B-3.2 / B-4.2).
             let units = units_number.ok_or(ConversionError::PerUnitFromTotalMissingUnits {
-                per_unit: per_unit_d,
-                total: total_d,
+                per_unit: per_unit_d.clone(),
+                total: total_d.clone(),
             })?;
-            // Strict unless the ledger sets `use_total_cost_lot_matching`: a
-            // total-only sale booked under it keeps its lot's per-unit cost
-            // beside the total as written (beancount#1055), and must
-            // round-trip there.
-            let booked = rustledger_core::BookedCost::try_new_for(
-                per_unit_d,
-                total_d,
-                units,
-                stated_totals,
-            )?;
+            let booked = rustledger_core::BookedCost::try_new(per_unit_d, total_d, units)?;
             Some(rustledger_core::CostNumber::PerUnitFromTotal(booked))
         }
         None => None,
@@ -247,11 +230,11 @@ pub(super) fn data_to_price_annotation(
     } else if data.number.is_some() || data.currency.is_some() {
         // Incomplete price
         let incomplete = if let (Some(num_str), Some(cur)) = (&data.number, &data.currency) {
-            let number = Decimal::from_str_exact(num_str)
+            let number = Number::from_str_exact(num_str)
                 .map_err(|_| ConversionError::InvalidNumber(num_str.clone()))?;
             IncompleteAmount::Complete(Amount::new(number, cur))
         } else if let Some(num_str) = &data.number {
-            let number = Decimal::from_str_exact(num_str)
+            let number = Number::from_str_exact(num_str)
                 .map_err(|_| ConversionError::InvalidNumber(num_str.clone()))?;
             IncompleteAmount::NumberOnly(number)
         } else if let Some(cur) = &data.currency {
@@ -278,7 +261,7 @@ pub(super) fn data_to_meta_value(data: &MetaValueData) -> MetaValue {
     match data {
         MetaValueData::String(s) => MetaValue::String(s.clone()),
         MetaValueData::Number(s) => {
-            if let Ok(n) = Decimal::from_str_exact(s) {
+            if let Ok(n) = Number::from_str_exact(s) {
                 MetaValue::Number(n)
             } else {
                 MetaValue::String(s.clone())
@@ -320,7 +303,7 @@ pub(super) fn data_to_balance(
     let tolerance = data
         .tolerance
         .as_ref()
-        .map(|s| Decimal::from_str_exact(s))
+        .map(|s| Number::from_str_exact(s))
         .transpose()
         .map_err(|_| ConversionError::InvalidNumber(data.tolerance.clone().unwrap_or_default()))?;
 

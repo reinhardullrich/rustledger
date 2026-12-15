@@ -83,9 +83,6 @@ pprof = { workspace = true, optional = true }
 # 0.89 GB). Re-measure before dropping it, e.g. when bumping the crate.
 mimalloc = { version = "0.1", optional = true, features = ["v2"] }
 rustledger-core.workspace = true
-# Exact totals past `Decimal`'s range in `rledger doctor region` (#2572); the
-# same version core and booking already use.
-bigdecimal = "0.4"
 rustledger-parser.workspace = true
 rustledger-loader.workspace = true
 # `rledger` sizes rayon's global pool to what a load uses (src/bin/rledger.rs);
@@ -123,12 +120,11 @@ dirs.workspace = true
 edit.workspace = true
 shell-words.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 toml.workspace = true
 miette.workspace = true
 anyhow.workspace = true
 regex.workspace = true
-rust_decimal.workspace = true
 format_num_pattern.workspace = true
 glob.workspace = true
 # tzdb-bundle-always: the yahoo source classifies quote bars by
@@ -143,7 +139,6 @@ rustls.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-rust_decimal_macros.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
 insta.workspace = true

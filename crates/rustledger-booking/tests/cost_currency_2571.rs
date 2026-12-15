@@ -28,10 +28,10 @@
 //! - a `{}` sale of X whose other postings are in X itself reads the cost
 //!   currency from the account (beancount: X, then "No position matches").
 
-use rust_decimal_macros::dec;
 use rustledger_booking::{BookingEngine, BookingError};
+use rustledger_core::dec;
 use rustledger_core::{
-    Amount, BookingMethod, CostNumber, CostSpec, Decimal, IncompleteAmount, Posting,
+    Amount, BookingMethod, CostNumber, CostSpec, IncompleteAmount, Number, Posting,
     PriceAnnotation, Transaction,
 };
 
@@ -43,12 +43,12 @@ fn txn(day: u32, postings: Vec<Posting>) -> Transaction {
     )
 }
 
-fn cash(account: &str, number: Decimal, currency: &str) -> Posting {
+fn cash(account: &str, number: Number, currency: &str) -> Posting {
     Posting::new(account, Amount::new(number, currency))
 }
 
 /// `{<cost> <currency>}`, either part omitted with `None`.
-fn spec(cost: Option<Decimal>, currency: Option<&str>) -> CostSpec {
+fn spec(cost: Option<Number>, currency: Option<&str>) -> CostSpec {
     let s = CostSpec::empty();
     let s = match cost {
         Some(value) => s.with_number(CostNumber::PerUnit { value }),
@@ -61,16 +61,16 @@ fn spec(cost: Option<Decimal>, currency: Option<&str>) -> CostSpec {
 }
 
 /// `account  <n> HOOL {<spec>}`.
-fn hool(account: &str, n: Decimal, spec: CostSpec) -> Posting {
+fn hool(account: &str, n: Number, spec: CostSpec) -> Posting {
     Posting::new(account, Amount::new(n, "HOOL")).with_cost(spec)
 }
 
 /// Buy `n` HOOL at `cost` `currency` into `account`.
-fn buy(day: u32, account: &str, n: Decimal, cost: Decimal, currency: &str) -> Transaction {
+fn buy(day: u32, account: &str, n: Number, cost: Number, currency: &str) -> Transaction {
     txn(
         day,
         vec![
-            hool(account, n, spec(Some(cost), Some(currency))),
+            hool(account, n.clone(), spec(Some(cost.clone()), Some(currency))),
             cash("Equity:Opening", -(n * cost), currency),
         ],
     )
@@ -108,6 +108,7 @@ fn book(
                 format!(
                     " {{{} {}}}",
                     c.number
+                        .clone()
                         .and_then(|n| n.per_unit())
                         .expect("booked per-unit"),
                     c.currency.as_deref().expect("booked currency")

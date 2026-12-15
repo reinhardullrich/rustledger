@@ -15,11 +15,11 @@
 // `importer` (identify / infer / extract). The host provides `host` (decrypt).
 // All exports are implemented in `crates/rustledger-ffi-component`.
 
-package rustledger:ledger@5.0.0;
+package rustledger:ledger@7.0.0;
 
 /// Shared data types, translated 1:1 from `types/output.rs`.
 interface types {
-  /// An amount: decimal number (string, to preserve full precision) + currency.
+  /// An amount carries an exact decimal or a fraction like `(1 / 3)` and a currency.
   record amount {
     number: string,
     currency: string,
@@ -56,7 +56,7 @@ interface types {
   /// A metadata value. The JSON DTO types this as arbitrary `serde_json::Value`,
   /// but it is produced solely from `MetaValue`, a closed, non-recursive set:
   /// string/account/currency/tag/link/date all render as text; number is a
-  /// decimal string; plus bool, amount, and absent.
+  /// string with an exact decimal or fraction. Other cases are bool, amount and absent.
   variant meta-value {
     text(string),
     number(string),
@@ -248,10 +248,11 @@ interface types {
     commodities: list<string>,
     booking-method: string,
     display-precision: list<tuple<string, u32>>,
+    /// Explicit scales only, for writing the journal.
+    declared-precision: list<tuple<string, u32>>,
+    /// Present only in raw mode. Lists the enabled built-in plugins in order.
+    raw-plugins: option<list<string>>,
     render-commas: bool,
-    inferred-tolerance-default: list<tuple<string, string>>,
-    inferred-tolerance-multiplier: string,
-    infer-tolerance-from-cost: bool,
     account-rounding: option<string>,
     // 3.12.0: the account-name options below are LEAF names, as beancount's
     // options map holds them ("Leaf name of the equity account ..."), not
@@ -307,9 +308,9 @@ interface types {
   variant query-value {
     null,
     boolean(bool),
-    integer(s64),
     text(string),
     date(string),
+    /// Exact numeric cell including counts, whole values and fractions.
     number(string),
     amount(amount),
     position(position),
@@ -474,12 +475,12 @@ interface ledger {
 
   /// Investment returns for one scope, as computed by `rledger report returns`
   /// (money-weighted XIRR + time-weighted TWR) — see `session.returns`
-  /// (WIT 3.9.0, #1847). The three amount fields are RAW, full-precision decimal
+  /// (WIT 3.9.0, #1847). The three amount fields are exact decimal or rational
   /// strings (matching `amount.number`) — NOT display-formatted: no thousands
   /// separators and no display-precision padding, unlike the CLI's rendered
   /// report. A host formats them for its own locale. `cash-flows` is the number
   /// of dated boundary flows the return was computed over. The two rates are
-  /// annualized fractions (0.1 = 10%) and `none` when undefined — money-weighted
+  /// annualized estimates (0.1 = 10%) and `none` when undefined — money-weighted
   /// when there are fewer than two flows or no sign change; time-weighted when a
   /// sub-period cannot be priced.
   record returns-result {
@@ -493,20 +494,17 @@ interface ledger {
 
   /// One budgeted account in one currency, as computed by `rledger report
   /// budget` — see `session.budget` (WIT 3.10.0). Amount fields are RAW,
-  /// full-precision decimal strings like `returns-result`'s, NOT
-  /// display-formatted; a host formats them for its own locale. They are `none`
-  /// when the figure is not representable, which is reachable only from an
-  /// absurd declared amount — a clamped number would be wrong by an unbounded
-  /// factor while looking authoritative. `used` is the fraction of the budget
+  /// exact decimal or parenthesized fraction strings like `returns-result`'s, NOT
+  /// display-formatted; a host formats them for its own locale. `used` is the fraction of the budget
   /// spent (0.5 = 50%), `none` when nothing was budgeted, since that is a
   /// division by zero rather than 0% or 100%.
   record budget-row {
     account: string,
     currency: string,
-    budgeted: option<string>,
-    actual: option<string>,
-    remaining: option<string>,
-    used: option<f64>,
+    budgeted: string,
+    actual: string,
+    remaining: string,
+    used: option<string>,
   }
 
   /// A whole-report total, summed per ACCOUNT TYPE and currency.
@@ -530,10 +528,10 @@ interface ledger {
     kind: string,
     root: string,
     currency: string,
-    budgeted: option<string>,
-    actual: option<string>,
-    remaining: option<string>,
-    used: option<f64>,
+    budgeted: string,
+    actual: string,
+    remaining: string,
+    used: option<string>,
   }
 
   /// Budgeted vs actual over a window, plus whatever could not be read.
@@ -563,7 +561,7 @@ interface ledger {
     queries: list<query-result>,
   }
 
-  /// The api-version string this component implements (e.g. "5.0"). The WIT
+  /// The api-version string this component implements (e.g. "6.0"). The WIT
   /// contract is itself the versioned wire shape; this exists for runtime
   /// negotiation, replacing the `api_version` field formerly stamped onto every
   /// JSON-RPC response.

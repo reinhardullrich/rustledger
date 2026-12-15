@@ -37,7 +37,6 @@ wasm-plugins = ["plugins", "rustledger-plugin/wasm-runtime", "dep:rustledger-plu
 [dependencies]
 rustledger-core.workspace = true
 rustledger-parser = { workspace = true, features = ["parallel"] }
-rust_decimal.workspace = true
 thiserror.workspace = true
 jiff.workspace = true
 glob.workspace = true
@@ -59,7 +58,6 @@ rustledger-validate = { workspace = true, optional = true }
 tempfile.workspace = true
 # The parse-error parity example (`examples/parse_error_lines.rs`) prints JSON.
 serde_json.workspace = true
-rust_decimal_macros.workspace = true
 jiff.workspace = true
 # Counting global allocator for `tests/option_number_allocation.rs`.
 dhat.workspace = true

@@ -17,8 +17,8 @@
 //! clamp both book at the end of their period.
 
 use crate::{
-    Amount, CostNumber, CostSpec, Decimal, NaiveDate, OrderedBalance, OverflowError, Position,
-    Posting, PriceAnnotation, Transaction, python_inventory_str,
+    Amount, CostNumber, CostSpec, NaiveDate, Number, OrderedBalance, Position, Posting,
+    PriceAnnotation, Transaction, python_inventory_str,
 };
 
 /// The date of the summary of everything before `begin`: the day before.
@@ -37,22 +37,11 @@ pub fn summary_date(begin: NaiveDate) -> Result<NaiveDate, jiff::Error> {
 
 /// A position's cost amount: its units times its per-unit cost, or the units
 /// themselves when it is held without cost. beancount's `convert.get_cost`.
-///
-/// # Errors
-///
-/// [`OverflowError`] when the product leaves the `Decimal` range.
-pub fn cost_amount(position: &Position) -> Result<Amount, OverflowError> {
-    let Some(cost) = position.cost.as_ref() else {
-        return Ok(position.units.clone());
-    };
-    let number = position
-        .units
-        .number
-        .checked_mul(cost.number)
-        .ok_or_else(|| OverflowError {
-            currency: cost.currency.clone(),
-        })?;
-    Ok(Amount::new(number, cost.currency.clone()))
+#[must_use]
+pub fn cost_amount(position: &Position) -> Amount {
+    position
+        .book_value()
+        .unwrap_or_else(|| position.units.clone())
 }
 
 /// The cost spec naming the lot a position holds: its per-unit cost, date
@@ -60,7 +49,9 @@ pub fn cost_amount(position: &Position) -> Result<Amount, OverflowError> {
 #[must_use]
 pub fn lot_cost_spec(position: &Position) -> Option<CostSpec> {
     position.cost.as_ref().map(|cost| CostSpec {
-        number: Some(CostNumber::PerUnit { value: cost.number }),
+        number: Some(CostNumber::PerUnit {
+            value: cost.number.clone(),
+        }),
         currency: Some(cost.currency.clone()),
         date: cost.date,
         label: cost.label.clone(),
@@ -77,16 +68,11 @@ pub fn lot_cost_spec(position: &Position) -> Option<CostSpec> {
 /// transaction balances by weight either way, but a negated lot is a lot
 /// operation on `contra`, which fails to book once `contra` holds the same
 /// commodity without a cost (#3236). Zero positions are skipped.
-///
-/// # Errors
-///
-/// [`OverflowError`] when a position's cost amount leaves the `Decimal`
-/// range.
 pub fn opening_summary_postings(
     account: &str,
     positions: &[Position],
     contra: &str,
-) -> Result<Vec<Posting>, OverflowError> {
+) -> Vec<Posting> {
     let mut postings = Vec::with_capacity(positions.len() * 2);
     for position in positions {
         if position.units.number.is_zero() {
@@ -96,14 +82,14 @@ pub fn opening_summary_postings(
         if let Some(spec) = lot_cost_spec(position) {
             held = held.with_cost(spec);
         }
-        let cost = cost_amount(position)?;
+        let cost = cost_amount(position);
         postings.push(held);
         postings.push(Posting::new(
             contra,
             Amount::new(-cost.number, cost.currency),
         ));
     }
-    Ok(postings)
+    postings
 }
 
 /// The balance of every posting of `transactions`.
@@ -146,23 +132,19 @@ pub fn postings_balance<'a>(
 /// `close_conversions`) and the date window's clamp (`rustledger-ops`'s
 /// `clamp_indexed`, which books it at the window's end as beancount's
 /// `clamp_opt` does).
-///
-/// # Errors
-///
-/// [`OverflowError`] when the balance leaves the `Decimal` range.
 pub fn conversions_transaction(
     balance: &OrderedBalance,
     date: NaiveDate,
     account: &str,
     conversion_currency: &str,
-) -> Result<Option<Transaction>, OverflowError> {
-    let residual = balance.at_cost().positions()?;
+) -> Option<Transaction> {
+    let residual = balance.at_cost().positions();
     if residual.is_empty() {
-        return Ok(None);
+        return None;
     }
     let narration = format!(
         "Conversion for {}",
-        python_inventory_str(&balance.positions()?)
+        python_inventory_str(&balance.positions())
     );
     let mut txn = Transaction::new(date, narration).with_flag('C');
     for position in residual {
@@ -172,19 +154,19 @@ pub fn conversions_transaction(
                 Amount::new(-position.units.number, position.units.currency),
             )
             .with_price(PriceAnnotation::unit(Amount::new(
-                Decimal::ZERO,
+                Number::ZERO,
                 conversion_currency,
             ))),
         );
     }
-    Ok(Some(txn))
+    Some(txn)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Cost, naive_date};
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     #[test]
     fn test_summary_date_is_the_day_before() {
@@ -204,8 +186,7 @@ mod tests {
         let cash = Position::simple(Amount::new(dec!(-11.00), "USD"));
         let zero = Position::simple(Amount::new(dec!(0), "GBP"));
         let postings =
-            opening_summary_postings("Assets:B", &[lot, zero, cash], "Equity:Opening-Balances")
-                .unwrap();
+            opening_summary_postings("Assets:B", &[lot, zero, cash], "Equity:Opening-Balances");
         let legs: Vec<(String, String, bool)> = postings
             .iter()
             .map(|p| {
@@ -229,7 +210,10 @@ mod tests {
         assert_eq!(legs, want);
         let spec = postings[0].cost.as_deref().unwrap();
         assert_eq!(spec.date, naive_date(2020, 1, 2));
-        assert_eq!(spec.number.and_then(|n| n.per_unit()), Some(dec!(1.10)));
+        assert_eq!(
+            spec.number.clone().and_then(|n| n.per_unit()),
+            Some(dec!(1.10))
+        );
     }
 
     #[test]
@@ -253,9 +237,8 @@ mod tests {
             )
             .with_synthesized_posting(Posting::new("Assets:USD", Amount::new(dec!(-10), "USD")));
         let balance = postings_balance([&fx, &lot]);
-        let txn = conversions_transaction(&balance, date, "Equity:Conv", "NOTHING")
-            .unwrap()
-            .expect("a residual");
+        let txn =
+            conversions_transaction(&balance, date, "Equity:Conv", "NOTHING").expect("a residual");
         assert_eq!(txn.flag, 'C');
         assert_eq!(txn.date, date);
         assert_eq!(
@@ -272,10 +255,6 @@ mod tests {
 
         // Balanced at cost: nothing to book.
         let balance = postings_balance([&lot]);
-        assert!(
-            conversions_transaction(&balance, date, "Equity:Conv", "NOTHING")
-                .unwrap()
-                .is_none()
-        );
+        assert!(conversions_transaction(&balance, date, "Equity:Conv", "NOTHING").is_none());
     }
 }

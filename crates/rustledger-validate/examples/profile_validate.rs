@@ -11,7 +11,7 @@
 //!
 //! Args: `<subaccounts> <transactions> <iterations>` (defaults `64 20000 5`).
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Balance, Directive, Open, Posting, Transaction};
 use rustledger_validate::{ValidationOptions, ValidationSession};
 
@@ -31,16 +31,22 @@ fn generate(subaccounts: usize, txns: usize) -> Vec<Directive> {
     for a in &accts {
         d.push(Directive::Open(Open::new(date(2024, 1, 1), a.clone())));
     }
-    let mut totals = vec![rust_decimal::Decimal::ZERO; subaccounts];
+    let mut totals = vec![rustledger_core::Number::ZERO; subaccounts];
     for i in 0..txns {
         let k = i % subaccounts;
-        let amount = dec!(10.00) + rust_decimal::Decimal::from((i % 50) as i64);
+        let amount = dec!(10.00) + rustledger_core::Number::from((i % 50) as i64);
         let month = (i % 12 + 1) as u32;
         let day = (i % 28 + 1) as u32;
         let txn = Transaction::new(date(2024, month, day), format!("Deposit {i}"))
             .with_flag('*')
-            .with_synthesized_posting(Posting::new(accts[k].clone(), Amount::new(amount, "USD")))
-            .with_synthesized_posting(Posting::new("Income:Salary", Amount::new(-amount, "USD")));
+            .with_synthesized_posting(Posting::new(
+                accts[k].clone(),
+                Amount::new(amount.clone(), "USD"),
+            ))
+            .with_synthesized_posting(Posting::new(
+                "Income:Salary",
+                Amount::new(-amount.clone(), "USD"),
+            ));
         d.push(Directive::Transaction(txn));
         totals[k] += amount;
         // Periodic balance assertion on the touched subaccount (exercises the
@@ -50,7 +56,7 @@ fn generate(subaccounts: usize, txns: usize) -> Vec<Directive> {
             d.push(Directive::Balance(Balance::new(
                 date(2024, month, day),
                 accts[k].clone(),
-                Amount::new(totals[k], "USD"),
+                Amount::new(totals[k].clone(), "USD"),
             )));
         }
     }

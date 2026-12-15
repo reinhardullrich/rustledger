@@ -87,7 +87,6 @@ expression: "account_json(\"Liabilities:Card:Generated\", &[], 0)"
               "expected": "-95.40",
               "actual": "-95.40",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],
@@ -162,7 +161,6 @@ expression: "account_json(\"Liabilities:Card:Generated\", &[], 0)"
               "expected": "-171.52",
               "actual": "-171.52",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],

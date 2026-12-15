@@ -95,8 +95,7 @@
 //! it should be. (A period-scoped model with a start date, valuing the position
 //! at that date as the opening basis, is future work; see the tracking issue.)
 
-use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Directive, IncompleteAmount, NaiveDate, is_subaccount_or_equal};
 
 use crate::CashFlow;
@@ -350,7 +349,7 @@ pub fn extract_flows(
         // exactly the negation of the investment+income side, so summing it
         // directly makes the sign land investor-centric (a purchase debits an
         // external cash account negative → an outflow) without a manual negation.
-        let mut net = Decimal::ZERO;
+        let mut net = Number::ZERO;
         for posting in &txn.postings {
             if scope.classify(posting.account.as_str()) != AccountRole::External {
                 continue;
@@ -461,7 +460,7 @@ fn investment_value_at(
     reporting_currency: &str,
     prices: &impl PriceOracle,
     date: NaiveDate,
-) -> Result<Decimal, ExtractError> {
+) -> Result<Number, ExtractError> {
     let mut holdings = NetUnits::default();
     for directive in directives {
         if let Directive::Transaction(txn) = directive
@@ -488,7 +487,7 @@ fn investment_value_at(
 struct NetUnits {
     per_account: std::collections::BTreeMap<
         rustledger_core::Account,
-        std::collections::BTreeMap<rustledger_core::Currency, Decimal>,
+        std::collections::BTreeMap<rustledger_core::Currency, Number>,
     >,
     /// Accounts with an elided/uninterpolated posting: a leg's units are unknown,
     /// so the account's net units are incomplete. This is the ONE input the
@@ -506,7 +505,7 @@ impl NetUnits {
                     .entry(posting.account.clone())
                     .or_default()
                     .entry(amount.currency.clone())
-                    .or_default() += amount.number;
+                    .or_default() += amount.number.clone();
             } else {
                 self.unvaluable.insert(posting.account.clone());
             }
@@ -533,7 +532,7 @@ fn value_investment_scope(
     reporting_currency: &str,
     prices: &impl PriceOracle,
     date: NaiveDate,
-) -> Result<Decimal, ExtractError> {
+) -> Result<Number, ExtractError> {
     // An in-scope account carrying an elided/uninterpolated posting has incomplete
     // net units — the one shape net-units cannot value — so error rather than
     // understate it. Scanned over the whole `unvaluable` set (a `BTreeSet`, so the
@@ -546,7 +545,7 @@ fn value_investment_scope(
             )));
         }
     }
-    let mut total = Decimal::ZERO;
+    let mut total = Number::ZERO;
     for (account, commodities) in &holdings.per_account {
         if scope.classify(account.as_str()) != AccountRole::Investment {
             continue;
@@ -557,7 +556,7 @@ fn value_investment_scope(
             }
             let converted = prices
                 .convert(
-                    &Amount::new(*units, commodity.clone()),
+                    &Amount::new(units.clone(), commodity.clone()),
                     reporting_currency,
                     date,
                 )
@@ -601,7 +600,7 @@ fn investment_values_at(
     reporting_currency: &str,
     prices: &impl PriceOracle,
     dates: &[NaiveDate],
-) -> Vec<Result<Decimal, ExtractError>> {
+) -> Vec<Result<Number, ExtractError>> {
     debug_assert!(
         dates.windows(2).all(|w| w[0] <= w[1]),
         "investment_values_at requires ascending dates"
@@ -668,7 +667,7 @@ fn investment_values_multi(
     scoped_dates: &[(&Scope, &[NaiveDate])],
     reporting_currency: &str,
     prices: &impl PriceOracle,
-) -> Vec<Vec<Result<Decimal, ExtractError>>> {
+) -> Vec<Vec<Result<Number, ExtractError>>> {
     let transactions = || {
         directives.iter().filter_map(|directive| match directive {
             Directive::Transaction(txn) => Some(txn),
@@ -693,7 +692,7 @@ fn investment_values_multi(
 
     let mut holdings = NetUnits::default();
     let mut txns = transactions().peekable();
-    let mut values: Vec<Vec<Result<Decimal, ExtractError>>> = scoped_dates
+    let mut values: Vec<Vec<Result<Number, ExtractError>>> = scoped_dates
         .iter()
         .map(|(_, dates)| Vec::with_capacity(dates.len()))
         .collect();
@@ -809,10 +808,10 @@ pub fn twr(
     if flows.is_empty() {
         return Ok(None);
     }
-    let mut net_by_date: std::collections::BTreeMap<NaiveDate, Decimal> =
+    let mut net_by_date: std::collections::BTreeMap<NaiveDate, Number> =
         std::collections::BTreeMap::new();
     for flow in &flows {
-        *net_by_date.entry(flow.date).or_default() += -flow.amount;
+        *net_by_date.entry(flow.date).or_default() += -flow.amount.clone();
     }
 
     // Value the portfolio at every flow date and at `end_date` in ONE forward
@@ -852,36 +851,29 @@ pub fn twr(
 /// it (`?` at the flow it belongs to), preserving the lazy short-circuit — an
 /// early undefined sub-period (`Ok(None)`) never surfaces a later price gap.
 fn twr_from_values(
-    net_by_date: &std::collections::BTreeMap<NaiveDate, Decimal>,
-    flow_values: Vec<Result<Decimal, ExtractError>>,
-    end_value: Result<Decimal, ExtractError>,
+    net_by_date: &std::collections::BTreeMap<NaiveDate, Number>,
+    flow_values: Vec<Result<Number, ExtractError>>,
+    end_value: Result<Number, ExtractError>,
     end_date: NaiveDate,
 ) -> Result<Option<f64>, ExtractError> {
     // `v_prev` is the portfolio value just after the previous valuation; on the
     // first flow date it is only established (that flow is the opening capital,
     // not a return).
-    let mut cumulative = 1.0_f64;
-    let mut v_prev: Option<f64> = None;
+    let mut cumulative = Number::ONE;
+    let mut v_prev: Option<Number> = None;
     let mut first_date: Option<NaiveDate> = None;
-    for ((&date, &contribution), value) in net_by_date.iter().zip(flow_values) {
+    for ((&date, contribution), value) in net_by_date.iter().zip(flow_values) {
         first_date.get_or_insert(date);
-        // A Decimal that can't be represented as f64 makes the return undefined
-        // (report n/a), never a silent 0 — which would fabricate a wrong rate.
-        let Some(v_i) = value?.to_f64() else {
-            return Ok(None);
-        };
+        let v_i = value?;
         if let Some(vp) = v_prev {
-            if vp <= 0.0 {
+            if vp <= Number::ZERO {
                 // Portfolio was non-positive at the *previous* flow (fully
                 // liquidated then re-funded mid-stream, or a net short): unit
                 // chaining across a zero is undefined — a documented limitation.
                 return Ok(None);
             }
-            let Some(f) = contribution.to_f64() else {
-                return Ok(None);
-            };
-            let r = (v_i - f) / vp;
-            if r <= 0.0 {
+            let r = (&v_i - contribution) / vp;
+            if r <= Number::ZERO {
                 return Ok(None); // sub-period wiped the portfolio out
             }
             cumulative *= r;
@@ -894,13 +886,11 @@ fn twr_from_values(
     // and contributes no return — the whole-period figure is already in
     // `cumulative`, so a position closed out on the report date still yields its
     // holding-period TWR rather than `None`.
-    let Some(v_end) = end_value?.to_f64() else {
-        return Ok(None);
-    };
+    let v_end = end_value?;
     match v_prev {
-        Some(vp) if vp > 0.0 => {
+        Some(vp) if vp > Number::ZERO => {
             let r = v_end / vp;
-            if r <= 0.0 {
+            if r <= Number::ZERO {
                 return Ok(None);
             }
             cumulative *= r;
@@ -908,7 +898,7 @@ fn twr_from_values(
         // Net short (negative value): unit accounting across a non-positive value
         // is undefined — return None, consistent with the in-loop guard that
         // returns None for a mid-stream vp <= 0. (Not the same as a clean close.)
-        Some(vp) if vp < 0.0 => return Ok(None),
+        Some(vp) if vp < Number::ZERO => return Ok(None),
         // Exactly zero: fully liquidated at the last flow, so the final span holds
         // nothing and contributes no return — the whole-period figure is already
         // in `cumulative` (a position closed out on the report date keeps its TWR).
@@ -925,9 +915,7 @@ fn twr_from_values(
     if days <= 0 {
         return Ok(None);
     }
-    let years = f64::from(days) / crate::DAYS_PER_YEAR;
-    let annualized = cumulative.powf(1.0 / years) - 1.0;
-    Ok(annualized.is_finite().then_some(annualized))
+    Ok(crate::annualized_rate(&cumulative, days))
 }
 
 /// A scope's full return summary, computed in one pass by [`compute_returns`].
@@ -937,11 +925,11 @@ pub struct Returns {
     /// flows plus the terminal market value, if nonzero.
     pub cash_flows: usize,
     /// Capital contributed: the sum of outlays (investor-negative flows, sign-flipped).
-    pub invested: Decimal,
+    pub invested: Number,
     /// Distributions received: dividends and sale proceeds (investor-positive flows).
-    pub distributions: Decimal,
+    pub distributions: Number,
     /// Market value of the held position at `end_date`.
-    pub current_value: Decimal,
+    pub current_value: Number,
     /// Money-weighted return (annualized XIRR); `None` when undefined.
     pub money_weighted: Option<f64>,
     /// Time-weighted return (annualized); `None` when undefined.
@@ -991,17 +979,17 @@ pub fn compute_returns(
     // (outlays), distributions out, and the per-date net (portfolio-centric sign,
     // so a contribution INTO the portfolio is positive) that drives TWR's
     // sub-period boundaries.
-    let mut invested = Decimal::ZERO;
-    let mut distributions = Decimal::ZERO;
-    let mut net_by_date: std::collections::BTreeMap<NaiveDate, Decimal> =
+    let mut invested = Number::ZERO;
+    let mut distributions = Number::ZERO;
+    let mut net_by_date: std::collections::BTreeMap<NaiveDate, Number> =
         std::collections::BTreeMap::new();
     for flow in &flows {
         if flow.amount.is_sign_negative() {
-            invested += -flow.amount;
+            invested += -flow.amount.clone();
         } else {
-            distributions += flow.amount;
+            distributions += flow.amount.clone();
         }
-        *net_by_date.entry(flow.date).or_default() += -flow.amount;
+        *net_by_date.entry(flow.date).or_default() += -flow.amount.clone();
     }
 
     // One forward accumulation pass: value at every flow date and at `end_date`.
@@ -1018,7 +1006,7 @@ pub fn compute_returns(
     // guard and fabricate a rate (see `terminal_value`).
     let mut series = flows;
     if !current_value.is_zero() {
-        series.push(CashFlow::new(end_date, current_value));
+        series.push(CashFlow::new(end_date, current_value.clone()));
     }
     series.sort_by_key(|f| f.date);
     let cash_flows = series.len();
@@ -1030,7 +1018,7 @@ pub fn compute_returns(
     let time_weighted = if invested.is_zero() && current_value.is_zero() {
         None
     } else {
-        twr_from_values(&net_by_date, values, Ok(current_value), end_date).unwrap_or(None)
+        twr_from_values(&net_by_date, values, Ok(current_value.clone()), end_date).unwrap_or(None)
     };
 
     Ok(Returns {
@@ -1078,9 +1066,9 @@ pub fn compute_returns_multi(
     /// Per-scope work computed before the shared accumulation.
     struct Prep {
         flows: Vec<CashFlow>,
-        invested: Decimal,
-        distributions: Decimal,
-        net_by_date: std::collections::BTreeMap<NaiveDate, Decimal>,
+        invested: Number,
+        distributions: Number,
+        net_by_date: std::collections::BTreeMap<NaiveDate, Number>,
         dates: Vec<NaiveDate>,
     }
 
@@ -1091,17 +1079,17 @@ pub fn compute_returns_multi(
         .iter()
         .map(|scope| {
             let flows = extract_flows(directives, scope, reporting_currency, prices, end_date)?;
-            let mut invested = Decimal::ZERO;
-            let mut distributions = Decimal::ZERO;
-            let mut net_by_date: std::collections::BTreeMap<NaiveDate, Decimal> =
+            let mut invested = Number::ZERO;
+            let mut distributions = Number::ZERO;
+            let mut net_by_date: std::collections::BTreeMap<NaiveDate, Number> =
                 std::collections::BTreeMap::new();
             for flow in &flows {
                 if flow.amount.is_sign_negative() {
-                    invested += -flow.amount;
+                    invested += -flow.amount.clone();
                 } else {
-                    distributions += flow.amount;
+                    distributions += flow.amount.clone();
                 }
-                *net_by_date.entry(flow.date).or_default() += -flow.amount;
+                *net_by_date.entry(flow.date).or_default() += -flow.amount.clone();
             }
             let mut dates: Vec<NaiveDate> = net_by_date.keys().copied().collect();
             dates.push(end_date);
@@ -1139,7 +1127,7 @@ pub fn compute_returns_multi(
 
             let mut series = prep.flows;
             if !current_value.is_zero() {
-                series.push(CashFlow::new(end_date, current_value));
+                series.push(CashFlow::new(end_date, current_value.clone()));
             }
             series.sort_by_key(|f| f.date);
             let cash_flows = series.len();
@@ -1148,8 +1136,13 @@ pub fn compute_returns_multi(
             let time_weighted = if prep.invested.is_zero() && current_value.is_zero() {
                 None
             } else {
-                twr_from_values(&prep.net_by_date, values, Ok(current_value), end_date)
-                    .unwrap_or(None)
+                twr_from_values(
+                    &prep.net_by_date,
+                    values,
+                    Ok(current_value.clone()),
+                    end_date,
+                )
+                .unwrap_or(None)
             };
 
             Ok(Returns {
@@ -1167,8 +1160,8 @@ pub fn compute_returns_multi(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal::Decimal;
-    use rust_decimal_macros::dec;
+    use rustledger_core::Number;
+    use rustledger_core::dec;
     use rustledger_core::{Amount, Posting, Transaction, naive_date};
     use std::collections::HashMap;
 
@@ -1176,7 +1169,7 @@ mod tests {
         naive_date(y, m, day).unwrap()
     }
 
-    fn amt(n: Decimal, ccy: &str) -> Amount {
+    fn amt(n: Number, ccy: &str) -> Amount {
         Amount::new(n, ccy)
     }
 
@@ -1185,11 +1178,11 @@ mod tests {
     /// "no price" so tests can exercise the failure path.
     #[derive(Default)]
     struct MockPrices {
-        rates: HashMap<(String, String, NaiveDate), Decimal>,
+        rates: HashMap<(String, String, NaiveDate), Number>,
     }
 
     impl MockPrices {
-        fn with(mut self, base: &str, quote: &str, date: NaiveDate, rate: Decimal) -> Self {
+        fn with(mut self, base: &str, quote: &str, date: NaiveDate, rate: Number) -> Self {
             self.rates
                 .insert((base.to_string(), quote.to_string(), date), rate);
             self
@@ -1204,7 +1197,7 @@ mod tests {
             let rate =
                 self.rates
                     .get(&(amount.currency.to_string(), to_currency.to_string(), date))?;
-            Some(Amount::new(amount.number * rate, to_currency))
+            Some(Amount::new(amount.number.clone() * rate, to_currency))
         }
     }
 
@@ -2036,6 +2029,23 @@ mod tests {
     }
 
     #[test]
+    fn contribution_does_not_absorb_a_small_existing_balance() {
+        let big = Number::from(10_i128.pow(30));
+        let start = d(2021, 1, 1);
+        let end = d(2022, 1, 1);
+        let flows = std::collections::BTreeMap::from([(start, dec!(100)), (end, big.clone())]);
+        let final_value = big + dec!(110);
+        let result = twr_from_values(
+            &flows,
+            vec![Ok(dec!(100)), Ok(final_value.clone())],
+            Ok(final_value),
+            end,
+        )
+        .unwrap()
+        .unwrap();
+        assert!((result - 0.1).abs() < 1e-14);
+    }
+    #[test]
     fn twr_single_flow_is_the_holding_period_return() {
         // One purchase held for a year, +10% → TWR 10% (matches MWR when there
         // is a single flow).
@@ -2311,11 +2321,11 @@ mod tests {
             d(2020, 12, 31),
         ];
 
-        let batch: Vec<Decimal> = investment_values_at(&dirs, &scope, "USD", &prices, &dates)
+        let batch: Vec<Number> = investment_values_at(&dirs, &scope, "USD", &prices, &dates)
             .into_iter()
             .map(Result::unwrap)
             .collect();
-        let per_date: Vec<Decimal> = dates
+        let per_date: Vec<Number> = dates
             .iter()
             .map(|&date| investment_value_at(&dirs, &scope, "USD", &prices, date).unwrap())
             .collect();
@@ -2362,11 +2372,11 @@ mod tests {
         let scope = invest_scope();
         let dates = [d(2020, 1, 1), d(2020, 6, 1), d(2020, 12, 31)];
 
-        let batch: Vec<Decimal> = investment_values_at(&dirs, &scope, "USD", &prices, &dates)
+        let batch: Vec<Number> = investment_values_at(&dirs, &scope, "USD", &prices, &dates)
             .into_iter()
             .map(Result::unwrap)
             .collect();
-        let per_date: Vec<Decimal> = dates
+        let per_date: Vec<Number> = dates
             .iter()
             .map(|&date| investment_value_at(&dirs, &scope, "USD", &prices, date).unwrap())
             .collect();
@@ -2392,17 +2402,17 @@ mod tests {
     ) -> Returns {
         let flows = extract_flows(dirs, scope, "USD", prices, end).unwrap();
         let terminal = terminal_value(dirs, scope, "USD", prices, end).unwrap();
-        let invested: Decimal = flows
+        let invested: Number = flows
             .iter()
             .filter(|f| f.amount.is_sign_negative())
-            .map(|f| -f.amount)
+            .map(|f| -f.amount.clone())
             .sum();
-        let distributions: Decimal = flows
+        let distributions: Number = flows
             .iter()
             .filter(|f| f.amount.is_sign_positive())
-            .map(|f| f.amount)
+            .map(|f| f.amount.clone())
             .sum();
-        let current_value = terminal.map_or(Decimal::ZERO, |t| t.amount);
+        let current_value = terminal.clone().map_or(Number::ZERO, |t| t.amount);
         let mut series = flows;
         if let Some(t) = terminal {
             series.push(t);
@@ -2573,7 +2583,7 @@ mod tests {
 
         let multi =
             investment_values_multi(&dirs, &[(&s1, &dates1), (&s2, &dates2)], "USD", &prices);
-        let unwrap = |v: &[Result<Decimal, ExtractError>]| {
+        let unwrap = |v: &[Result<Number, ExtractError>]| {
             v.iter().map(|r| r.clone().unwrap()).collect::<Vec<_>>()
         };
         assert_eq!(

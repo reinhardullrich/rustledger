@@ -23,7 +23,7 @@ This directory contains the specification documents for implementing rustledger,
 | File | Description |
 |------|-------------|
 | [impl/architecture.md](impl/architecture.md) | System architecture and crate structure |
-| [impl/decimals.md](impl/decimals.md) | Decimal arithmetic, precision, tolerance rules |
+| [impl/decimals.md](impl/decimals.md) | Exact ledger arithmetic and presentation |
 | [impl/api.md](impl/api.md) | Library API design and serialization format |
 | [impl/error-recovery.md](impl/error-recovery.md) | Parser error recovery and source locations |
 | [impl/properties.md](impl/properties.md) | Property-based testing properties (22 properties) |

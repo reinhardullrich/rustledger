@@ -15,7 +15,7 @@
 use proptest::prelude::*;
 use rustledger_booking::BookingEngine;
 use rustledger_core::{
-    Amount, BookingMethod, CostNumber, CostSpec, Decimal, NaiveDate, Posting, Transaction,
+    Amount, BookingMethod, CostNumber, CostSpec, NaiveDate, Number, Posting, Transaction,
     naive_date,
 };
 
@@ -32,7 +32,7 @@ fn date(d: u32) -> NaiveDate {
 fn per_unit(cost: u32, day: u32) -> CostSpec {
     CostSpec {
         number: Some(CostNumber::PerUnit {
-            value: Decimal::from(cost),
+            value: Number::from(cost),
         }),
         currency: Some(COST_CURRENCY.into()),
         date: Some(date(day)),
@@ -62,7 +62,7 @@ fn leg_strategy(costs: Vec<u32>) -> impl Strategy<Value = Leg> {
 }
 
 /// The lots an account holds, as a comparable snapshot.
-fn holdings(engine: &BookingEngine) -> Vec<(String, Decimal, Option<Decimal>, Option<NaiveDate>)> {
+fn holdings(engine: &BookingEngine) -> Vec<(String, Number, Option<Number>, Option<NaiveDate>)> {
     engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Stock")
@@ -75,8 +75,8 @@ fn holdings(engine: &BookingEngine) -> Vec<(String, Decimal, Option<Decimal>, Op
                 // the right numbers against the wrong commodity would compare
                 // equal.
                 p.units.currency.to_string(),
-                p.units.number,
-                p.cost.as_ref().map(|c| c.number),
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
                 p.cost.as_ref().and_then(|c| c.date),
             )
         })
@@ -104,7 +104,7 @@ proptest! {
         // Seed: one lot per cost, so sells have something to match.
         for (i, cost) in seed_costs.iter().enumerate() {
             let day = u32::try_from(i).unwrap_or(0) + 1;
-            let mut buy = Posting::new("Assets:Stock", Amount::new(Decimal::from(50), CURRENCY));
+            let mut buy = Posting::new("Assets:Stock", Amount::new(Number::from(50), CURRENCY));
             buy.cost = Some(Box::new(per_unit(*cost, day)));
             let txn = Transaction::new(date(day), "seed")
                 .with_synthesized_posting(buy);
@@ -114,7 +114,7 @@ proptest! {
         // A lot in a commodity no generated leg touches. The doomed posting
         // below reduces THIS, so it is a reduction no matter what the prefix
         // did to the generated commodity — see the comment there.
-        let mut anchor = Posting::new("Assets:Stock", Amount::new(Decimal::from(50), ANCHOR));
+        let mut anchor = Posting::new("Assets:Stock", Amount::new(Number::from(50), ANCHOR));
         anchor.cost = Some(Box::new(per_unit(7, 1)));
         engine
             .apply(&Transaction::new(date(1), "anchor").with_synthesized_posting(anchor))
@@ -130,7 +130,7 @@ proptest! {
                 Leg::Buy { units, cost } => {
                     let mut p = Posting::new(
                         "Assets:Stock",
-                        Amount::new(Decimal::from(*units), CURRENCY),
+                        Amount::new(Number::from(*units), CURRENCY),
                     );
                     p.cost = Some(Box::new(per_unit(*cost, day)));
                     p
@@ -138,7 +138,7 @@ proptest! {
                 Leg::Sell { units, cost } => {
                     let mut p = Posting::new(
                         "Assets:Stock",
-                        Amount::new(-Decimal::from(*units), CURRENCY),
+                        Amount::new(-Number::from(*units), CURRENCY),
                     );
                     p.cost = Some(Box::new(per_unit(*cost, day)));
                     p
@@ -146,7 +146,7 @@ proptest! {
                 Leg::Merge { units } => {
                     let mut p = Posting::new(
                         "Assets:Stock",
-                        Amount::new(-Decimal::from(*units), CURRENCY),
+                        Amount::new(-Number::from(*units), CURRENCY),
                     );
                     p.cost = Some(Box::new(CostSpec {
                         number: None,
@@ -175,7 +175,7 @@ proptest! {
         // rather than a hope.
         let mut doomed = Posting::new(
             "Assets:Stock",
-            Amount::new(Decimal::from(-100_000), ANCHOR),
+            Amount::new(Number::from(-100_000), ANCHOR),
         );
         doomed.cost = Some(Box::new(CostSpec {
             number: None,

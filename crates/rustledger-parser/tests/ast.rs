@@ -955,7 +955,7 @@ fn grouped_numerals_still_parse() {
         ("-1,234.00", "-1234.00"),
         ("1,234", "1234"),
         // A leading zero is legal grouping (1 digit + a group of 3);
-        // `Decimal` renders it normalized.
+        // `Number` renders it normalized.
         ("0,123.00", "123.00"),
     ] {
         let text = format!("2020-01-02 * \"x\"\n  Assets:A  {src} USD\n  Assets:B\n");
@@ -970,7 +970,7 @@ fn grouped_numerals_still_parse() {
 }
 
 /// The first posting's units number, for the assertions above.
-fn posting_number(r: &rustledger_parser::ParseResult, idx: usize) -> rustledger_core::Decimal {
+fn posting_number(r: &rustledger_parser::ParseResult, idx: usize) -> rustledger_core::Number {
     let txn = r
         .directives
         .iter()
@@ -980,7 +980,7 @@ fn posting_number(r: &rustledger_parser::ParseResult, idx: usize) -> rustledger_
         })
         .expect("a transaction");
     match txn.postings[idx].units.as_ref().expect("units") {
-        rustledger_core::IncompleteAmount::Complete(a) => a.number,
+        rustledger_core::IncompleteAmount::Complete(a) => a.number.clone(),
         other => panic!("expected a complete amount, got {other:?}"),
     }
 }
@@ -1039,11 +1039,11 @@ fn directive_values_accept_every_legal_shape() {
 }
 
 /// The asserted amount of the first `balance` directive.
-fn balance_number(r: &rustledger_parser::ParseResult) -> rustledger_core::Decimal {
+fn balance_number(r: &rustledger_parser::ParseResult) -> rustledger_core::Number {
     r.directives
         .iter()
         .find_map(|d| match &d.value {
-            rustledger_core::Directive::Balance(b) => Some(b.amount.number),
+            rustledger_core::Directive::Balance(b) => Some(b.amount.number.clone()),
             _ => None,
         })
         .expect("a balance directive")

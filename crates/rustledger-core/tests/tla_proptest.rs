@@ -6,9 +6,9 @@
 //! Reference: spec/tla/*.tla
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
+use rustledger_core::dec;
 use rustledger_core::{Amount, BookingError, BookingMethod, Cost, CostSpec, Inventory, Position};
 
 // ============================================================================
@@ -23,12 +23,12 @@ fn date_strategy() -> impl Strategy<Value = NaiveDate> {
 }
 
 fn amount_strategy(currency: &'static str) -> impl Strategy<Value = Amount> {
-    (1i64..100).prop_map(move |n| Amount::new(Decimal::from(n), currency))
+    (1i64..100).prop_map(move |n| Amount::new(Number::from(n), currency))
 }
 
 fn cost_strategy() -> impl Strategy<Value = Cost> {
     (1i64..500, date_strategy())
-        .prop_map(|(price, date)| Cost::new(Decimal::from(price), "USD").with_date(date))
+        .prop_map(|(price, date)| Cost::new(Number::from(price), "USD").with_date(date))
 }
 
 fn position_strategy(currency: &'static str) -> impl Strategy<Value = Position> {
@@ -46,8 +46,8 @@ fn position_strategy(currency: &'static str) -> impl Strategy<Value = Position> 
 /// (see `RUST_MAPPING.md`, "Refinement obligations").
 type LotSnapshot = Vec<(
     String,
-    Decimal,
-    Option<(Decimal, String, Option<NaiveDate>, Option<String>)>,
+    Number,
+    Option<(Number, String, Option<NaiveDate>, Option<String>)>,
 )>;
 
 fn inventory_snapshot(inv: &Inventory) -> LotSnapshot {
@@ -56,10 +56,15 @@ fn inventory_snapshot(inv: &Inventory) -> LotSnapshot {
         .map(|p| {
             (
                 p.units.currency.to_string(),
-                p.units.number,
-                p.cost
-                    .as_ref()
-                    .map(|c| (c.number, c.currency.to_string(), c.date, c.label.clone())),
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| {
+                    (
+                        c.number.clone(),
+                        c.currency.to_string(),
+                        c.date,
+                        c.label.clone(),
+                    )
+                }),
             )
         })
         .collect();
@@ -92,23 +97,23 @@ proptest! {
         reduce_amounts in prop::collection::vec(1i64..200, 0..4),
     ) {
         let mut inv = Inventory::new();
-        let mut total_added = Decimal::ZERO;
+        let mut total_added = Number::ZERO;
 
         // Add all positions
         for pos in &positions {
-            total_added += pos.units.number;
-            inv.add(pos.clone()).expect("fixture fits in Decimal");
+            total_added += pos.units.number.clone();
+            inv.add(pos.clone());
         }
 
         // Reduce by arbitrary amounts — possibly more than is held.
-        let mut total_reduced = Decimal::ZERO;
+        let mut total_reduced = Number::ZERO;
         for amount in reduce_amounts {
-            let to_reduce = Decimal::from(amount);
+            let to_reduce = Number::from(amount);
             let before = inventory_snapshot(&inv);
             match inv.reduce(&Amount::new(-to_reduce, "AAPL"), None, BookingMethod::Fifo) {
                 Ok(result) => {
                     // Sum units from all matched positions
-                    let matched_units: Decimal = result.matched.iter()
+                    let matched_units: Number = result.matched.iter()
                         .map(|p| p.units.number.abs())
                         .sum();
                     total_reduced += matched_units;
@@ -127,8 +132,8 @@ proptest! {
             // Conservation must hold after EVERY step, not just at the end.
             let inventory = inv.units("AAPL");
             prop_assert_eq!(
-                inventory + total_reduced,
-                total_added,
+                inventory.clone() + total_reduced.clone(),
+                total_added.clone(),
                 "Conservation violated: {} + {} != {}",
                 inventory, total_reduced, total_added
             );
@@ -150,16 +155,16 @@ proptest! {
         let mut inv = Inventory::new();
 
         for pos in &positions {
-            inv.add(pos.clone()).expect("fixture fits in Decimal");
+            inv.add(pos.clone());
         }
 
         // Try to reduce more than available — must fail, untouched.
         let current = inv.units("AAPL");
-        let over_reduce = current + Decimal::ONE;
+        let over_reduce = current.clone() + Number::ONE;
         let before = inventory_snapshot(&inv);
 
         let result = inv.reduce(
-            &Amount::new(-over_reduce, "AAPL"),
+            &Amount::new(-over_reduce.clone(), "AAPL"),
             None,
             BookingMethod::Fifo,
         );
@@ -175,7 +180,7 @@ proptest! {
             "failed oversell mutated the inventory",
         );
         prop_assert!(
-            inv.units("AAPL") >= Decimal::ZERO,
+            inv.units("AAPL") >= Number::ZERO,
             "Inventory went negative: {}",
             inv.units("AAPL")
         );
@@ -202,11 +207,11 @@ proptest! {
         inv.add(Position::with_cost(
             Amount::new(dec!(10), "AAPL"),
             Cost::new(dec!(100), "USD").with_date(date1),
-        )).expect("fixture fits in Decimal");
+        ));
         inv.add(Position::with_cost(
             Amount::new(dec!(10), "AAPL"),
             Cost::new(dec!(200), "USD").with_date(date2),
-        )).expect("fixture fits in Decimal");
+        ));
 
         // Reduce using FIFO
         let result = inv.reduce(
@@ -222,8 +227,8 @@ proptest! {
 
             // FIFO should select from oldest lot
             prop_assert_eq!(
-                cost_basis,
-                expected_cost * dec!(5),
+                cost_basis.clone(),
+                expected_cost.clone() * dec!(5),
                 "FIFO should select from lot dated {:?} (cost {}), got cost basis {}",
                 older_date, expected_cost, cost_basis
             );
@@ -244,11 +249,11 @@ proptest! {
         inv.add(Position::with_cost(
             Amount::new(dec!(10), "AAPL"),
             Cost::new(dec!(100), "USD").with_date(date1),
-        )).expect("fixture fits in Decimal");
+        ));
         inv.add(Position::with_cost(
             Amount::new(dec!(10), "AAPL"),
             Cost::new(dec!(200), "USD").with_date(date2),
-        )).expect("fixture fits in Decimal");
+        ));
 
         let result = inv.reduce(
             &Amount::new(dec!(-5), "AAPL"),
@@ -262,7 +267,7 @@ proptest! {
 
             // LIFO should select from newest lot
             prop_assert_eq!(
-                cost_basis,
+                cost_basis.clone(),
                 expected_cost * dec!(5),
                 "LIFO should select from newest lot, got cost basis {}",
                 cost_basis
@@ -282,12 +287,12 @@ proptest! {
 
         inv.add(Position::with_cost(
             Amount::new(dec!(10), "AAPL"),
-            Cost::new(Decimal::from(cost1), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Cost::new(Number::from(cost1), "USD").with_date(date),
+        ));
         inv.add(Position::with_cost(
             Amount::new(dec!(10), "AAPL"),
-            Cost::new(Decimal::from(cost2), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Cost::new(Number::from(cost2), "USD").with_date(date),
+        ));
 
         let result = inv.reduce(
             &Amount::new(dec!(-5), "AAPL"),
@@ -297,12 +302,12 @@ proptest! {
 
         if let Ok(r) = result {
             let cost_basis = r.cost_basis.unwrap().number;
-            let max_cost = Decimal::from(cost1.max(cost2));
+            let max_cost = Number::from(cost1.max(cost2));
 
             // HIFO should select from highest cost lot
             prop_assert_eq!(
-                cost_basis,
-                max_cost * dec!(5),
+                cost_basis.clone(),
+                max_cost.clone() * dec!(5),
                 "HIFO should select from lot with cost {}, got cost basis {}",
                 max_cost, cost_basis
             );
@@ -329,16 +334,16 @@ proptest! {
 
         // Add to source account
         from_account.add(Position::with_cost(
-            Amount::new(Decimal::from(amount), "USD"),
+            Amount::new(Number::from(amount), "USD"),
             Cost::new(dec!(1), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+        ));
 
         let before_from = from_account.units("USD");
         let before_to = to_account.units("USD");
-        let total_before = before_from + before_to;
+        let total_before = before_from + before_to.clone();
 
         // Simulate transfer by reducing from source
-        let transfer_amount = Decimal::from(amount / 2).max(Decimal::ONE);
+        let transfer_amount = Number::from(amount / 2).max(Number::ONE);
         let result = from_account.reduce(
             &Amount::new(-transfer_amount, "USD"),
             None,
@@ -348,7 +353,7 @@ proptest! {
         if let Ok(r) = result {
             // After transfer: from loses, to gains same amount
             let after_from = from_account.units("USD");
-            let matched_units: Decimal = r.matched.iter()
+            let matched_units: Number = r.matched.iter()
                 .map(|p| p.units.number.abs())
                 .sum();
             let simulated_to = before_to + matched_units;
@@ -356,8 +361,8 @@ proptest! {
 
             // Double-entry: total is conserved
             prop_assert_eq!(
-                total_before,
-                total_after,
+                total_before.clone(),
+                total_after.clone(),
                 "Double-entry violated: {} != {}",
                 total_before, total_after
             );
@@ -386,12 +391,12 @@ proptest! {
         // Add two lots with the same currency at different costs.
         inv.add(Position::with_cost(
             Amount::new(dec!(10), "AAPL"),
-            Cost::new(Decimal::from(cost), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Cost::new(Number::from(cost), "USD").with_date(date),
+        ));
         inv.add(Position::with_cost(
             Amount::new(dec!(10), "AAPL"),
-            Cost::new(Decimal::from(cost + 10), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Cost::new(Number::from(cost + 10), "USD").with_date(date),
+        ));
 
         let result = inv.reduce(
             &Amount::new(dec!(-5), "AAPL"),
@@ -415,15 +420,15 @@ proptest! {
     ) {
         let mut inv = Inventory::new();
         let date = rustledger_core::naive_date(2024, 1, 1).unwrap();
-        let cost_dec = Decimal::from(cost);
+        let cost_dec = Number::from(cost);
 
         // Add exactly one lot
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(units), "AAPL"),
-            Cost::new(cost_dec, "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Amount::new(Number::from(units), "AAPL"),
+            Cost::new(cost_dec.clone(), "USD").with_date(date),
+        ));
 
-        let reduce_amount = Decimal::from(units / 2).max(Decimal::ONE);
+        let reduce_amount = Number::from(units / 2).max(Number::ONE);
 
         // STRICT should succeed with exactly one matching lot
         // and specific cost provided
@@ -466,13 +471,13 @@ proptest! {
         let date = rustledger_core::naive_date(2024, 1, 1).unwrap();
 
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(units), "AAPL"),
+            Amount::new(Number::from(units), "AAPL"),
             Cost::new(dec!(100), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+        ));
 
         // NONE should allow reduction
         let result = inv.reduce(
-            &Amount::new(Decimal::from(-reduce), "AAPL"),
+            &Amount::new(Number::from(-reduce), "AAPL"),
             None,
             BookingMethod::None,
         );
@@ -485,7 +490,7 @@ proptest! {
         // Balance arithmetic must hold even through a short (#1686).
         prop_assert_eq!(
             inv.units("AAPL"),
-            Decimal::from(units - reduce),
+            Number::from(units - reduce),
             "NONE balance after reducing {} of {}",
             reduce, units
         );
@@ -500,14 +505,14 @@ proptest! {
     ) {
         let mut inv = Inventory::new();
         let date = rustledger_core::naive_date(2024, 1, 1).unwrap();
-        let total_added = Decimal::from(add_units);
+        let total_added = Number::from(add_units);
 
         inv.add(Position::with_cost(
-            Amount::new(total_added, "AAPL"),
+            Amount::new(total_added.clone(), "AAPL"),
             Cost::new(dec!(100), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+        ));
 
-        let to_reduce = Decimal::from(reduce_units).min(total_added);
+        let to_reduce = Number::from(reduce_units).min(total_added.clone());
         let result = inv.reduce(
             &Amount::new(-to_reduce, "AAPL"),
             None,
@@ -515,15 +520,15 @@ proptest! {
         );
 
         if let Ok(r) = result {
-            let matched_units: Decimal = r.matched.iter()
+            let matched_units: Number = r.matched.iter()
                 .map(|p| p.units.number.abs())
                 .sum();
 
             // Conservation: inventory + reduced = added
             let inventory = inv.units("AAPL");
             prop_assert_eq!(
-                inventory + matched_units,
-                total_added,
+                inventory.clone() + matched_units.clone(),
+                total_added.clone(),
                 "NONE Conservation violated: {} + {} != {}",
                 inventory, matched_units, total_added
             );
@@ -552,13 +557,13 @@ proptest! {
 
         // Add two lots with different costs
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(units1), "AAPL"),
-            Cost::new(Decimal::from(cost1), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Amount::new(Number::from(units1), "AAPL"),
+            Cost::new(Number::from(cost1), "USD").with_date(date),
+        ));
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(units2), "AAPL"),
-            Cost::new(Decimal::from(cost2), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Amount::new(Number::from(units2), "AAPL"),
+            Cost::new(Number::from(cost2), "USD").with_date(date),
+        ));
 
         // AVERAGE should succeed
         let result = inv.reduce(
@@ -587,16 +592,16 @@ proptest! {
     ) {
         let mut inv = Inventory::new();
         let date = rustledger_core::naive_date(2024, 1, 1).unwrap();
-        let total_added = Decimal::from(units);
-        let reduce_amount = Decimal::from(reduce);
+        let total_added = Number::from(units);
+        let reduce_amount = Number::from(reduce);
 
         inv.add(Position::with_cost(
-            Amount::new(total_added, "AAPL"),
-            Cost::new(Decimal::from(cost), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Amount::new(total_added.clone(), "AAPL"),
+            Cost::new(Number::from(cost), "USD").with_date(date),
+        ));
 
         let result = inv.reduce(
-            &Amount::new(-reduce_amount, "AAPL"),
+            &Amount::new(-reduce_amount.clone(), "AAPL"),
             None,
             BookingMethod::Average,
         );
@@ -605,8 +610,8 @@ proptest! {
             // Conservation: inventory + reduced = added
             let inventory = inv.units("AAPL");
             prop_assert_eq!(
-                inventory + reduce_amount,
-                total_added,
+                inventory.clone() + reduce_amount.clone(),
+                total_added.clone(),
                 "AVERAGE Conservation violated: {} + {} != {}",
                 inventory, reduce_amount, total_added
             );
@@ -637,21 +642,21 @@ proptest! {
 
         // Add AAPL
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(units_aapl), "AAPL"),
+            Amount::new(Number::from(units_aapl), "AAPL"),
             Cost::new(dec!(100), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
-        let total_added_aapl = Decimal::from(units_aapl);
+        ));
+        let total_added_aapl = Number::from(units_aapl);
 
         // Add GOOG
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(units_goog), "GOOG"),
+            Amount::new(Number::from(units_goog), "GOOG"),
             Cost::new(dec!(150), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
-        let total_added_goog = Decimal::from(units_goog);
+        ));
+        let total_added_goog = Number::from(units_goog);
 
         // Reduce AAPL
-        let mut total_reduced_aapl = Decimal::ZERO;
-        let aapl_reduce = Decimal::from(reduce_aapl).min(Decimal::from(units_aapl));
+        let mut total_reduced_aapl = Number::ZERO;
+        let aapl_reduce = Number::from(reduce_aapl).min(Number::from(units_aapl));
         if let Ok(r) = inv.reduce(
             &Amount::new(-aapl_reduce, "AAPL"),
             None,
@@ -661,8 +666,8 @@ proptest! {
         }
 
         // Reduce GOOG
-        let mut total_reduced_goog = Decimal::ZERO;
-        let goog_reduce = Decimal::from(reduce_goog).min(Decimal::from(units_goog));
+        let mut total_reduced_goog = Number::ZERO;
+        let goog_reduce = Number::from(reduce_goog).min(Number::from(units_goog));
         if let Ok(r) = inv.reduce(
             &Amount::new(-goog_reduce, "GOOG"),
             None,
@@ -676,15 +681,15 @@ proptest! {
         let inv_goog = inv.units("GOOG");
 
         prop_assert_eq!(
-            inv_aapl + total_reduced_aapl,
-            total_added_aapl,
+            inv_aapl.clone() + total_reduced_aapl.clone(),
+            total_added_aapl.clone(),
             "AAPL conservation violated: {} + {} != {}",
             inv_aapl, total_reduced_aapl, total_added_aapl
         );
 
         prop_assert_eq!(
-            inv_goog + total_reduced_goog,
-            total_added_goog,
+            inv_goog.clone() + total_reduced_goog.clone(),
+            total_added_goog.clone(),
             "GOOG conservation violated: {} + {} != {}",
             inv_goog, total_reduced_goog, total_added_goog
         );
@@ -701,34 +706,34 @@ proptest! {
         let date = rustledger_core::naive_date(2024, 1, 1).unwrap();
 
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(units_aapl), "AAPL"),
+            Amount::new(Number::from(units_aapl), "AAPL"),
             Cost::new(dec!(100), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+        ));
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(units_goog), "GOOG"),
+            Amount::new(Number::from(units_goog), "GOOG"),
             Cost::new(dec!(150), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+        ));
 
         // Try to reduce more than available for each currency
         let _ = inv.reduce(
-            &Amount::new(Decimal::from(-units_aapl - 10), "AAPL"),
+            &Amount::new(Number::from(-units_aapl - 10), "AAPL"),
             None,
             BookingMethod::Fifo,
         );
         let _ = inv.reduce(
-            &Amount::new(Decimal::from(-units_goog - 10), "GOOG"),
+            &Amount::new(Number::from(-units_goog - 10), "GOOG"),
             None,
             BookingMethod::Fifo,
         );
 
         // Both should remain non-negative after failed reductions
         prop_assert!(
-            inv.units("AAPL") >= Decimal::ZERO,
+            inv.units("AAPL") >= Number::ZERO,
             "AAPL inventory went negative: {}",
             inv.units("AAPL")
         );
         prop_assert!(
-            inv.units("GOOG") >= Decimal::ZERO,
+            inv.units("GOOG") >= Number::ZERO,
             "GOOG inventory went negative: {}",
             inv.units("GOOG")
         );
@@ -746,19 +751,19 @@ proptest! {
         let date = rustledger_core::naive_date(2024, 1, 1).unwrap();
 
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(units_aapl), "AAPL"),
+            Amount::new(Number::from(units_aapl), "AAPL"),
             Cost::new(dec!(100), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+        ));
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(units_goog), "GOOG"),
+            Amount::new(Number::from(units_goog), "GOOG"),
             Cost::new(dec!(150), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+        ));
 
         // Record GOOG balance before AAPL operation
         let goog_before = inv.units("GOOG");
 
         // Reduce AAPL
-        let aapl_reduce = Decimal::from(reduce_aapl).min(Decimal::from(units_aapl));
+        let aapl_reduce = Number::from(reduce_aapl).min(Number::from(units_aapl));
         let _ = inv.reduce(
             &Amount::new(-aapl_reduce, "AAPL"),
             None,
@@ -768,8 +773,8 @@ proptest! {
         // GOOG should be unaffected
         let goog_after = inv.units("GOOG");
         prop_assert_eq!(
-            goog_before,
-            goog_after,
+            goog_before.clone(),
+            goog_after.clone(),
             "GOOG balance changed after AAPL operation: {} -> {}",
             goog_before, goog_after
         );
@@ -787,28 +792,28 @@ proptest! {
 
         // Add to AAPL twice
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(add1), "AAPL"),
+            Amount::new(Number::from(add1), "AAPL"),
             Cost::new(dec!(100), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+        ));
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(add2), "AAPL"),
+            Amount::new(Number::from(add2), "AAPL"),
             Cost::new(dec!(110), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+        ));
 
-        let total_added = Decimal::from(add1 + add2);
-        let mut total_reduced = Decimal::ZERO;
+        let total_added = Number::from(add1 + add2);
+        let mut total_reduced = Number::ZERO;
 
         // Try to reduce multiple times
         for _ in 0..5 {
             let current = inv.units("AAPL");
-            if current > Decimal::ZERO {
-                let to_reduce = (current / Decimal::from(2)).max(Decimal::ONE).min(current);
+            if current > Number::ZERO {
+                let to_reduce = (current.clone() / Number::from(2)).max(Number::ONE).min(current);
                 if let Ok(r) = inv.reduce(
                     &Amount::new(-to_reduce, "AAPL"),
                     None,
                     BookingMethod::Fifo,
                 ) {
-                    let reduced: Decimal = r.matched.iter().map(|p| p.units.number.abs()).sum();
+                    let reduced: Number = r.matched.iter().map(|p| p.units.number.abs()).sum();
                     total_reduced += reduced;
                 }
             }
@@ -847,17 +852,17 @@ proptest! {
         let date = rustledger_core::naive_date(2024, 1, 1).unwrap();
 
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(lot1_size), "AAPL"),
-            Cost::new(Decimal::from(cost1), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Amount::new(Number::from(lot1_size), "AAPL"),
+            Cost::new(Number::from(cost1), "USD").with_date(date),
+        ));
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(lot2_size), "AAPL"),
-            Cost::new(Decimal::from(cost2), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Amount::new(Number::from(lot2_size), "AAPL"),
+            Cost::new(Number::from(cost2), "USD").with_date(date),
+        ));
 
         // Reduce exactly lot1_size — should match lot1 exactly
         let result = inv.reduce(
-            &Amount::new(Decimal::from(-lot1_size), "AAPL"),
+            &Amount::new(Number::from(-lot1_size), "AAPL"),
             None,
             BookingMethod::StrictWithSize,
         );
@@ -871,9 +876,9 @@ proptest! {
 
         if let Ok(r) = result {
             let cost_basis = r.cost_basis.unwrap().number;
-            let expected = Decimal::from(lot1_size) * Decimal::from(cost1);
+            let expected = Number::from(lot1_size) * Number::from(cost1);
             prop_assert_eq!(
-                cost_basis, expected,
+                cost_basis.clone(), expected.clone(),
                 "Cost basis should be {} * {} = {}, got {}",
                 lot1_size, cost1, expected, cost_basis
             );
@@ -893,16 +898,16 @@ proptest! {
 
         // Single lot — always unambiguous for STRICT_WITH_SIZE
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(lot_size), "AAPL"),
-            Cost::new(Decimal::from(cost), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Amount::new(Number::from(lot_size), "AAPL"),
+            Cost::new(Number::from(cost), "USD").with_date(date),
+        ));
 
         let reduce_amount = lot_size / 2 + 1; // Always > 0, always <= lot_size
         let reduce_amount = reduce_amount.min(lot_size);
         let before = inv.units("AAPL");
 
         let result = inv.reduce(
-            &Amount::new(Decimal::from(-reduce_amount), "AAPL"),
+            &Amount::new(Number::from(-reduce_amount), "AAPL"),
             None,
             BookingMethod::StrictWithSize,
         );
@@ -910,8 +915,8 @@ proptest! {
         if result.is_ok() {
             let after = inv.units("AAPL");
             prop_assert_eq!(
-                before - after,
-                Decimal::from(reduce_amount),
+                before.clone() - after.clone(),
+                Number::from(reduce_amount),
                 "Units should decrease by exactly {}, went from {} to {}",
                 reduce_amount, before, after
             );
@@ -933,19 +938,19 @@ proptest! {
 
         // Two lots of same size but different costs
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(lot_size), "AAPL"),
-            Cost::new(Decimal::from(cost1), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Amount::new(Number::from(lot_size), "AAPL"),
+            Cost::new(Number::from(cost1), "USD").with_date(date),
+        ));
         inv.add(Position::with_cost(
-            Amount::new(Decimal::from(lot_size), "AAPL"),
-            Cost::new(Decimal::from(cost2), "USD").with_date(date),
-        )).expect("fixture fits in Decimal");
+            Amount::new(Number::from(lot_size), "AAPL"),
+            Cost::new(Number::from(cost2), "USD").with_date(date),
+        ));
 
         // Reduce less than lot_size (no exact match, not total)
         let reduce = lot_size - 1;
         if reduce > 0 {
             let result = inv.reduce(
-                &Amount::new(Decimal::from(-reduce), "AAPL"),
+                &Amount::new(Number::from(-reduce), "AAPL"),
                 None,
                 BookingMethod::StrictWithSize,
             );
@@ -1003,7 +1008,7 @@ proptest! {
 
         let mut inv = Inventory::new();
         for pos in &positions {
-            inv.add(pos.clone()).expect("fixture fits in Decimal");
+            inv.add(pos.clone());
         }
 
         // Build a reduction that may be unsatisfiable in one of several ways.
@@ -1030,7 +1035,7 @@ proptest! {
         };
 
         let before = inventory_snapshot(&inv);
-        let result = inv.reduce(&Amount::new(Decimal::from(-amount), currency), Some(&spec), method);
+        let result = inv.reduce(&Amount::new(Number::from(-amount), currency), Some(&spec), method);
 
         if let Err(err) = result {
             prop_assert_eq!(

@@ -92,11 +92,6 @@
           "type": "string"
         },
         {
-          "description": "Integer value. ts-rs defaults `i64` to `bigint`, but the JSON\nwire emits it as a plain Number -- override to `number` so the\nTS shape matches what JS consumers actually receive.",
-          "format": "int64",
-          "type": "integer"
-        },
-        {
           "description": "Boolean value.",
           "type": "boolean"
         },
@@ -978,7 +973,7 @@
     "MetaValueJson": {
       "anyOf": [
         {
-          "description": "String/Account/Currency/Tag/Link/Date/Number — anything the\nhost can represent as a string, including `rust_decimal::Decimal`\nvalues stringified to preserve precision (JSON numbers can't\nrepresent arbitrary-precision decimals losslessly).",
+          "description": "Strings, dates and typed references.",
           "type": "string"
         },
         {
@@ -986,7 +981,7 @@
           "type": "boolean"
         },
         {
-          "description": "Amount values (`{number, currency}`) — the only structured\nshape that survives the round-trip. Same `{number, currency}`\nenvelope as [`AmountValue`] so JS consumers can branch on\nshape without a discriminator tag.\n\n**Deserialize note**: serde's untagged-enum matcher accepts\nextra fields in a JSON object (`#[serde(deny_unknown_fields)]`\ncan't be applied per-variant on an untagged enum without\nbreaking the wider match). A JS client sending\n`{number: \"100\", currency: \"USD\", extra: \"x\"}` deserializes as\n`Amount { number: \"100\", currency: \"USD\" }` with `extra`\nsilently dropped. Output-side consumers (the production path)\nare unaffected; treat `Deserialize` here as best-effort and\nvalidate at the host boundary if you need stricter checks.",
+          "description": "Amount with a currency. Match this before a bare number.",
           "properties": {
             "currency": {
               "description": "The currency code.",
@@ -1001,11 +996,22 @@
           "type": "object"
         },
         {
+          "description": "Exact numeric metadata.",
+          "properties": {
+            "number": {
+              "description": "Decimal or reduced fraction in journal syntax.",
+              "type": "string"
+            }
+          },
+          "required": ["number"],
+          "type": "object"
+        },
+        {
           "description": "Absent / null metadata value. Deserializes from JSON `null`;\nserializes to JSON `null`. (Serde supports unit variants in\nuntagged enums for null values specifically — a less common\npattern than struct/tuple variants but well-defined.)",
           "type": "null"
         }
       ],
-      "description": "Metadata-value wire format for WASM consumers.\n\n**JSON output is byte-equivalent to FFI-WASI's\n`meta_value_to_json`** — JS clients writing portable code see\nidentical metadata values from both bindings. The Rust-side\ntypes are independent though: FFI-WASI emits\n`serde_json::Value` (untyped), this crate emits a typed enum.\nUnifying the source-of-truth is tracked by issue #1200 item 2.\n\nThe host's [`rustledger_core::MetaValue`] is richer than the wire\ntype — `Account`/`Currency`/`Tag`/`Link`/`Date`/`Number` all\nflatten to JSON strings here, matching FFI-WASI behavior. JS\nconsumers that need the strong type info should query the host\nvia a typed API; this enum is the lossy-but-portable view.\n\nUntagged on the wire: `\"hello\"` serializes as a string,\n`true` as a boolean, `null` as null, and an [`AmountValue`]\n`{number,currency}` as a plain object. The TypeScript union is\n`Record<string, string | boolean | {number, currency} | null>` —\nno raw JSON number arm because `MetaValue::Number` (`Decimal`)\nstringifies to preserve precision. Issue #1168 proposed\n`string | number | boolean | null`; we substitute the\n`{number,currency}` shape for `number` so cost-bearing metadata\nround-trips cleanly and so JS numeric literals don't silently\nalias into the wire (see the `meta_value_json_rejects_raw_json_number`\ntest)."
+      "description": "Metadata-value wire format for WASM consumers.\n\n**JSON output is byte-equivalent to FFI-WASI's\n`meta_value_to_json`** — JS clients writing portable code see\nidentical metadata values from both bindings. The Rust-side\ntypes are independent though: FFI-WASI emits\n`serde_json::Value` (untyped), this crate emits a typed enum.\nUnifying the source-of-truth is tracked by issue #1200 item 2.\n\nNumbers use an exact string inside a single-field object. Amounts also\ncarry a currency. Plain strings, including numeric-looking text, stay strings."
     },
     "PadResult": {
       "description": "Result of pad expansion.",
@@ -1342,7 +1348,7 @@
         },
         "value": {
           "$ref": "#/$defs/MetaValueJson",
-          "description": "Variant payload (see [`MetaValueJson`] for the four shapes)."
+          "description": "Variant payload (see [`MetaValueJson`])."
         }
       },
       "required": ["type", "value"],

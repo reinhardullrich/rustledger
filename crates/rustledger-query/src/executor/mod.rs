@@ -19,7 +19,7 @@ use parking_lot::RwLock;
 
 use rustc_hash::FxHashMap;
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::py_regex::{self, PyRegex, PyRegexError, WordBoundaryError};
 use rustledger_core::{Amount, Directive, Inventory, NaiveDate, Position};
 #[cfg(test)]
@@ -30,75 +30,6 @@ use std::sync::Arc;
 
 use crate::ast::{Expr, FromClause, FunctionCall, Query, SelectQuery, Target};
 use crate::error::QueryError;
-
-/// Compute a posting's `weight` — the cost-converted amount used for
-/// transaction balancing.
-///
-/// Both the arithmetic and the cost-beats-price ladder come from
-/// [`rustledger_booking::posting_weight`], shared with the budget report's
-/// actual-spend accrual, so those two cannot drift from each other.
-///
-/// It is NOT the balance validator's rule and must not be described as one.
-/// `posting_weight`'s own docs spell out where it diverges from
-/// `calculate_residual`'s `residual_weight` (a cost number carrying no
-/// currency, and a bare `{}` refusing to fall through to a price). Claiming
-/// the two cannot drift would send someone chasing a `weight`-vs-`rledger
-/// check` disagreement into "aligning" the residual — which is issue #1026
-/// re-introduced, flipping E3001 for every ledger holding a bare-cost-plus-
-/// price posting. `currency_accounts` re-derives the ladder on the DTO types
-/// and differs deliberately as well; see its own comments.
-/// Notably `{{total}}`/`PerUnitFromTotal` specs take the preserved total
-/// (sign following units) rather than recomputing `units × per_unit`, which
-/// for a non-terminating per-unit division would be off in the last of
-/// `rust_decimal`'s 28 digits (#1106/#1113), and `@@` credit-side postings
-/// flip sign (issue #1052).
-///
-/// Returns `Value::Null` for postings without resolved units. Used by
-/// both [`Executor::build_postings_table`] (the `#postings` table
-/// builder) and [`Executor::evaluate_column`] (the default-FROM column
-/// accessor) so the two paths can't drift again.
-/// The BQL-facing rendering of a `Decimal` overflow (#1863).
-///
-/// A query cell has no error code, so this carries the currency in the message
-/// instead — the same information `E4004` puts in its context field.
-fn overflow_err(currency: &rustledger_core::Currency) -> QueryError {
-    QueryError::Evaluation(format!(
-        "{currency} amount exceeds the representable range (±7.9e28); \
-         split the transaction, or denominate it in larger units \
-         (thousands, millions) so the number is smaller"
-    ))
-}
-
-/// `units x per-unit cost`, with the scale the multiplication invents stripped
-/// (#1963).
-///
-/// ONE implementation, because `WEIGHT()` reaches this arithmetic down two
-/// paths — a bare `Position` and every position inside an `Inventory` — and the
-/// first fix for #1963 patched only the first. The two then disagreed with each
-/// other as well as with the column: `WEIGHT(position)` gave `100` where
-/// `WEIGHT(SUM(position))` still gave `100.00000000000000000000000000`.
-///
-/// Why the arithmetic is re-derived here at all, why the strip is conditional,
-/// and what it still does not recover are documented at the `WEIGHT` arm.
-fn position_cost_total(units: &Amount, cost: &rustledger_core::Cost) -> Result<Amount, QueryError> {
-    /// Past any scale a cost is plausibly WRITTEN with. A heuristic, not an
-    /// invariant - see the `WEIGHT` arm.
-    const ARTIFACT_SCALE: u32 = 12;
-
-    // `checked_mul`, matching the `COST` arm. A saturating or wrapping product
-    // would certify a weight that never existed - the unsoundness #1863
-    // removed from the residual path.
-    let raw = units
-        .number
-        .checked_mul(cost.number)
-        .ok_or_else(|| overflow_err(&cost.currency))?;
-    let total = if raw.scale() > ARTIFACT_SCALE {
-        raw.normalize()
-    } else {
-        raw
-    };
-    Ok(Amount::new(total, cost.currency.clone()))
-}
 
 /// `weight(position)` or `cost(position)` of `posting`, as the default FROM
 /// computes it, or `None` to take the value path, as it does then: for a cost
@@ -111,9 +42,9 @@ fn position_cost_total(units: &Amount, cost: &rustledger_core::Cost) -> Result<A
 pub(super) fn posting_function(
     name_upper: &str,
     posting: &rustledger_core::Posting,
-) -> Option<Result<Value, QueryError>> {
+) -> Option<Value> {
     match name_upper {
-        "WEIGHT" => Some(Ok(compute_posting_weight(posting))),
+        "WEIGHT" => Some(compute_posting_weight(posting)),
         "COST" => compute_posting_cost(posting),
         _ => None,
     }
@@ -123,31 +54,17 @@ pub(super) fn compute_posting_weight(posting: &rustledger_core::Posting) -> Valu
     rustledger_booking::posting_weight(posting).map_or(Value::Null, Value::Amount)
 }
 
-/// `COST(position)` over the posting column, from the posting's booked cost
-/// (#2425): signed like the units, as the value path's `units × per-unit` is.
-///
-/// Through the canonical `cost_number_weight`, which for a per-unit cost is
-/// that same product and for a total-carrying one (`PerUnitFromTotal`, a
-/// `{{T}}` buy or the sale that empties such a lot) is the total. A
-/// `Value::Position` holds only the resolved per-unit cost, so the value path
-/// gave `3 × 166.66…67` = 500.00…01 for a lot that cost 500, where `weight`
-/// gives 500, and an account's `sum(cost(position))` missed zero by 1E-26.
-///
-/// `None` when the posting's cost is not booked to a number and a currency;
-/// the value path answers then, as it always did.
-pub(super) fn compute_posting_cost(
-    posting: &rustledger_core::Posting,
-) -> Option<Result<Value, QueryError>> {
+/// Signed posting cost when both the cost and its currency are resolved.
+pub(super) fn compute_posting_cost(posting: &rustledger_core::Posting) -> Option<Value> {
     let units = posting.amount()?;
     let Some(cost) = posting.cost.as_deref() else {
-        return Some(Ok(Value::Amount(units.clone())));
+        return Some(Value::Amount(units.clone()));
     };
     let (number, currency) = (cost.number.as_ref()?, cost.currency.as_ref()?);
-    Some(
-        rustledger_booking::cost_number_weight(units.number, number)
-            .map(|total| Value::Amount(Amount::new(total, currency.clone())))
-            .ok_or_else(|| overflow_err(currency)),
-    )
+    Some(Value::Amount(Amount::new(
+        number.total_for(units.number.clone()),
+        currency.clone(),
+    )))
 }
 
 /// `#balances.discrepancy` values keyed by `(date, account, currency,
@@ -157,7 +74,7 @@ type DiscrepancyMap = FxHashMap<
         rustledger_core::NaiveDate,
         String,
         String,
-        rustledger_core::Decimal,
+        rustledger_core::Number,
     ),
     Amount,
 >;
@@ -215,6 +132,31 @@ impl<'a> BalanceDiscrepancies<'a> {
     }
 }
 
+/// Settings explicitly declared in the journal. Inferred display scales must
+/// never become permanent options when exporting a ledger.
+#[derive(Clone, Debug, Default)]
+pub struct JournalOptions {
+    /// Currency scales specified by the author.
+    pub display_precision: std::collections::BTreeMap<String, u32>,
+    /// The first currency is the default for returns.
+    pub operating_currency: Vec<String>,
+    /// Thousands separators in reports.
+    pub render_commas: bool,
+    /// None selects standard processing. Some lists the built-ins enabled in raw mode.
+    pub raw_plugins: Option<Vec<String>>,
+}
+
+impl From<&rustledger_loader::Options> for JournalOptions {
+    fn from(options: &rustledger_loader::Options) -> Self {
+        Self {
+            display_precision: options.display_precision.clone().into_iter().collect(),
+            operating_currency: options.operating_currency.clone(),
+            render_commas: options.render_commas,
+            raw_plugins: options.raw_plugins(),
+        }
+    }
+}
+
 /// What a loaded ledger tells the query engine besides its directives.
 ///
 /// Built by every host that runs user queries (the CLI, the WASM API, the
@@ -227,6 +169,8 @@ pub struct LedgerContext<'a> {
     pub booking_method: rustledger_core::BookingMethod,
     /// The `CLOSE` / `CLEAR` summary accounts from the options.
     pub summary_accounts: SummaryAccounts,
+    /// Settings preserved in an unfiltered journal export.
+    pub journal: JournalOptions,
     /// Where `#balances.discrepancy` comes from.
     pub balance_discrepancies: BalanceDiscrepancies<'a>,
 }
@@ -241,6 +185,7 @@ impl LedgerContext<'_> {
             account_types: ledger.options.to_account_types(),
             booking_method: ledger.booking_method,
             summary_accounts: SummaryAccounts::from_options(&ledger.options),
+            journal: (&ledger.options).into(),
             balance_discrepancies: BalanceDiscrepancies::Known(
                 ledger.balance_discrepancies.clone(),
             ),
@@ -354,6 +299,7 @@ pub struct Executor<'a> {
     /// The equity accounts `FROM ... OPEN ON` summarizes into; see
     /// [`Executor::set_summary_accounts`].
     summary_accounts: SummaryAccounts,
+    journal: JournalOptions,
     /// Cache for compiled regex patterns (`RwLock` for thread-safe parallel execution).
     // `Arc<PyRegex>`, not `PyRegex`: the `~`/`!~` operators look the regex up per
     // row, and cloning a `Regex` gives the clone a fresh, empty lazy-DFA cache
@@ -411,7 +357,7 @@ pub struct Executor<'a> {
             rustledger_core::NaiveDate,
             String,
             String,
-            rustledger_core::Decimal,
+            rustledger_core::Number,
         ),
         Amount,
     >,
@@ -534,7 +480,7 @@ pub const POSTING_COLUMNS: &[ColumnInfo] = &[
     },
     ColumnInfo {
         name: "id",
-        type_name: "int",
+        type_name: "number",
         description: "Directive index",
     },
     ColumnInfo {
@@ -544,17 +490,17 @@ pub const POSTING_COLUMNS: &[ColumnInfo] = &[
     },
     ColumnInfo {
         name: "year",
-        type_name: "int",
+        type_name: "number",
         description: "Transaction year",
     },
     ColumnInfo {
         name: "month",
-        type_name: "int",
+        type_name: "number",
         description: "Transaction month",
     },
     ColumnInfo {
         name: "day",
-        type_name: "int",
+        type_name: "number",
         description: "Transaction day",
     },
     ColumnInfo {
@@ -564,7 +510,7 @@ pub const POSTING_COLUMNS: &[ColumnInfo] = &[
     },
     ColumnInfo {
         name: "lineno",
-        type_name: "int",
+        type_name: "number",
         description: "Source line of the posting",
     },
     ColumnInfo {
@@ -619,7 +565,7 @@ pub const POSTING_COLUMNS: &[ColumnInfo] = &[
     },
     ColumnInfo {
         name: "number",
-        type_name: "decimal",
+        type_name: "number",
         description: "Number of the posting's units",
     },
     ColumnInfo {
@@ -629,7 +575,7 @@ pub const POSTING_COLUMNS: &[ColumnInfo] = &[
     },
     ColumnInfo {
         name: "cost_number",
-        type_name: "decimal",
+        type_name: "number",
         description: "Per-unit cost number",
     },
     ColumnInfo {
@@ -719,7 +665,7 @@ struct RowSelection {
     selected: bool,
     rejected: bool,
     sum: Inventory,
-    average_subsets: Vec<rustledger_core::Transaction>,
+    pool_subsets: Vec<rustledger_core::Transaction>,
     /// The scan's index of the transaction the last subset came from.
     last_txn: Option<usize>,
 }
@@ -773,7 +719,37 @@ impl<'a> Executor<'a> {
     /// unset). Without the second, `BALANCES` and `account_balance` refuse a
     /// ledger booked under a global NONE or AVERAGE method (#2386).
     pub fn new(directives: &'a [Directive]) -> Self {
-        // Build account info cache from Open/Close directives
+        let (account_info, commodity_meta) = Self::index_directives(directives.iter());
+
+        Self {
+            directives,
+            spanned_directives: None,
+            price_db: std::sync::OnceLock::new(),
+            target_currency: None,
+            query_date: jiff::ZonedDateTime::now().date(),
+            account_types: rustledger_core::AccountTypes::default(),
+            booking_method: rustledger_core::BookingMethod::Strict,
+            summary_accounts: SummaryAccounts::default(),
+            journal: Default::default(),
+            regex_cache: Default::default(),
+            sub_cache: RwLock::default(),
+            account_info,
+            commodity_meta,
+            source_locations: std::sync::OnceLock::new(),
+            source_map: None,
+            tables: CreatedTables::default(),
+            balance_discrepancies: FxHashMap::default(),
+            lazy_balance_discrepancies: None,
+            lazy_discrepancy_cache: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn index_directives(
+        directives: impl Iterator<Item = &'a Directive>,
+    ) -> (
+        FxHashMap<String, AccountInfo>,
+        FxHashMap<String, rustledger_core::Metadata>,
+    ) {
         let mut account_info: FxHashMap<String, AccountInfo> = FxHashMap::default();
         let mut commodity_meta: FxHashMap<String, rustledger_core::Metadata> = FxHashMap::default();
         for directive in directives {
@@ -790,6 +766,16 @@ impl<'a> Executor<'a> {
                     let info = account_info.entry(account).or_default();
                     info.close_date = Some(close.date);
                 }
+                Directive::Transaction(txn) => {
+                    for posting in &txn.postings {
+                        if posting.cost.as_ref().is_some_and(|cost| cost.merge) {
+                            account_info
+                                .entry(posting.account.to_string())
+                                .or_default()
+                                .merges_lots = true;
+                        }
+                    }
+                }
                 Directive::Commodity(commodity) => {
                     // Last declaration wins, matching bean-query: a ledger
                     // that declares `commodity USD` twice resolves to the
@@ -804,26 +790,7 @@ impl<'a> Executor<'a> {
             }
         }
 
-        Self {
-            directives,
-            spanned_directives: None,
-            price_db: std::sync::OnceLock::new(),
-            target_currency: None,
-            query_date: jiff::ZonedDateTime::now().date(),
-            account_types: rustledger_core::AccountTypes::default(),
-            booking_method: rustledger_core::BookingMethod::Strict,
-            summary_accounts: SummaryAccounts::default(),
-            regex_cache: Default::default(),
-            sub_cache: RwLock::default(),
-            account_info,
-            commodity_meta,
-            source_locations: std::sync::OnceLock::new(),
-            source_map: None,
-            tables: CreatedTables::default(),
-            balance_discrepancies: FxHashMap::default(),
-            lazy_balance_discrepancies: None,
-            lazy_discrepancy_cache: std::sync::OnceLock::new(),
-        }
+        (account_info, commodity_meta)
     }
 
     /// The tables `CREATE TABLE` has made in this executor (#2579).
@@ -888,7 +855,7 @@ impl<'a> Executor<'a> {
                 rustledger_core::NaiveDate,
                 String,
                 String,
-                rustledger_core::Decimal,
+                rustledger_core::Number,
                 Amount,
             ),
         >,
@@ -909,36 +876,8 @@ impl<'a> Executor<'a> {
         spanned_directives: &'a [Spanned<Directive>],
         source_map: &'a SourceMap,
     ) -> Self {
-        // Build account info cache from Open/Close directives
-        let mut account_info: FxHashMap<String, AccountInfo> = FxHashMap::default();
-        let mut commodity_meta: FxHashMap<String, rustledger_core::Metadata> = FxHashMap::default();
-        for spanned in spanned_directives {
-            match &spanned.value {
-                Directive::Open(open) => {
-                    let account = open.account.to_string();
-                    let info = account_info.entry(account).or_default();
-                    info.open_date = Some(open.date);
-                    info.open_meta.clone_from(&open.meta);
-                    info.booking = open.booking.as_deref().map(String::from);
-                }
-                Directive::Close(close) => {
-                    let account = close.account.to_string();
-                    let info = account_info.entry(account).or_default();
-                    info.close_date = Some(close.date);
-                }
-                Directive::Commodity(commodity) => {
-                    // Last declaration wins, matching bean-query: a ledger
-                    // that declares `commodity USD` twice resolves to the
-                    // later directive's metadata. `or_insert_with` here kept
-                    // the FIRST and disagreed.
-                    commodity_meta.insert(
-                        commodity.currency.to_string(),
-                        commodity.meta.clone().into_inner(),
-                    );
-                }
-                _ => {}
-            }
-        }
+        let (account_info, commodity_meta) =
+            Self::index_directives(spanned_directives.iter().map(|s| &s.value));
 
         Self {
             directives: &[], // Empty - we use spanned_directives instead
@@ -949,6 +888,7 @@ impl<'a> Executor<'a> {
             account_types: rustledger_core::AccountTypes::default(),
             booking_method: rustledger_core::BookingMethod::Strict,
             summary_accounts: SummaryAccounts::default(),
+            journal: Default::default(),
             regex_cache: Default::default(),
             sub_cache: RwLock::default(),
             account_info,
@@ -989,6 +929,7 @@ impl<'a> Executor<'a> {
         executor.set_account_types(context.account_types);
         executor.set_booking_method(context.booking_method);
         executor.set_summary_accounts(context.summary_accounts);
+        executor.journal = context.journal;
         match context.balance_discrepancies {
             BalanceDiscrepancies::Unavailable => {}
             BalanceDiscrepancies::Known(list) => {
@@ -1107,23 +1048,48 @@ impl<'a> Executor<'a> {
         }
     }
 
-    /// The posting a [`types::PostingSource`] names.
-    pub(super) fn source_posting<'s>(
+    fn posting_ref<'s>(
+        &self,
+        txn: &'s rustledger_core::Transaction,
+        index: usize,
+    ) -> types::PostingRef<'s> {
+        let posting = &txn.postings[index];
+        types::PostingRef {
+            posting,
+            pool: self
+                .pool_method(&posting.account)
+                .map(|method| (txn, index, method)),
+        }
+    }
+
+    fn source_posting<'s>(
         &'s self,
         source: &'s types::PostingSource,
-    ) -> Option<&'s rustledger_core::Posting> {
+    ) -> Option<types::PostingRef<'s>> {
+        use types::PostingSource;
         match source {
-            types::PostingSource::Ledger { directive, posting } => {
-                match self.resolved_directive(*directive)? {
-                    Directive::Transaction(txn) => txn.postings.get(*posting).map(|p| &**p),
-                    _ => None,
-                }
+            PostingSource::Ledger { directive, posting } => {
+                let Directive::Transaction(txn) = self.resolved_directive(*directive)? else {
+                    return None;
+                };
+                Some(self.posting_ref(txn, *posting))
             }
-            types::PostingSource::Shared {
+            PostingSource::Shared {
                 transaction,
                 posting,
-            } => transaction.postings.get(*posting).map(|p| &**p),
-            types::PostingSource::Detached(posting) => Some(posting),
+            } => Some(self.posting_ref(transaction, *posting)),
+            PostingSource::Detached(posting) => Some(types::PostingRef {
+                posting,
+                pool: None,
+            }),
+            PostingSource::Pooled {
+                transaction,
+                posting,
+                method,
+            } => Some(types::PostingRef {
+                posting: &transaction.postings[*posting],
+                pool: Some((transaction, *posting, *method)),
+            }),
         }
     }
 
@@ -1135,12 +1101,12 @@ impl<'a> Executor<'a> {
     /// (`evaluate_subquery_expr`), so the posting answers only for the cell
     /// the value path would read. An already lower-case name, which the
     /// table's keys all are, is looked up without allocating.
-    pub(super) fn row_posting<'s>(
+    fn row_posting<'s>(
         &'s self,
         row: types::TableRow<'s>,
         column_map: &FxHashMap<String, usize>,
         column: &str,
-    ) -> Option<&'s rustledger_core::Posting> {
+    ) -> Option<types::PostingRef<'s>> {
         let origin = row.origin?;
         let index = column_map
             .get(column)
@@ -1151,27 +1117,37 @@ impl<'a> Executor<'a> {
         self.source_posting(&origin.posting)
     }
 
-    /// `source` as a table that outlives this executor keeps it (see
-    /// `CreatedTables`): a ledger posting becomes a
-    /// [`types::PostingSource::Detached`] copy, not an index into this executor's
-    /// ledger. The copy drops the posting's metadata and comments, which
-    /// [`posting_function`] and `posting_lot_total` never read, so a stored
-    /// table holds about what the values it answers would.
-    pub(super) fn detach_source(
+    /// Store each pooled transaction once, without commentary and metadata.
+    fn detach_source(
         &self,
         source: types::PostingSource,
+        saved: &mut FxHashMap<usize, Arc<rustledger_core::Transaction>>,
     ) -> Option<types::PostingSource> {
-        match source {
-            types::PostingSource::Ledger { .. } => {
-                let mut posting = self.source_posting(&source)?.clone();
-                posting.meta = Default::default();
-                posting.comments = Default::default();
-                Some(types::PostingSource::Detached(Arc::new(posting)))
-            }
-            kept @ (types::PostingSource::Shared { .. } | types::PostingSource::Detached(_)) => {
-                Some(kept)
-            }
+        use types::PostingSource;
+        let PostingSource::Ledger { directive, posting } = source else {
+            return Some(source);
+        };
+        let row = self.source_posting(&source)?;
+        if let Some((txn, _, method)) = row.pool {
+            let transaction = saved.entry(directive).or_insert_with(|| {
+                let mut copy = rustledger_core::Transaction::new(txn.date, "");
+                copy.postings.clone_from(&txn.postings);
+                for leg in &mut copy.postings {
+                    leg.meta = Default::default();
+                    leg.comments = Default::default();
+                }
+                Arc::new(copy)
+            });
+            return Some(PostingSource::Pooled {
+                transaction: Arc::clone(transaction),
+                posting,
+                method,
+            });
         }
+        let mut copy = row.posting.clone();
+        copy.meta = Default::default();
+        copy.comments = Default::default();
+        Some(PostingSource::Detached(Arc::new(copy)))
     }
 
     /// `pattern`, a Python regular expression, compiled as bean-query's
@@ -1535,7 +1511,7 @@ impl<'a> Executor<'a> {
                 None => last_date,
             };
             if let Some(date) = date
-                && let Some(conversions) = self.close_conversions(&stream, date)?
+                && let Some(conversions) = self.close_conversions(&stream, date)
             {
                 last_date = last_date.max(Some(date));
                 stream.push((None, EntryRef::Synthesized(conversions)));
@@ -1751,8 +1727,7 @@ impl<'a> Executor<'a> {
                 rustledger_booking::present_inventory(
                     rustledger_core::BookingMethod::Average,
                     &mut pooled,
-                )
-                .map_err(|e| eval(e.to_string()))?;
+                );
                 Ok(Some(std::sync::Arc::new(pooled)))
             };
             for (i, posting) in txn.postings.iter().enumerate() {
@@ -1788,17 +1763,15 @@ impl<'a> Executor<'a> {
                         let chosen = selection.entry(posting.account.clone()).or_default();
                         if passes[i] {
                             chosen.selected = true;
-                            if self.account_is_average(&posting.account) {
+                            if self.pool_method(&posting.account).is_some() {
                                 if chosen.last_txn != Some(txn_number) {
                                     chosen.last_txn = Some(txn_number);
-                                    chosen
-                                        .average_subsets
-                                        .push(rustledger_core::Transaction::new(
-                                            txn.date,
-                                            txn.narration.clone(),
-                                        ));
+                                    chosen.pool_subsets.push(rustledger_core::Transaction::new(
+                                        txn.date,
+                                        txn.narration.clone(),
+                                    ));
                                 }
-                                if let Some(subset) = chosen.average_subsets.last_mut() {
+                                if let Some(subset) = chosen.pool_subsets.last_mut() {
                                     subset.postings.push(posting.clone());
                                 }
                             }
@@ -1863,7 +1836,7 @@ impl<'a> Executor<'a> {
                     transaction: txn.clone(),
                     posting_index: i,
                     balance: if where_reads_balance {
-                        Some(cumulative_balance.snapshot()?)
+                        Some(cumulative_balance.snapshot())
                     } else {
                         None
                     },
@@ -1905,10 +1878,10 @@ impl<'a> Executor<'a> {
                             posting,
                             txn.date,
                             pos,
-                            self.account_is_average(&posting.account),
-                        )?;
+                            self.pool_method(&posting.account),
+                        );
                     }
-                    ctx.balance = Some(cumulative_balance.snapshot()?);
+                    ctx.balance = Some(cumulative_balance.snapshot());
                 }
                 // The deferred half of the gate above: this row survived, so
                 // it is one of the few that will actually be read.
@@ -1956,9 +1929,7 @@ impl<'a> Executor<'a> {
 
         // As each account is presented: an AVERAGE account as its pools,
         // before a sale as after one (#2543).
-        let mut account_balances = engine
-            .into_presented_inventories()
-            .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+        let mut account_balances = engine.into_presented_inventories();
         if balances_selection {
             // Under a filter an account's total is the sum of its selected
             // postings (beanquery's BALANCES is `SUM(position)` over the
@@ -1972,14 +1943,14 @@ impl<'a> Executor<'a> {
                 .retain(|account, _| selection.get(account).is_some_and(|s| s.selected));
             for (account, mut chosen) in selection {
                 if chosen.selected && chosen.rejected {
-                    // As `SUM(position)` realizes an AVERAGE account's
+                    // As `SUM(position)` realizes a pooled account's
                     // selected postings: replayed through booking on their
                     // own, so a sale in the subset reduces its pool rather
                     // than standing beside it as a short; the plain sum,
                     // unmerged, when booking cannot realize them.
-                    if self.account_is_average(&account)
+                    if let Some(method) = self.pool_method(&account)
                         && let Some(realized) =
-                            aggregation::realize_average_subsets(&chosen.average_subsets)?
+                            aggregation::realize_subsets(&chosen.pool_subsets, method)
                     {
                         chosen.sum = realized;
                     }
@@ -1992,17 +1963,30 @@ impl<'a> Executor<'a> {
             account_balances,
         })
     }
-    /// Is this call `WEIGHT(position)` over the posting COLUMN?
-    ///
-    /// Deliberately narrow. `WEIGHT(<anything else>)` — a literal, an
-    /// expression, `SUM(position)` — keeps going to the shared value registry,
-    /// so this reintroduces exactly one lazy-path arm rather than un-collapsing
-    /// the dual dispatch the registry exists to prevent.
+    // A booked position is non-null. Parentheses and COALESCE with only
+    // literal NULLs before that column leave the original posting intact.
+    fn source_expr(mut expr: &Expr) -> &Expr {
+        loop {
+            match expr {
+                Expr::Paren(inner) => expr = inner,
+                Expr::Function(call) if call.name.eq_ignore_ascii_case("coalesce") => {
+                    let Some(first) = call
+                        .args
+                        .iter()
+                        .find(|arg| !matches!(arg, Expr::Literal(crate::ast::Literal::Null)))
+                    else {
+                        return expr;
+                    };
+                    expr = first;
+                }
+                _ => return expr,
+            }
+        }
+    }
+
     fn is_position_column(func: &FunctionCall) -> bool {
-        matches!(
-            func.args.as_slice(),
-            [Expr::Column(c)] if c.eq_ignore_ascii_case("position")
-        )
+        matches!(func.args.as_slice(), [arg] if matches!(Self::source_expr(arg),
+            Expr::Column(c) if c.eq_ignore_ascii_case("position")))
     }
 
     fn evaluate_function(
@@ -2048,7 +2032,7 @@ impl<'a> Executor<'a> {
             // `posting_function` (#2442, `RowOrigin`).
             "WEIGHT" | "COST" if Self::is_position_column(func) => {
                 match posting_function(name, &ctx.transaction.postings[ctx.posting_index]) {
-                    Some(value) => value,
+                    Some(value) => Ok(value),
                     None => self.evaluate_on_argument_values(name, func, ctx),
                 }
             }
@@ -2132,7 +2116,7 @@ impl<'a> Executor<'a> {
             "YEAR" => {
                 Self::require_args_count(name_upper, args, 1)?;
                 match &args[0] {
-                    Value::Date(d) => Ok(Value::Integer(d.year().into())),
+                    Value::Date(d) => Ok(Value::Number(d.year().into())),
                     Value::Null => Ok(Value::Null),
                     _ => Err(QueryError::Type("YEAR expects a date".to_string())),
                 }
@@ -2140,7 +2124,7 @@ impl<'a> Executor<'a> {
             "MONTH" => {
                 Self::require_args_count(name_upper, args, 1)?;
                 match &args[0] {
-                    Value::Date(d) => Ok(Value::Integer(d.month().into())),
+                    Value::Date(d) => Ok(Value::Number(d.month().into())),
                     Value::Null => Ok(Value::Null),
                     _ => Err(QueryError::Type("MONTH expects a date".to_string())),
                 }
@@ -2148,7 +2132,7 @@ impl<'a> Executor<'a> {
             "DAY" => {
                 Self::require_args_count(name_upper, args, 1)?;
                 match &args[0] {
-                    Value::Date(d) => Ok(Value::Integer(d.day().into())),
+                    Value::Date(d) => Ok(Value::Number(d.day().into())),
                     Value::Null => Ok(Value::Null),
                     _ => Err(QueryError::Type("DAY expects a date".to_string())),
                 }
@@ -2158,8 +2142,12 @@ impl<'a> Executor<'a> {
                 Self::require_args_count(name_upper, args, 1)?;
                 match &args[0] {
                     // Count Unicode characters, not UTF-8 bytes (matches beanquery).
-                    Value::String(s) => Ok(Value::Integer(s.chars().count() as i64)),
-                    Value::StringSet(s) => Ok(Value::Integer(s.len() as i64)),
+                    Value::String(s) => Ok(Value::Number(rustledger_core::Number::from(
+                        s.chars().count(),
+                    ))),
+                    Value::StringSet(s) => {
+                        Ok(Value::Number(rustledger_core::Number::from(s.len())))
+                    }
                     Value::Null => Ok(Value::Null),
                     _ => Err(QueryError::Type(
                         "LENGTH expects a string or set".to_string(),
@@ -2198,7 +2186,6 @@ impl<'a> Executor<'a> {
                 Self::require_args_count(name_upper, args, 1)?;
                 match &args[0] {
                     Value::Number(n) => Ok(Value::Number(n.abs())),
-                    Value::Integer(i) => Ok(Value::Integer(i.abs())),
                     Value::Position(p) => Ok(Value::Position(Box::new(Self::position_abs(p)))),
                     Value::Inventory(inv) => Self::map_inventory(inv, Self::position_abs),
                     Value::Null => Ok(Value::Null),
@@ -2221,10 +2208,9 @@ impl<'a> Executor<'a> {
             "NUMBER" => {
                 Self::require_args_count(name_upper, args, 1)?;
                 match &args[0] {
-                    Value::Amount(a) => Ok(Value::Number(a.number)),
-                    Value::Position(p) => Ok(Value::Number(p.units.number)),
-                    Value::Number(n) => Ok(Value::Number(*n)),
-                    Value::Integer(i) => Ok(Value::Number(Decimal::from(*i))),
+                    Value::Amount(a) => Ok(Value::Number(a.number.clone())),
+                    Value::Position(p) => Ok(Value::Number(p.units.number.clone())),
+                    Value::Number(n) => Ok(Value::Number(n.clone())),
                     Value::Inventory(inv) => {
                         // For inventory, only return a number if all positions share the same
                         // currency. Summing across different currencies is not meaningful.
@@ -2240,33 +2226,10 @@ impl<'a> Executor<'a> {
                             return Ok(Value::Null);
                         };
                         let first_currency = &first.units.currency;
-                        let mut total = first.units.number;
-                        for pos in iter {
-                            if &pos.units.currency != first_currency {
-                                return Ok(Value::Null);
-                            }
-                            // Python scale rule, same as SUM — see
-                            // `rustledger_core::add_python_scale`. This walks
-                            // a multi-lot inventory (cost-bearing lots are not
-                            // coalesced), so it is a real accumulation and
-                            // gets the same rule rather than a second
-                            // convention.
-                            //
-                            // Scope note, so this is not mistaken for a fix of
-                            // the visible symptom: no ledger is known that
-                            // makes THIS loop's own zero-crossing observable —
-                            // booking rejects the reductions that would build
-                            // one. The `0` vs `0.00` that `NUMBER(SUM(position))`
-                            // does show on a single-currency ledger comes from
-                            // further upstream, where `Inventory::add`
-                            // coalesces same-key lots with a plain
-                            // `checked_add` and drops the scale there. Fixing
-                            // that is a `rustledger-core` change read by every
-                            // balance surface (reports, FFI, BQL) and wants its
-                            // own compat sweep.
-                            total = rustledger_core::add_python_scale(total, pos.units.number);
+                        if iter.any(|pos| &pos.units.currency != first_currency) {
+                            return Ok(Value::Null);
                         }
-                        Ok(Value::Number(total))
+                        Ok(Value::Number(inv.units(first_currency)))
                     }
                     Value::Null => Ok(Value::Null),
                     _ => Err(QueryError::Type(
@@ -2304,9 +2267,7 @@ impl<'a> Executor<'a> {
                         // Return inventory with just units (no cost info)
                         let mut units_inv = Inventory::new();
                         for pos in inv.positions() {
-                            units_inv
-                                .add(Position::simple(pos.units.clone()))
-                                .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+                            units_inv.add(Position::simple(pos.units.clone()));
                         }
                         Ok(Value::Inventory(std::sync::Arc::new(units_inv)))
                     }
@@ -2320,30 +2281,14 @@ impl<'a> Executor<'a> {
                 Self::require_args_count(name_upper, args, 1)?;
                 match &args[0] {
                     Value::Position(p) => {
-                        if let Some(cost) = &p.cost {
-                            // Preserve sign: buys give positive cost, sells give negative
-                            let total = p
-                                .units
-                                .number
-                                .checked_mul(cost.number)
-                                .ok_or_else(|| overflow_err(&cost.currency))?;
-                            Ok(Value::Amount(Amount::new(total, cost.currency.clone())))
-                        } else {
-                            Ok(Value::Amount(p.units.clone()))
-                        }
+                        Ok(Value::Amount(rustledger_core::summary::cost_amount(p)))
                     }
                     Value::Amount(a) => Ok(Value::Amount(a.clone())),
                     // What each lot cost, per currency, as bean-query's
                     // `cost(inventory)` gives it (#2430). This summed every
                     // lot's cost into ONE number, in whichever currency came
                     // first: 30 USD and 207 EUR of cost came out `237 USD`.
-                    // `at_cost` also values a lot at the exact total its
-                    // inventory keeps, which `sum(position)` now records, so a
-                    // `{{500 USD}}` lot is 500 and not `3 × 166.66…67`.
-                    Value::Inventory(inv) => inv
-                        .at_cost()
-                        .map(|cost| Value::Inventory(std::sync::Arc::new(cost)))
-                        .map_err(|e| overflow_err(&e.currency)),
+                    Value::Inventory(inv) => Ok(Value::Inventory(Arc::new(inv.at_cost()))),
                     Value::Null => Ok(Value::Null),
                     _ => Err(QueryError::Type(
                         "COST expects a position or inventory".to_string(),
@@ -2394,19 +2339,18 @@ impl<'a> Executor<'a> {
                 match (dividend, divisor) {
                     // NULL propagates.
                     (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                    // Any numeric pair: coerce to Decimal and divide. A zero
+                    // Any numeric pair: coerce to Number and divide. A zero
                     // divisor yields 0 (the "safe" in SAFEDIV) — matching
                     // beanquery and the per-row `eval_safediv` path, which used to
                     // disagree (this path returned NULL on a zero divisor).
                     _ => {
                         let to_dec = |v: &Value| match v {
-                            Value::Number(n) => Some(*n),
-                            Value::Integer(i) => Some(Decimal::from(*i)),
+                            Value::Number(n) => Some(n.clone()),
                             _ => None,
                         };
                         match (to_dec(dividend), to_dec(divisor)) {
                             (Some(a), Some(b)) => Ok(Value::Number(if b.is_zero() {
-                                Decimal::ZERO
+                                Number::ZERO
                             } else {
                                 a / b
                             })),
@@ -2424,10 +2368,10 @@ impl<'a> Executor<'a> {
                 Self::require_args_count(name_upper, args, 1)?;
                 match &args[0] {
                     Value::Number(n) => Ok(Value::Number(-n)),
-                    Value::Integer(i) => Ok(Value::Integer(-i)),
-                    Value::Amount(a) => {
-                        Ok(Value::Amount(Amount::new(-a.number, a.currency.clone())))
-                    }
+                    Value::Amount(a) => Ok(Value::Amount(Amount::new(
+                        -a.number.clone(),
+                        a.currency.clone(),
+                    ))),
                     Value::Position(p) => Ok(Value::Position(Box::new(p.neg()))),
                     Value::Inventory(inv) => Self::map_inventory(inv, Position::neg),
                     Value::Null => Ok(Value::Null),
@@ -2490,17 +2434,9 @@ impl<'a> Executor<'a> {
                     ));
                 }
                 let n = if args.len() == 2 {
-                    let raw = match &args[1] {
-                        Value::Integer(i) => *i,
-                        _ => {
-                            return Err(QueryError::Type(
-                                "ROOT second arg must be integer".to_string(),
-                            ));
-                        }
-                    };
-                    // Reject negatives explicitly — `i as usize` would silently
-                    // turn -1 into `usize::MAX` and return the whole account.
-                    // Mirrors the lazy `eval_root` guard so both paths agree.
+                    let raw = args[1].whole_i64().ok_or_else(|| {
+                        QueryError::Type("ROOT second arg must be integer".to_string())
+                    })?;
                     usize::try_from(raw).map_err(|_| {
                         QueryError::Type(format!(
                             "ROOT second arg must be a non-negative integer, got {raw}"
@@ -2644,9 +2580,7 @@ impl<'a> Executor<'a> {
                             .collect();
                         let mut new_inv = Inventory::new();
                         for pos in filtered {
-                            new_inv
-                                .add(pos)
-                                .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+                            new_inv.add(pos);
                         }
                         Ok(Value::Inventory(std::sync::Arc::new(new_inv)))
                     }
@@ -2687,14 +2621,7 @@ impl<'a> Executor<'a> {
                         Ok(Value::Amount(amt))
                     }
                     Value::Number(n) => {
-                        let adjusted = if is_credit_normal { -n } else { *n };
-                        Ok(Value::Number(adjusted))
-                    }
-                    // Mirror the lazy `POSSIGN`: an integer amount is treated as
-                    // a number and sign-adjusted.
-                    Value::Integer(i) => {
-                        let n = Decimal::from(*i);
-                        let adjusted = if is_credit_normal { -n } else { n };
+                        let adjusted = if is_credit_normal { -n } else { n.clone() };
                         Ok(Value::Number(adjusted))
                     }
                     // bean-query takes a position and an inventory too, and
@@ -2793,25 +2720,19 @@ impl<'a> Executor<'a> {
                         let mut result = Inventory::default();
                         for pos in inv.positions() {
                             if pos.units.currency == target_currency {
-                                result
-                                    .add(Position::simple(pos.units.clone()))
-                                    .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+                                result.add(Position::simple(pos.units.clone()));
                             } else if let Some(converted) = convert_amount(&pos.units) {
-                                result
-                                    .add(Position::simple(converted))
-                                    .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+                                result.add(Position::simple(converted));
                             } else {
                                 // No conversion available - keep original (Python beancount behavior)
-                                result
-                                    .add(Position::simple(pos.units.clone()))
-                                    .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+                                result.add(Position::simple(pos.units.clone()));
                             }
                         }
                         // If result has single currency matching target, return as Amount
                         // If result is empty, return zero in target currency (issue #586)
                         let positions: Vec<&Position> = result.positions().collect();
                         if positions.is_empty() {
-                            Ok(Value::Amount(Amount::new(Decimal::ZERO, &target_currency)))
+                            Ok(Value::Amount(Amount::new(Number::ZERO, &target_currency)))
                         } else if positions.len() == 1
                             && positions[0].units.currency == target_currency
                         {
@@ -2820,7 +2741,7 @@ impl<'a> Executor<'a> {
                             Ok(Value::Inventory(std::sync::Arc::new(result)))
                         }
                     }
-                    Value::Number(n) => Ok(Value::Amount(Amount::new(*n, &target_currency))),
+                    Value::Number(n) => Ok(Value::Amount(Amount::new(n.clone(), &target_currency))),
                     Value::String(s) => {
                         // String input is a rustledger extension (issue #1179),
                         // not present in Python beancount. Lets users write
@@ -2922,21 +2843,21 @@ impl<'a> Executor<'a> {
                 }
                 // Python slice semantics s[start:end] — see `py_slice` /
                 // `eval_substr`. arg3 is the END index, not a length.
-                match (&args[0], &args[1], args.get(2)) {
-                    (Value::String(s), Value::Integer(start), None) => Ok(Value::String(
-                        functions::string::py_slice(&s.chars().collect::<Vec<_>>(), *start, None),
-                    )),
-                    (Value::String(s), Value::Integer(start), Some(Value::Integer(end))) => {
-                        Ok(Value::String(functions::string::py_slice(
-                            &s.chars().collect::<Vec<_>>(),
-                            *start,
-                            Some(*end),
-                        )))
-                    }
-                    _ => Err(QueryError::Type(
-                        "SUBSTR expects (string, int, [int])".to_string(),
-                    )),
-                }
+                let bad =
+                    || QueryError::Type("SUBSTR expects a string and whole-number indexes".into());
+                let Value::String(s) = &args[0] else {
+                    return Err(bad());
+                };
+                let start = args[1].whole_i64().ok_or_else(bad)?;
+                let end = args
+                    .get(2)
+                    .map(|v| v.whole_i64().ok_or_else(bad))
+                    .transpose()?;
+                Ok(Value::String(functions::string::py_slice(
+                    &s.chars().collect::<Vec<_>>(),
+                    start,
+                    end,
+                )))
             }
             "STARTSWITH" => {
                 Self::require_args_count(name_upper, args, 2)?;
@@ -2963,7 +2884,9 @@ impl<'a> Executor<'a> {
             "ACCOUNT_DEPTH" => {
                 Self::require_args_count(name_upper, args, 1)?;
                 match &args[0] {
-                    Value::String(s) => Ok(Value::Integer(s.matches(':').count() as i64 + 1)),
+                    Value::String(s) => Ok(Value::Number(rustledger_core::Number::from(
+                        s.matches(':').count() + 1,
+                    ))),
                     _ => Err(QueryError::Type(
                         "ACCOUNT_DEPTH expects an account string".to_string(),
                     )),
@@ -3005,76 +2928,13 @@ impl<'a> Executor<'a> {
                 Self::require_args_count(name_upper, args, 1)?;
                 match &args[0] {
                     Value::Position(p) => {
-                        if let Some(cost) = &p.cost {
-                            // `units x per-unit`, normalized (#1963).
-                            //
-                            // This CANNOT call `rustledger_booking::posting_weight`
-                            // like the `weight` COLUMN does: that takes a
-                            // `Posting`, whose `CostSpec` still carries the
-                            // preserved total for `Total`/`PerUnitFromTotal`,
-                            // while a `Position`'s cost is already resolved to a
-                            // per-unit `Decimal`. The total is gone by the time
-                            // this function sees it, and `evaluate_function_on_values`
-                            // receives only `Value`s — no posting to recover it from.
-                            //
-                            // Recomputing therefore reintroduces exactly the
-                            // division-then-multiplication the canonical exists to
-                            // avoid (#1106/#1113). `3 HOOL {{100.00 USD}}` resolves
-                            // to a per-unit of 33.333..., and multiplying back gave
-                            // `100.00000000000000000000000000` where the column
-                            // gives `100.00` — the same value with 26 digits of
-                            // scale invented by the multiplication.
-                            //
-                            // The mitigation is deliberately narrow. Normalizing
-                            // unconditionally was tried first and is WORSE: it also
-                            // strips MEANINGFUL trailing zeros, turning the ordinary
-                            // `2 HOOL {5.25 USD}` weight from `10.50` into `10.5`
-                            // and regressing the common case to paper over the rare
-                            // one. So the strip applies only when the scale is
-                            // already past anything a cost is plausibly WRITTEN
-                            // with. That is a heuristic, not an invariant:
-                            // `rust_decimal` accepts literals out to 28 places, so
-                            // a user could author a 13-place cost and see its
-                            // weight normalized. No real currency is quoted that
-                            // finely, and the alternative — touching every weight —
-                            // is the regression described above.
-                            //
-                            // It does NOT recover the original scale: this yields
-                            // `100` where the column yields `100.00`. For
-                            // `WEIGHT(position)` that no longer matters — #1966
-                            // routes the position COLUMN to the canonical on the
-                            // lazy path, where the `Posting` is still in hand, so
-                            // it gets the column's exact `100.00`. This arm is
-                            // now reached only by arguments the canonical cannot
-                            // serve: an `Inventory` from `SUM(position)`, or a
-                            // `Position` built by an expression. Neither carries
-                            // a price, so the price rung of the weight ladder is
-                            // genuinely unavailable here and cost-or-units is the
-                            // best answer possible.
-                            //
-                            // `WEIGHT()` is a rustledger extension — beanquery has
-                            // no `weight(position)` function — so there is no
-                            // reference implementation to match here, only the
-                            // column to stay consistent with.
-                            Ok(Value::Amount(position_cost_total(&p.units, cost)?))
-                        } else {
-                            Ok(Value::Amount(p.units.clone()))
-                        }
+                        Ok(Value::Amount(rustledger_core::summary::cost_amount(p)))
                     }
                     Value::Amount(a) => Ok(Value::Amount(a.clone())),
-                    // An inventory carries no prices, so its weight is what
-                    // its lots cost: `at_cost`, which reads each lot's EXACT
-                    // total where the inventory keeps one (#2425), as
-                    // `COST()` does. Re-deriving `units × per-unit` here
-                    // multiplied a rounded per-unit cost back up: `3 HOOL
-                    // {{100.00 USD}}` weighed `99.99999999999999999999999999`
-                    // once the per-unit became beancount's 28-significant-digit
-                    // `33.33333333333333333333333333` (#2652), and only rounded
-                    // back to 100 by luck before.
-                    Value::Inventory(inv) => Ok(Value::Inventory(std::sync::Arc::new(
-                        inv.at_cost()
-                            .map_err(|e| QueryError::Evaluation(e.to_string()))?,
-                    ))),
+                    // An inventory carries no prices, so its weight is its cost.
+                    Value::Inventory(inv) => {
+                        Ok(Value::Inventory(std::sync::Arc::new(inv.at_cost())))
+                    }
                     Value::Null => Ok(Value::Null),
                     _ => Err(QueryError::Type(
                         "WEIGHT expects a position, amount, or inventory".to_string(),
@@ -3092,7 +2952,7 @@ impl<'a> Executor<'a> {
             "DATE_DIFF" => {
                 Self::require_args_count(name_upper, args, 2)?;
                 match (&args[0], &args[1]) {
-                    (Value::Date(d1), Value::Date(d2)) => Ok(Value::Integer(i64::from(
+                    (Value::Date(d1), Value::Date(d2)) => Ok(Value::Number(Number::from(
                         d1.since(*d2).unwrap_or_default().get_days(),
                     ))),
                     _ => Err(QueryError::Type("DATE_DIFF expects two dates".to_string())),
@@ -3122,11 +2982,7 @@ impl<'a> Executor<'a> {
             "GREPN" => {
                 Self::require_args_count(name_upper, args, 3)?;
                 let n = match &args[2] {
-                    Value::Integer(i) => Some(*i),
-                    Value::Number(n) => {
-                        use rust_decimal::prelude::ToPrimitive;
-                        n.to_i64()
-                    }
+                    Value::Number(n) if n.is_integer() => n.to_i64(),
                     _ => {
                         return Err(QueryError::Type(
                             "GREPN: third argument must be an integer".to_string(),
@@ -3188,11 +3044,7 @@ impl<'a> Executor<'a> {
             "SPLITCOMP" => {
                 Self::require_args_count(name_upper, args, 3)?;
                 let n = match &args[2] {
-                    Value::Integer(i) => (*i).max(0) as usize,
-                    Value::Number(n) => {
-                        use rust_decimal::prelude::ToPrimitive;
-                        n.to_usize().unwrap_or(0)
-                    }
+                    Value::Number(n) if n.is_integer() => n.to_usize(),
                     _ => {
                         return Err(QueryError::Type(
                             "SPLITCOMP: third argument must be an integer".to_string(),
@@ -3202,7 +3054,7 @@ impl<'a> Executor<'a> {
                 match (&args[0], &args[1]) {
                     (Value::String(s), Value::String(delim)) => {
                         let parts: Vec<&str> = s.split(delim.as_str()).collect();
-                        match parts.get(n) {
+                        match n.and_then(|idx| parts.get(idx)) {
                             Some(part) => Ok(Value::String((*part).to_string())),
                             None => Ok(Value::Null),
                         }
@@ -3415,9 +3267,9 @@ impl<'a> Executor<'a> {
         inv: &Inventory,
         f: impl Fn(&Position) -> Position,
     ) -> Result<Value, QueryError> {
-        Inventory::try_from_positions(inv.positions().filter(|p| !p.is_empty()).map(f))
-            .map(|result| Value::Inventory(std::sync::Arc::new(result)))
-            .map_err(|e| QueryError::Evaluation(e.to_string()))
+        Ok(Value::Inventory(Arc::new(Inventory::from_positions(
+            inv.positions().filter(|p| !p.is_empty()).map(f),
+        ))))
     }
 
     /// Convert a `Metadata` map to a `Value::Object` for table storage.
@@ -3576,8 +3428,7 @@ impl<'a> Executor<'a> {
                     Value::Amount(amount) => amount,
                     _ => pos.units.clone(),
                 };
-                out.add(rustledger_core::Position::simple(units))
-                    .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+                out.add(rustledger_core::Position::simple(units));
             }
             return Ok(Value::Inventory(std::sync::Arc::new(out)));
         }
@@ -3654,10 +3505,10 @@ impl<'a> Executor<'a> {
                 // are left out of the total. bean-query has no such form of
                 // `value`; `convert(inventory, currency)`, which keeps them as
                 // their units in both tools, is the one to compare (#3234).
-                let mut total = Decimal::ZERO;
+                let mut total = Number::ZERO;
                 for pos in inv.positions() {
                     if pos.units.currency == target_currency {
-                        total += pos.units.number;
+                        total += pos.units.number.clone();
                     } else if let Some(converted) = convert_one(&pos.units) {
                         total += converted.number;
                     }

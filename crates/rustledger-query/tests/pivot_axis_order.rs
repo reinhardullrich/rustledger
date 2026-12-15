@@ -54,7 +54,7 @@ fn run_on(ledger: &str, bql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
 fn row_keys(rows: &[Vec<Value>]) -> Vec<String> {
     rows.iter()
         .map(|r| match &r[0] {
-            Value::Integer(n) => n.to_string(),
+            Value::Number(n) => n.to_string(),
             Value::String(s) => s.clone(),
             other => panic!("unexpected key {other:?}"),
         })

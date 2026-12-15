@@ -11,6 +11,7 @@ resolver = "3"
 crate-type = ["cdylib"]
 
 [dependencies]
+rustledger-core = { path = "../../crates/rustledger-core", default-features = false }
 # Use the official types crate for compatibility
 rustledger-plugin-types = { path = "../../crates/rustledger-plugin-types" }
 # MessagePack for serialization (matching the host)

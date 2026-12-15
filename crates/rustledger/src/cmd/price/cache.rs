@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use serde::{Deserialize, Serialize};
 
 use super::PriceResponse;
@@ -180,7 +180,7 @@ impl PriceCache {
             }
         }
 
-        let price: Decimal = entry.price.parse().ok()?;
+        let price: Number = entry.price.parse().ok()?;
         let date = entry.date.parse::<NaiveDate>().ok()?;
 
         Some(PriceResponse {
@@ -317,7 +317,7 @@ mod tests {
         };
 
         let response = PriceResponse {
-            price: Decimal::new(15000, 2),
+            price: Number::new(15000, 2),
             currency: "USD".to_string(),
             date: rustledger_core::naive_date(2024, 1, 15).unwrap(),
             source: "yahoo".to_string(),
@@ -341,7 +341,7 @@ mod tests {
         };
 
         let response = PriceResponse {
-            price: Decimal::new(15000, 2), // 150.00
+            price: Number::new(15000, 2), // 150.00
             currency: "USD".to_string(),
             date: rustledger_core::naive_date(2024, 1, 15).unwrap(),
             source: "yahoo".to_string(),
@@ -370,7 +370,7 @@ mod tests {
         };
 
         let response = PriceResponse {
-            price: Decimal::new(15000, 2),
+            price: Number::new(15000, 2),
             currency: "USD".to_string(),
             date: rustledger_core::naive_date(2024, 1, 15).unwrap(),
             source: "yahoo".to_string(),
@@ -401,7 +401,7 @@ mod tests {
         let path = dir.path().join("price-cache.json");
 
         let response = PriceResponse {
-            price: Decimal::new(15000, 2),
+            price: Number::new(15000, 2),
             currency: "USD".to_string(),
             date: rustledger_core::naive_date(2024, 1, 15).unwrap(),
             source: "yahoo".to_string(),
@@ -446,7 +446,7 @@ mod tests {
         };
 
         let response = PriceResponse {
-            price: Decimal::new(15000, 2),
+            price: Number::new(15000, 2),
             currency: "USD".to_string(),
             date: rustledger_core::naive_date(2024, 1, 15).unwrap(),
             source: "yahoo".to_string(),
@@ -557,7 +557,7 @@ mod tests {
             readonly: false,
         };
         let response = PriceResponse {
-            price: Decimal::new(15000, 2),
+            price: Number::new(15000, 2),
             currency: "USD".to_string(),
             date: today,
             source: "coinbase".to_string(),
@@ -588,7 +588,7 @@ mod tests {
         cache.insert(
             "yahoo:AAPL:USD:latest",
             &PriceResponse {
-                price: Decimal::new(15000, 2),
+                price: Number::new(15000, 2),
                 currency: "USD".to_string(),
                 date: rustledger_core::naive_date(2024, 1, 15).unwrap(),
                 source: "yahoo".to_string(),
@@ -623,7 +623,7 @@ mod tests {
         cache.insert(
             "yahoo:AAPL:USD:latest",
             &PriceResponse {
-                price: Decimal::new(15000, 2),
+                price: Number::new(15000, 2),
                 currency: "USD".to_string(),
                 date: rustledger_core::naive_date(2024, 1, 15).unwrap(),
                 source: "yahoo".to_string(),
@@ -734,7 +734,7 @@ mod tests {
             cache.insert(
                 "yahoo:AAPL:USD:2024-01-15",
                 &PriceResponse {
-                    price: Decimal::new(15000, 2),
+                    price: Number::new(15000, 2),
                     currency: "USD".to_string(),
                     date: rustledger_core::naive_date(2024, 1, 15).unwrap(),
                     source: "yahoo".to_string(),

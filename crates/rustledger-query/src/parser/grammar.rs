@@ -13,7 +13,7 @@
 //! through [`Input::expr`] or [`Input::select`], which count it against
 //! [`MAX_RECURSION`].
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use std::str::FromStr;
 
 use super::input::{Input, PResult, Pattern, chars};
@@ -1152,7 +1152,7 @@ impl<'a> Input<'a> {
         date.map_err(|message| self.refuse(start, message))
     }
 
-    /// A number: `Literal::Integer` with no fractional part (and in `i64`
+    /// A number: `Literal::Number` with no fractional part (and in `i64`
     /// range), `Literal::Number` otherwise (#938).
     ///
     /// A dot may start or end a decimal, as in beanquery (#2830): `.5` is
@@ -1182,20 +1182,11 @@ impl<'a> Input<'a> {
             s.push('-');
         }
         s.push_str(int_part.unwrap_or("0"));
-        let literal = match frac_part {
-            None => s.parse::<i64>().map(Literal::Integer).or_else(|_| {
-                // Whole-number value out of i64 range: a decimal.
-                Decimal::from_str(&s).map(Literal::Number)
-            }),
-            Some(frac) => {
-                // `5.` is the decimal 5, as `Decimal('5.')` is.
-                if let Some(frac) = frac {
-                    s.push('.');
-                    s.push_str(frac);
-                }
-                Decimal::from_str(&s).map(Literal::Number)
-            }
-        };
+        if let Some(Some(frac)) = frac_part {
+            s.push('.');
+            s.push_str(frac);
+        }
+        let literal = Number::from_str(&s).map(Literal::Number);
         literal.map_err(|_| self.refuse(start, "invalid number"))
     }
 

@@ -18,7 +18,7 @@
 //! outright, so nothing can reach it carrying a pivot, and an untestable branch
 //! is worse than a documented gap.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, parse};
 

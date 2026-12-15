@@ -6,10 +6,10 @@
 //! weighs 500, not `3 × 166.66…67`.
 
 use rustledger_booking::BookingEngine;
-use rustledger_core::{Amount, BookingMethod, CostNumber, CostSpec, Decimal, Posting, Transaction};
+use rustledger_core::{Amount, BookingMethod, CostNumber, CostSpec, Number, Posting, Transaction};
 
-fn d(n: i64) -> Decimal {
-    Decimal::from(n)
+fn d(n: i64) -> Number {
+    Number::from(n)
 }
 
 fn date(day: u32) -> rustledger_core::NaiveDate {
@@ -64,17 +64,16 @@ fn sell(engine: &BookingEngine, units: i64) -> Vec<CostNumber> {
         .map(|p| {
             p.cost
                 .as_deref()
-                .and_then(|c| c.number)
+                .and_then(|c| c.number.clone())
                 .expect("a booked cost")
         })
         .collect()
 }
 
-const fn total_of(number: &CostNumber) -> Option<Decimal> {
-    match number {
-        CostNumber::PerUnitFromTotal(b) => Some(b.total),
-        _ => None,
-    }
+// Each of these lots holds three units. Both stored cost forms must
+// recover the original total without an approximation.
+fn total_of(number: &CostNumber) -> Number {
+    number.total_for(d(3))
 }
 
 #[test]
@@ -82,7 +81,7 @@ fn selling_a_whole_total_cost_lot_books_its_total() {
     let booked = sell(&engine(&[(3, 500)]), -3);
     assert_eq!(
         booked.iter().map(total_of).collect::<Vec<_>>(),
-        vec![Some(d(500))]
+        vec![d(500)]
     );
 }
 
@@ -91,7 +90,7 @@ fn covering_a_whole_short_total_cost_lot_books_its_total() {
     let booked = sell(&engine(&[(-3, 500)]), 3);
     assert_eq!(
         booked.iter().map(total_of).collect::<Vec<_>>(),
-        vec![Some(d(500))]
+        vec![d(500)]
     );
 }
 
@@ -101,7 +100,7 @@ fn covering_a_whole_short_total_cost_lot_books_its_total() {
 #[test]
 fn a_short_total_cost_lot_covered_in_parts_adds_up_to_its_total() {
     let mut engine = engine(&[(-3, 500)]);
-    let mut covered = Decimal::ZERO;
+    let mut covered = Number::ZERO;
     for units in [1, 2] {
         let mut cover = Posting::new("Assets:B", Amount::new(d(units), "X"));
         cover.cost = Some(Box::new(CostSpec {
@@ -113,8 +112,12 @@ fn a_short_total_cost_lot_covered_in_parts_adds_up_to_its_total() {
             .with_synthesized_posting(Posting::new("Assets:C", Amount::new(d(-1), "USD")));
         let booked = engine.book(&txn).expect("the cover books");
         let posting = &booked.transaction.postings[0];
-        let number = posting.cost.as_deref().and_then(|c| c.number).unwrap();
-        covered += rustledger_booking::cost_number_weight(d(units), &number).unwrap();
+        let number = posting
+            .cost
+            .as_deref()
+            .and_then(|c| c.number.clone())
+            .unwrap();
+        covered += rustledger_booking::cost_number_weight(d(units), &number);
         engine.apply(&booked.transaction).expect("and applies");
     }
     assert_eq!(covered, d(500));
@@ -127,7 +130,7 @@ fn a_negative_total_cost_lot_books_its_signed_total() {
     let booked = sell(&engine(&[(3, -500)]), -3);
     assert_eq!(
         booked.iter().map(total_of).collect::<Vec<_>>(),
-        vec![Some(d(-500))]
+        vec![d(-500)]
     );
 }
 
@@ -138,7 +141,7 @@ fn an_expanded_sale_books_each_lots_total() {
     let booked = sell(&engine(&[(3, 500), (3, 700)]), -6);
     assert_eq!(
         booked.iter().map(total_of).collect::<Vec<_>>(),
-        vec![Some(d(500)), Some(d(700))]
+        vec![d(500), d(700)]
     );
 }
 

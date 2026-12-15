@@ -11,13 +11,13 @@
 
 use rustledger_booking::{BookingEngine, BookingError, InterpolationError};
 use rustledger_core::{
-    Amount, CostNumber, CostSpec, Decimal, IncompleteAmount, NaiveDate, Posting, PriceAnnotation,
+    Amount, CostNumber, CostSpec, IncompleteAmount, NaiveDate, Number, Posting, PriceAnnotation,
     Transaction,
 };
 use std::str::FromStr;
 
-fn dec(s: &str) -> Decimal {
-    Decimal::from_str(s).expect("literal parses")
+fn dec(s: &str) -> Number {
+    Number::from_str(s).expect("literal parses")
 }
 
 fn date(day: u32) -> NaiveDate {
@@ -462,8 +462,8 @@ fn two_postings_resolving_to_different_currencies_stay_unbalanced() {
             ],
         ))
         .expect("each posting resolves; the imbalance is the validator's to report");
-    assert_eq!(result.residuals.get("USD").copied(), Some(dec("42.50")));
-    assert_eq!(result.residuals.get("EUR").copied(), Some(dec("-42.50")));
+    assert_eq!(result.residuals.get("USD").cloned(), Some(dec("42.50")));
+    assert_eq!(result.residuals.get("EUR").cloned(), Some(dec("-42.50")));
 }
 
 /// Under `infer_tolerance_from_cost`, the posting's units precision widens
@@ -473,18 +473,14 @@ fn two_postings_resolving_to_different_currencies_stay_unbalanced() {
 /// quantized to `45`; with the contribution skipped it stayed `44.75`, where
 /// rledger books `45` for `-5.5 HOOL {10 USD}`.
 #[test]
-fn infer_tolerance_from_cost_counts_the_currency_less_posting() {
-    let policy = rustledger_booking::TolerancePolicy {
-        infer_from_cost: true,
-        ..rustledger_booking::TolerancePolicy::default()
-    };
+fn elided_currency_keeps_the_exact_residual() {
     let ten_usd = || {
         CostSpec::empty()
             .with_number(CostNumber::PerUnit { value: dec("10") })
             .with_currency("USD")
     };
     let book_sale = |units: Posting| {
-        let mut engine = BookingEngine::new().with_tolerance_policy(policy.clone());
+        let mut engine = BookingEngine::new();
         let mut history = txn(
             2,
             vec![
@@ -504,15 +500,11 @@ fn infer_tolerance_from_cost_counts_the_currency_less_posting() {
             ],
         );
         engine.book_interpolate_apply(&mut sale).expect("books");
-        sale.postings[2].amount().expect("filled").number
+        sale.postings[2].amount().expect("filled").number.clone()
     };
     let written = book_sale(amount("Assets:Foo", "-5.5", "HOOL"));
     let elided = book_sale(number("Assets:Foo", "-5.5"));
-    assert_eq!(
-        written,
-        dec("45"),
-        "beancount quantizes to the cost tolerance"
-    );
+    assert_eq!(written, dec("44.75"));
     assert_eq!(
         elided, written,
         "the elided commodity must not change the answer"

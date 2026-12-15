@@ -1122,10 +1122,11 @@ fn by_group_json_escapes_control_chars_in_a_label() {
 }
 
 #[test]
-fn machine_reports_preserve_subcent_values_and_distinct_cost_currencies() {
+fn subcent_values_round_only_in_csv_and_basis_currencies_stay_distinct() {
     let bin = common::rledger_binary();
     let f = write_fixture(
-        r#"2020-01-01 open Assets:A
+        r#"option "display_precision" "EUR:0.01"
+2020-01-01 open Assets:A
 2020-01-01 open Assets:Cash
 2023-01-01 * "buy"
   Assets:A 0.001 ABC {10 EUR}
@@ -1152,7 +1153,7 @@ fn machine_reports_preserve_subcent_values_and_distinct_cost_currencies() {
             ],
         );
         if mode == "csv" {
-            assert!(out.contains(",0.01,0,0.001,"), "{out}");
+            assert!(out.contains(",0.01,0.00,0.00,-90.00,-90.00"), "{out}");
         } else {
             let value: serde_json::Value = serde_json::from_str(&out).unwrap();
             assert_eq!(value["current_value"], "0.001");
@@ -1160,8 +1161,7 @@ fn machine_reports_preserve_subcent_values_and_distinct_cost_currencies() {
         }
     }
     let f = write_fixture(
-        r#"option "tolerance_multiplier" "0"
-2020-01-01 open Assets:A "FIFO"
+        r#"2020-01-01 open Assets:A "FIFO"
 2020-01-01 open Assets:Cash
 2023-01-01 * "A"
   Assets:A 1 ABC {10 EUR}
@@ -1187,6 +1187,34 @@ fn machine_reports_preserve_subcent_values_and_distinct_cost_currencies() {
 }
 
 #[test]
+fn tiny_product_is_exact_in_holdings_and_queries() {
+    let bin = common::rledger_binary();
+    let file = write_fixture(
+        r#"2020-01-01 open Assets:A
+2020-01-01 open Assets:B
+2023-01-01 * "test"
+  Assets:A 0.000000000000000001 BTC @ 0.00000000001 EUR
+  Assets:B
+"#,
+    );
+    let path = file.path().to_str().unwrap();
+    let expected = "-0.00000000000000000000000000001";
+    for args in [
+        ["report", "-f", "json", path, "holdings"],
+        [
+            "query",
+            "-f",
+            "json",
+            path,
+            r#"SELECT number WHERE account = "Assets:B""#,
+        ],
+    ] {
+        let out = run(&bin, &args);
+        assert!(out.contains(expected), "{out}");
+    }
+}
+
+#[test]
 fn refuse_a_false_balance_before_query_or_report_output() {
     let bin = common::rledger_binary();
     for (postings, code) in [
@@ -1195,13 +1223,13 @@ fn refuse_a_false_balance_before_query_or_report_output() {
             "E3001",
         ),
         (
-            "  Assets:A 0.000000000000000001 BTC @ 0.00000000001 EUR\n  Assets:B",
-            "cannot be computed",
+            "  Assets:A 0.000000000000000001 BTC @ 0.00000000001 EUR\n  Assets:B 0 EUR",
+            "E3001",
         ),
         ("  Assets:A 100.00 EUR\n  Assets:B -99.99 EUR", "E3001"),
     ] {
         let f = write_fixture(&format!(
-            "option \"tolerance_multiplier\" \"0\"\n2020-01-01 open Assets:A\n2020-01-01 open Assets:B\n2020-01-01 open Assets:C\n2023-01-01 * \"test\"\n{postings}\n"
+            "2020-01-01 open Assets:A\n2020-01-01 open Assets:B\n2020-01-01 open Assets:C\n2023-01-01 * \"test\"\n{postings}\n"
         ));
         let path = f.path().to_str().unwrap();
         for args in [
@@ -1234,5 +1262,34 @@ fn refuse_a_false_balance_before_query_or_report_output() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn holdings_keep_opposite_open_lots() {
+    let file = write_fixture(
+        r#"2024-01-01 open Assets:Broker ABC "NONE"
+2024-01-01 open Assets:Cash EUR
+2024-01-02 * "long"
+  Assets:Broker 2 ABC {100 EUR}
+  Assets:Cash
+2024-01-03 * "short"
+  Assets:Broker -2 ABC {110 EUR}
+  Assets:Cash
+"#,
+    );
+    let path = file.path().to_str().unwrap();
+    let out = run(
+        &common::rledger_binary(),
+        &["report", "-f", "json", path, "holdings"],
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(rows.len(), 3);
+    for (units, basis) in [("2", "200"), ("-2", "-220")] {
+        assert!(
+            rows.iter()
+                .any(|r| r["currency"] == "ABC" && r["units"] == units && r["cost_basis"] == basis),
+            "{out}"
+        );
     }
 }

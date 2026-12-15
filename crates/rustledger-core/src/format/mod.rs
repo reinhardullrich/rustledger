@@ -133,7 +133,7 @@ pub fn format_directive_lines(directive: &Directive, config: &FormatConfig) -> V
 /// display concern).
 #[must_use]
 pub fn render_number(
-    number: rust_decimal::Decimal,
+    number: rustledger_core::Number,
     currency: &str,
     config: &FormatConfig,
 ) -> String {
@@ -193,7 +193,7 @@ mod tests {
         IncompleteAmount, MetaValue, Metadata, NaiveDate, Note, Open, Pad, Posting, Price,
         PriceAnnotation, Query, Transaction,
     };
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
         crate::naive_date(year, month, day).unwrap()
@@ -824,7 +824,10 @@ mod tests {
         for (values, want) in [
             // number, then negative number
             (
-                vec![MetaValue::Int(0), MetaValue::Int(-1)],
+                vec![
+                    MetaValue::Number((0).into()),
+                    MetaValue::Number((-1).into()),
+                ],
                 "2000-01-01 custom \"\" 0 (-1)\n",
             ),
             (
@@ -833,12 +836,15 @@ mod tests {
             ),
             // number, then negative amount (the property's minimal input)
             (
-                vec![MetaValue::Int(0), usd(dec!(-12345678.00000000000000000000))],
+                vec![
+                    MetaValue::Number((0).into()),
+                    usd(dec!(-12345678.00000000000000000000)),
+                ],
                 "2000-01-01 custom \"\" 0 (-12345678.00000000000000000000) USD\n",
             ),
             // amount, then negative number / amount: no parentheses needed
             (
-                vec![usd(dec!(1)), MetaValue::Int(-1)],
+                vec![usd(dec!(1)), MetaValue::Number((-1).into())],
                 "2000-01-01 custom \"\" 1 USD -1\n",
             ),
             (
@@ -847,16 +853,25 @@ mod tests {
             ),
             // a non-number value, then a negative number
             (
-                vec![MetaValue::Date(date(2000, 1, 1)), MetaValue::Int(-1)],
+                vec![
+                    MetaValue::Date(date(2000, 1, 1)),
+                    MetaValue::Number((-1).into()),
+                ],
                 "2000-01-01 custom \"\" 2000-01-01 -1\n",
             ),
             (
-                vec![MetaValue::String("x".into()), MetaValue::Int(-1)],
+                vec![
+                    MetaValue::String("x".into()),
+                    MetaValue::Number((-1).into()),
+                ],
                 "2000-01-01 custom \"\" \"x\" -1\n",
             ),
             // a leading negative number has nothing to merge with
             (
-                vec![MetaValue::Int(-1), MetaValue::Int(-2)],
+                vec![
+                    MetaValue::Number((-1).into()),
+                    MetaValue::Number((-2).into()),
+                ],
                 "2000-01-01 custom \"\" -1 (-2)\n",
             ),
         ] {
@@ -867,7 +882,11 @@ mod tests {
         }
         // `None` renders nothing in the formatter, so it does not separate
         // the two numbers either.
-        let c = custom(vec![MetaValue::Int(0), MetaValue::None, MetaValue::Int(-1)]);
+        let c = custom(vec![
+            MetaValue::Number((0).into()),
+            MetaValue::None,
+            MetaValue::Number((-1).into()),
+        ]);
         assert_eq!(
             format_custom(&c, &config),
             "2000-01-01 custom \"\" 0  (-1)\n"
@@ -935,7 +954,7 @@ mod tests {
         let bal = Balance {
             date: date(2024, 1, 1),
             account: "Assets:Bank".into(),
-            amount: Amount::new(dec!(1000.00), "USD"),
+            amount: Box::new(Amount::new(dec!(1000.00), "USD")),
             tolerance: Some(Box::new(dec!(0.01))),
             meta: Default::default(),
         };
@@ -1043,17 +1062,17 @@ mod tests {
         };
 
         assert_eq!(
-            render_number(rust_decimal_macros::dec!(1234.5), "USD", &config),
+            render_number(rustledger_core::dec!(1234.5), "USD", &config),
             "1234.50",
             "fixed precision pads; separators stay a display concern"
         );
         assert_eq!(
-            render_number(rust_decimal_macros::dec!(7), "JPY", &config),
+            render_number(rustledger_core::dec!(7), "JPY", &config),
             "7",
             "untracked currencies keep natural rendering"
         );
         assert_eq!(
-            render_number(rust_decimal_macros::dec!(100.50), "EUR", &config),
+            render_number(rustledger_core::dec!(100.50), "EUR", &config),
             "100.50",
             "untracked currencies stay byte-faithful — no trailing-zero \
              stripping, which would widen a balance assertion's implicit \
@@ -1061,7 +1080,7 @@ mod tests {
         );
         assert_eq!(
             render_number(
-                rust_decimal_macros::dec!(1234.5),
+                rustledger_core::dec!(1234.5),
                 "USD",
                 &FormatConfig::default()
             ),
@@ -1086,7 +1105,7 @@ mod tests {
         let bal = Balance::new(
             crate::naive_date(2024, 1, 15).unwrap(),
             "Assets:Bank",
-            Amount::new(rust_decimal_macros::dec!(1234.5), "USD"),
+            Amount::new(rustledger_core::dec!(1234.5), "USD"),
         );
         let out = format_directives(std::iter::once(&Directive::Balance(bal)), &config);
         assert_eq!(

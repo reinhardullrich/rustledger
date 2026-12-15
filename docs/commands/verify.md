@@ -17,9 +17,12 @@ period, and report what agrees and what does not. `verify` never writes:
 it adds no links and changes no file.
 
 A transaction that fails to balance (E3001) blocks verification and settlement.
+An arithmetic overflow also blocks both commands. If a balance assertion fails
+on the statement account or a sub-account during the period or on the closing
+assertion date, the statement cannot settle even if the closing amount agrees.
 A failed closing assertion stays available for diagnosis. Statement and feed
 amounts must fit the decimal type exactly. The opening and closing totals
-include sub-accounts and are checked against the statement tolerance. If a
+include sub-accounts and must match the statement exactly. If a
 required total cannot be represented, the statement cannot settle.
 
 ## Usage
@@ -224,13 +227,9 @@ For each statement, on its own account:
   the period always wins over one outside it, and an entry outside it that
   no line matches is not extra.
 - **Balance.** The ledger's balance at the end of the period, sub-accounts
-  included, must equal the statement's closing balance within the tolerance
-  `rledger check` gives the closing `balance` assertion: its explicit
-  `~ tolerance` if it has one, otherwise `tolerance_multiplier` × 2 units of
-  its last digit (0.01 for a 2-decimal amount by default). `verify` and
-  `check` therefore never disagree about a closing balance. A statement with
-  no lines must instead have its candidates move the opening balance to the
-  closing one, within the same tolerance.
+  included, must equal the statement's closing balance exactly. For a statement
+  without lines, the candidate amounts must move the opening balance to the
+  closing balance exactly.
 - **The file itself**: its period is the document's, its lines lie in the
   period and, per commodity, add up from the opening to the closing balance,
   and each commodity's closing `balance` assertion exists and agrees.
@@ -318,7 +317,7 @@ Liabilities:Card:Travel  DOES NOT VERIFY
     matched: 4
     missing:   2026-11-24     -312.40  SKYWAY AIRLINES (statement line 5)
     extra:     2026-11-14     -200.00  Grand Hotel  ledger.beancount:238
-    balance: statement -1054.67 USD, ledger -942.27 USD, difference 112.40 USD (tolerance 0.010)
+    balance: statement -1054.67 USD, ledger -942.27 USD, difference 112.40 USD
 
 0 of 1 statement(s) would settle; 1 account(s) do not verify.
 ```

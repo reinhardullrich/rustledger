@@ -14,7 +14,7 @@
 //!
 //! ```
 //! use rustledger_core::{Amount, Cost, Position, Inventory, BookingMethod};
-//! use rust_decimal_macros::dec;
+//! use rustledger_core::dec;
 //!
 //! // Create an inventory
 //! let mut inv = Inventory::new();
@@ -41,6 +41,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+extern crate self as rustledger_core;
 pub mod amount;
 pub mod builtin_plugins;
 pub mod calendar;
@@ -57,6 +58,8 @@ pub mod intern;
 pub mod inventory;
 pub mod meta_json;
 pub mod metadata;
+pub mod number;
+pub use number::{Number, NumberError};
 pub mod ordered_balance;
 pub mod position;
 pub mod py_regex;
@@ -77,14 +80,7 @@ pub use calendar::{CalendarPeriod, quarter_index0};
 pub use cost::{
     BookedCost, BookedCostInvariantError, Cost, CostNumber, CostSpec, matches_stated_total,
 };
-pub use decimal::{
-    add_python_scale, checked_add_exact, checked_add_exact_python_scale, checked_add_python_scale,
-    checked_div_python_scale, checked_exact_sum_python_scale, checked_mul_exact,
-    checked_mul_python_scale, checked_sub_exact, checked_sub_python_scale, decimal_from_big_exact,
-    decimal_from_big_python_scale, fills_decimal, half_unit_in_last_place, negate_python,
-    py_compound_per_unit, py_div, round_dp_python, sub_python_scale, to_bigdecimal,
-    with_ideal_scale, written_allowance,
-};
+pub use decimal::{round_dp_python, with_ideal_scale};
 pub use directive::{
     AUTOMATIC_META, Balance, BookingDecision, Close, CommentList, Commodity, Custom, Directive,
     DirectivePriority, Document, Event, MetaMap, MetaValue, Metadata, Note, Open, Pad, Posting,
@@ -113,9 +109,8 @@ pub use implicit_prices::{extract_per_unit_price, per_unit_price};
 pub use intern::{InternedStr, StringInterner};
 pub use inventory::{
     AccountedBookingError, AverageClaimMiss, BookingError, BookingMethod, BookingResult, Inventory,
-    MergeSpecMismatch, OverflowError, ReductionScope, average_claim_mismatch,
-    for_each_strict_subaccount, python_inventory_str, python_position_str,
-    sum_account_and_subaccounts,
+    MergeSpecMismatch, ReductionScope, average_claim_mismatch, for_each_strict_subaccount,
+    python_inventory_str, python_position_str, sum_account_and_subaccounts,
 };
 pub use meta_json::{json_to_meta_value, meta_value_to_json, meta_value_type_tag};
 pub use metadata::MetadataBuilder;
@@ -130,7 +125,6 @@ pub use visit::{visit_accounts, visit_currencies};
 // Re-export commonly used external types
 /// Calendar date without timezone. Alias for `jiff::civil::Date`.
 pub type NaiveDate = jiff::civil::Date;
-pub use rust_decimal::Decimal;
 
 /// Construct a [`NaiveDate`] from `(year, month, day)` with i32/u32 arguments.
 ///
@@ -146,4 +140,4 @@ pub fn naive_date(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
 
 // Re-export rkyv wrappers when feature is enabled
 #[cfg(feature = "rkyv")]
-pub use intern::{AsDecimal, AsInternedStr, AsNaiveDate};
+pub use intern::{AsInternedStr, AsNaiveDate, AsNumber};

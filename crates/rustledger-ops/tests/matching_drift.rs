@@ -7,7 +7,7 @@
 //! copy of the rule.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, MetaValue, NaiveDate, Posting, Transaction};
 use rustledger_ops::dedup::{FuzzyDedupConfig, find_import_duplicates};
 use rustledger_ops::matching::date_amount_match;
@@ -33,7 +33,7 @@ fn txn((day, transacted, cents): Side) -> Transaction {
     let mut t = Transaction::new(date(day), "SAME TEXT")
         .with_synthesized_posting(Posting::new(
             CARD,
-            Amount::new(Decimal::new(cents, 2), "USD"),
+            Amount::new(Number::new(cents, 2), "USD"),
         ))
         .with_synthesized_posting(Posting::auto("Expenses:Unknown"));
     if let Some(d) = transacted {
@@ -63,8 +63,8 @@ fn extract_pairs(new: Side, old: Side, tolerance: u32) -> bool {
 /// Whether `verify` pairs the statement line with the entry.
 fn verify_pairs(line: Side, entry: Side, tolerance: u32) -> bool {
     let m = match_lines_dated(
-        &[(dates(line), Decimal::new(line.2, 2))],
-        &[(dates(entry), Decimal::new(entry.2, 2))],
+        &[(dates(line), Number::new(line.2, 2))],
+        &[(dates(entry), Number::new(entry.2, 2))],
         tolerance,
     );
     !m.matched.is_empty()
@@ -88,9 +88,9 @@ proptest! {
         tolerance in 1u32..6,
     ) {
         let canonical = date_amount_match(
-            Decimal::new(a.2, 2),
+            Number::new(a.2, 2),
             &dates(a),
-            Decimal::new(b.2, 2),
+            Number::new(b.2, 2),
             &dates(b),
             tolerance,
         )

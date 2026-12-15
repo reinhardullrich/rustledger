@@ -180,7 +180,7 @@ let ledger = load(Path::new("ledger.beancount"), &LoadOptions::default())?;
 // Pads become the transactions they stand for, as `rledger query` sees them.
 let directives = merge_with_padding_spanned(
     &ledger.directives,
-    ledger.options.inferred_tolerance_multiplier,
+    ledger.options.padding(),
 );
 
 let query = parse_query("SELECT account, sum(position) GROUP BY account")?;
@@ -311,9 +311,14 @@ ledger.free();
 > FFI was removed in Phase 5
 > ([#1419](https://github.com/rustledger/rustledger/issues/1419)).)
 
-Instead of a hand-rolled JSON-RPC wire shape, this surface exposes a generated
+Regenerate host bindings for version 6. Both `budget-row.used` and
+`budget-total.used` carry optional exact strings. A usage of `(1 / 3)` means
+one third of the budget. Parse numeric strings as decimals or parenthesized
+fractions. Only the annualized return estimates use floating point.
+
+This surface exposes a generated
 **WIT contract** (`crates/rustledger-ffi-component/wit/world.wit`, versioned
-package `rustledger:ledger@5.x`; the `package` line of `world.wit` gives the exact
+package `rustledger:ledger@6.x`; the `package` line of `world.wit` gives the exact
 version). The same operations — `load` / `validate` /
 `query` / `batch` (+ `-file` variants), entry `create` / `filter` / `clamp`,
 `util`, and `format` — are strongly-typed component functions with no JSON

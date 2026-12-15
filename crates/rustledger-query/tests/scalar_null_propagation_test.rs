@@ -6,7 +6,7 @@
 //! for cost-less groups; `only()` was fixed in v0.20.0, and this locks the
 //! rest of the scalar surface.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 

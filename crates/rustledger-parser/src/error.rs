@@ -263,14 +263,10 @@ pub enum EntryCheck {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum NumberError {
-    /// An arithmetic expression with no value: a division by zero, an
-    /// overflow, an inexact quotient below `1e-28`. In an amount, a
-    /// malformed expression is worded and marked the same way.
+    /// A malformed expression or division by zero.
     UnevaluableExpression,
-    /// A number with more significant digits than rledger's decimal type
-    /// holds (about 28). beancount's decimals are arbitrary precision, so it
-    /// reads the number.
-    BeyondPrecision,
+    /// A numeric token that could not be decoded.
+    InvalidLiteral,
 }
 
 /// The start of the parse error for a cost and price in different currencies.

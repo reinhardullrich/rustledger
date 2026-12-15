@@ -30,9 +30,8 @@
 //! they moved money, which is what a personal investor evaluating their own
 //! performance wants (money-weighted, a.k.a. XIRR).
 
-use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 
 mod extract;
 pub use extract::{
@@ -44,18 +43,18 @@ pub use extract::{
 ///
 /// See the [crate] docs for the sign convention (investor outlay negative,
 /// proceeds positive).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CashFlow {
     /// The date the flow occurred.
     pub date: NaiveDate,
     /// The signed amount, in the report's single reporting currency.
-    pub amount: Decimal,
+    pub amount: Number,
 }
 
 impl CashFlow {
     /// Construct a cash flow.
     #[must_use]
-    pub const fn new(date: NaiveDate, amount: Decimal) -> Self {
+    pub const fn new(date: NaiveDate, amount: Number) -> Self {
         Self { date, amount }
     }
 }
@@ -141,24 +140,38 @@ pub fn xirr(flows: &[CashFlow]) -> Option<f64> {
     // nor its convergence threshold. Net exactly before conversion to f64.
     let mut net = std::collections::BTreeMap::new();
     for f in flows {
-        let entry = net
-            .entry(f.date)
-            .or_insert_with(|| rustledger_core::to_bigdecimal(Decimal::ZERO));
-        *entry += rustledger_core::to_bigdecimal(f.amount);
+        let entry = net.entry(f.date).or_insert(Number::ZERO);
+        *entry += &f.amount;
     }
-    net.retain(|_, amount| *amount != 0);
+    net.retain(|_, amount| !amount.is_zero());
     let origin = *net.keys().next()?;
+    // With only two dates the growth factor is known exactly. Converting
+    // both legs first can make a tiny gain and a tiny loss indistinguishable.
+    if net.len() == 2 {
+        let (_, start) = net.first_key_value()?;
+        let (end_date, end) = net.last_key_value()?;
+        let factor = -end / start;
+        let days = end_date.since(origin).ok()?.get_days();
+        return annualized_rate(&factor, days).filter(|r| *r >= RATE_LOWER_BOUND);
+    }
+    // Scaling every term equally preserves the roots. Normalize exactly
+    // before entering the numerical solver, even for very large books.
+    let magnitude = net.values().map(Number::abs).max()?;
     let series = net
         .into_iter()
         .map(|(date, amount)| {
             let days = date.since(origin).ok()?.get_days();
-            Some((f64::from(days) / DAYS_PER_YEAR, amount.to_f64()?))
+            let scaled = (amount / &magnitude).to_f64()?;
+            if scaled == 0.0 {
+                return None;
+            }
+            Some((f64::from(days) / DAYS_PER_YEAR, scaled))
         })
         .collect::<Option<Vec<_>>>()?;
     if !series.iter().any(|&(_, a)| a > 0.0) || !series.iter().any(|&(_, a)| a < 0.0) {
         return None;
     }
-    // A nonzero Decimal is far above f64 underflow, even at scale 28.
+
     let gross: f64 = series.iter().map(|&(_, a)| a.abs()).sum();
     let tol = gross * NPV_REL_TOLERANCE;
 
@@ -172,6 +185,29 @@ pub fn xirr(flows: &[CashFlow]) -> Option<f64> {
     // correct), and an NPV re-check would wrongly reject it.
     let candidate = newton(&series, tol).or_else(|| brent(&series, tol))?;
     candidate.is_finite().then_some(candidate)
+}
+
+/// Convert the exact holding-period result only for the final annualized
+/// estimate. A one-year window needs no logarithm or numerical solver.
+fn annualized_rate(factor: &Number, days: i32) -> Option<f64> {
+    if days <= 0 || factor <= &Number::ZERO {
+        return None;
+    }
+    let change = factor - &Number::ONE;
+    let rate = change.to_f64()?;
+    if rate == 0.0 && !change.is_zero() {
+        return None;
+    }
+    if days == 365 {
+        return Some(rate);
+    }
+    let years = f64::from(days) / DAYS_PER_YEAR;
+    if rate > -0.5 {
+        finite((rate.ln_1p() / years).exp_m1())
+    } else {
+        let growth = factor.to_f64().filter(|x| *x > 0.0)?;
+        finite(growth.powf(1.0 / years) - 1.0)
+    }
 }
 
 /// Net present value of the series at `rate`.
@@ -374,7 +410,7 @@ fn opposite_signs(a: f64, b: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::naive_date;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -385,12 +421,12 @@ mod tests {
     fn xirr_is_invariant_under_scaling_and_same_day_washes() {
         let a = d(2023, 1, 1);
         let b = d(2024, 1, 1);
-        for unit in [Decimal::ONE, Decimal::new(1, 14), Decimal::new(1, 28)] {
+        for unit in [Number::ONE, Number::new(1, 14), Number::new(1, 28)] {
             let flows = [
-                CashFlow::new(a, -unit),
-                CashFlow::new(a, Decimal::MAX),
-                CashFlow::new(a, -Decimal::MAX),
-                CashFlow::new(b, unit + unit),
+                CashFlow::new(a, -unit.clone()),
+                CashFlow::new(a, Number::MAX),
+                CashFlow::new(a, -Number::MAX),
+                CashFlow::new(b, unit.clone() + unit),
             ];
             assert!(approx(xirr(&flows).expect("unique rate"), 1.0, 1e-7));
         }
@@ -411,6 +447,18 @@ mod tests {
             })
             .collect();
         npv(&series, rate)
+    }
+
+    #[test]
+    fn one_year_tiny_changes_retain_their_sign_and_value() {
+        let basis = dec!(100000000000000000000);
+        for (delta, expected) in [(-1, -1e-20), (0, 0.0), (1, 1e-20)] {
+            let flows = [
+                CashFlow::new(d(2024, 1, 1), -basis.clone()),
+                CashFlow::new(d(2024, 12, 31), &basis + &Number::from(delta)),
+            ];
+            assert_eq!(xirr(&flows), Some(expected));
+        }
     }
 
     #[test]

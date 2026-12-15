@@ -8,8 +8,8 @@
 //! - spec/tla/PriceDB.tla
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
+use rustledger_core::Number;
+use rustledger_core::dec;
 use rustledger_core::{
     Amount, Directive, NaiveDate, Posting, Price as PriceDirective, Transaction,
 };
@@ -30,8 +30,8 @@ fn currency_strategy() -> impl Strategy<Value = &'static str> {
     prop::sample::select(vec!["USD", "EUR", "GBP", "JPY", "CAD"])
 }
 
-fn price_strategy() -> impl Strategy<Value = Decimal> {
-    (1i64..1000).prop_map(|n| Decimal::new(n, 2)) // 0.01 to 9.99
+fn price_strategy() -> impl Strategy<Value = Number> {
+    (1i64..1000).prop_map(|n| Number::new(n, 2)) // 0.01 to 9.99
 }
 
 fn amount_strategy(max: i64) -> impl Strategy<Value = i64> {
@@ -61,8 +61,8 @@ proptest! {
         let price = db.get_price(currency, currency, date);
 
         prop_assert_eq!(
-            price,
-            Some(Decimal::ONE),
+            price.clone(),
+            Some(Number::ONE),
             "Price of {} in {} should be 1.0, got {:?}",
             currency, currency, price
         );
@@ -97,7 +97,7 @@ proptest! {
         let result = db.get_price(currency, currency, date);
         prop_assert_eq!(
             result,
-            Some(Decimal::ONE),
+            Some(Number::ONE),
             "Self-price lookup should still return 1.0"
         );
     }
@@ -115,28 +115,28 @@ proptest! {
         date in date_strategy(),
     ) {
         prop_assume!(base != quote);
-        prop_assume!(price_val != Decimal::ZERO);
+        prop_assume!(price_val != Number::ZERO);
 
         let mut db = PriceDatabase::new();
 
         db.add_price(&PriceDirective {
             date,
             currency: base.into(),
-            amount: Amount::new(price_val, quote),
+            amount: Amount::new(price_val.clone(), quote),
             meta: Default::default(),
         });
         db.sort_prices();
 
         // Direct lookup
         let direct = db.get_price(base, quote, date);
-        prop_assert_eq!(direct, Some(price_val));
+        prop_assert_eq!(direct, Some(price_val.clone()));
 
         // Inverse lookup should be reciprocal
         let inverse = db.get_price(quote, base, date);
         if let Some(inv) = inverse {
             // 1/price should equal inverse (within precision)
-            let expected = Decimal::ONE / price_val;
-            let diff = (inv - expected).abs();
+            let expected = Number::ONE / price_val;
+            let diff = (inv.clone() - expected.clone()).abs();
             prop_assert!(
                 diff < dec!(0.0001),
                 "Inverse should be reciprocal: {} != {}",
@@ -180,7 +180,7 @@ proptest! {
 
         if let Some(price) = chained {
             let expected = dec!(150) * dec!(0.92); // 138.00
-            let diff = (price - expected).abs();
+            let diff = (price.clone() - expected.clone()).abs();
             prop_assert!(
                 diff < dec!(0.01),
                 "Chained price should be product: {} != {}",
@@ -213,8 +213,8 @@ proptest! {
             directives.push(Directive::Transaction(
                 Transaction::new(date, format!("Txn {i}"))
                     .with_flag('*')
-                    .with_synthesized_posting(Posting::new(account, Amount::new(Decimal::from(amount), "USD")))
-                    .with_synthesized_posting(Posting::new("Equity:Opening", Amount::new(Decimal::from(-amount), "USD")))
+                    .with_synthesized_posting(Posting::new(account, Amount::new(Number::from(amount), "USD")))
+                    .with_synthesized_posting(Posting::new("Equity:Opening", Amount::new(Number::from(-amount), "USD")))
             ));
         }
 
@@ -267,7 +267,7 @@ proptest! {
 
         prop_assert_eq!(
             result.rows[0][0].clone(),
-            rustledger_query::Value::Integer(expected_count),
+            rustledger_query::Value::Number(expected_count.into()),
             "COUNT should be accurate"
         );
     }
@@ -289,8 +289,8 @@ proptest! {
                 Directive::Transaction(
                     Transaction::new(date, format!("Txn {i}"))
                         .with_flag('*')
-                        .with_synthesized_posting(Posting::new("Expenses:Food", Amount::new(Decimal::from(amount), "USD")))
-                        .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(Decimal::from(-amount), "USD")))
+                        .with_synthesized_posting(Posting::new("Expenses:Food", Amount::new(Number::from(amount), "USD")))
+                        .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(Number::from(-amount), "USD")))
                 )
             })
             .collect();
@@ -306,8 +306,8 @@ proptest! {
 
         if let rustledger_query::Value::Number(sum) = &result.rows[0][0] {
             prop_assert_eq!(
-                *sum,
-                Decimal::from(expected_sum),
+                sum.clone(),
+                Number::from(expected_sum),
                 "SUM should be accurate: expected {}, got {}",
                 expected_sum, sum
             );
@@ -484,8 +484,8 @@ proptest! {
             Directive::Transaction(
                 Transaction::new(date, "Test")
                     .with_flag('*')
-                    .with_synthesized_posting(Posting::new("Expenses:Food", Amount::new(Decimal::from(amount), "USD")))
-                    .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(Decimal::from(-amount), "USD")))
+                    .with_synthesized_posting(Posting::new("Expenses:Food", Amount::new(Number::from(amount), "USD")))
+                    .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(Number::from(-amount), "USD")))
             ),
         ];
 

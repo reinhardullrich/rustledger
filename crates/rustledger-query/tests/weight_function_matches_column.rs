@@ -20,7 +20,7 @@ use rustledger_query::{Executor, parse};
 
 /// Render a result value the way a reader of the query sees it.
 ///
-/// `Amount`'s `Display` is `{number} {currency}` straight off `Decimal`, so it
+/// `Amount`'s `Display` is `{number} {currency}` straight off `Number`, so it
 /// PRESERVES scale — `100.00` stays `100.00`. That matters: this file exists to
 /// compare scale, and rendering through `DisplayContext` (as the CSV writer
 /// does) would round both sides to the same thing and make every assertion

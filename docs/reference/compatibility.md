@@ -2,6 +2,12 @@
 
 This document describes the compatibility between rustledger and Python beancount, based on testing 1,278 real-world beancount files from multiple sources (the nightly compatibility run of 2026-12-03; its latest results are on the `compatibility` branch).
 
+## Local arithmetic contract
+
+The historical parity figures below predate the local change to exact numbers.
+For the local fork, see [Exact ledger arithmetic](#p10-numbers-beyond-28-digits).
+Python parity is no longer a target for precision, automatic gains or output syntax.
+
 ## Summary
 
 | Metric | Value |
@@ -71,7 +77,7 @@ listed here. Each has an open issue: #3234 (harness masks).
 | P-7 | Cost merging `{*}` | F | `Cost merging is not supported yet` | supported | #2802, P8, §20 | `test_parse_accepts_cost_merging_unlike_beancount` | yes |
 | P-8 | Division by zero in an expression | F | the C parser crashes (exit 139) | `invalid arithmetic expression` | #2814, P9 | `tests/invalid_value_dates.rs` | yes |
 | P-9 | An expression that overflows (`kk: 79228162514264337593543950335 * 10`) | N | evaluates it | `invalid arithmetic expression` | #2814, P9 | `test_meta_value_reports_an_overflowing_expression` | yes |
-| P-10 | A number that cannot be represented exactly (`0.00000000000000000000000000000001 USD`) | N | accepted, digits kept | `invalid number in amount`, value not loaded | #3158, #3229, P10 | `test_parse_reports_a_number_beyond_precision_in_every_context` | yes |
+| P-10 | Wide amounts and tiny products | F | Decimal context applies to arithmetic | Exact finite decimal or reduced fraction | P10 | `number_beyond_precision.rs` | test |
 | P-11 | A BOM where an account starts | F | `Invalid account name` at load | one `P0026` per line | #3065, P11 | `test_bom_in_account_is_one_error_per_line` | yes |
 | P-12 | A metadata key repeated with the same short value | F | silent for some value kinds | every repeat reported | #2897, P12 | `test_parse_reports_a_repeat_with_an_identical_value_unlike_python` | yes |
 | P-13 | A capital letter as the last byte, no final newline | N | `Invalid token` | accepted in an otherwise clean file | #2802, P13 | `test_parse_reports_a_one_letter_currency_before_cr_but_not_at_eof` | yes |
@@ -93,7 +99,7 @@ listed here. Each has an open issue: #3234 (harness masks).
 | ID | Difference | Bucket | beancount 3.2.3 | rustledger | Refs | Pinned by | Run |
 |---|---|---|---|---|---|---|---|
 | B-1 | An `@@` total that does not divide evenly | F | `does not balance (-1E-25 USD)` | balances, weighed at the written total | #2831, §18 | `total_price_face_value_test.rs` | yes |
-| B-2 | A lot bought at a total or compound cost, sold whole | F | per-unit cost rounded to 28 digits; gain `3527.25` | exact total; gain `3527.24` | #2831, §18 | `exact_lot_total_test.rs` | yes |
+| B-2 | A lot bought at a total or compound cost, sold whole | F | per-unit cost rounded to 28 digits; gain `3527.25` | exact gain `3527.245` | #2831, §18 | `exact_lot_total_test.rs` | yes |
 | B-3 | A total cost spread over very many units (`30000000000 GGG` at a total of `1 USD`) | F | `does not balance (-1E-28 USD)` | balances exactly | #2689 | `the_integer_form_balances_exactly_and_books` | yes |
 | B-4 | An interpolated per-unit price that is inexact (`3 X @ USD` against `-10 USD`) | F | its own price leaves `-1E-27 USD` | balances (29 digits) | interpolate.rs | `per_unit_numbers_derived_from_totals_are_beancounts` | yes |
 | B-5 | A compound cost `{# 9.95 USD}` that disagrees with the other postings | F | solves the cost from the residual, ignoring the written number | weighs it as written, `E3001` | #1943 | `compound_cost_uses_the_written_numbers` | yes |
@@ -110,7 +116,7 @@ listed here. Each has an open issue: #3234 (harness masks).
 | B-16 | Posting order in a multi-currency transaction | O | regrouped by currency | as written | §22 | semantic differential | yes |
 | B-17 | `option "use_total_cost_lot_matching"` (opt-in, off by default) | F | `Invalid option` | a total-only reduction names its lot at the total's precision | beancount#1055, #3008, #3159, #3183 | `total_cost_lot_matching_option_test.rs` | yes |
 | B-18 | Pad running totals past 28 digits | F | pads the rounded-away difference | exact, pads nothing | pad.rs | `test_plan_pads_keeps_an_overflowed_total_exact` | test |
-| B-19 | Pro-rated shares in `report capgains` exports | F | 28 digits, exponent form (`6.0E+2`) | 29 digits, `600` | #2349 | `prorate.rs` | test |
+| B-19 | Pro-rated shares in `report capgains` exports | F | 28 digits, exponent form (`6.0E+2`) | exact fraction or finite decimal, `600` | #2349 | `prorate.rs` | test |
 
 ### Validation and Loading
 
@@ -168,7 +174,7 @@ listed here. Each has an open issue: #3234 (harness masks).
 | R-2 | Budget children matched by account component (Fava: raw prefix) | F | Fava counts `Expenses:FoodCourt` under `Expenses:Food` | it does not | report_cmd/budget.rs | `a_name_prefix_is_not_a_subaccount` | test |
 | R-3 | Budget quarters | F | Fava puts April, July and October in the previous quarter (fava#2318) | quarters start Jan, Apr, Jul, Oct 1 | calendar.rs | `quarters_anchor_to_jan_apr_jul_oct` | test |
 | R-4 | Returns on a falling price | F | beangrow fails (`complex rate of return`) | a real negative rate | beangrow#4, beangrow#16 | `messy_returns_test.rs` | test |
-| R-5 | `rledger price`: an inverse quote | F | bean-price: 7 digits (`ecbrates`), any pair inverted, zero aborts | 28 digits, other pairs refused, zero tries the next source | #2731 | `price/mod.rs` tests | test |
+| R-5 | `rledger price`: an inverse quote | F | bean-price: 7 digits (`ecbrates`), any pair inverted, zero aborts | exact reciprocal, other pairs refused, zero tries the next source | #2731 | `price/mod.rs` tests | test |
 | R-6 | `rledger report register`: a running total whose sum needs more than 28 digits | F | bean-query's running `balance` sums in 28 digits: three `2.6666666666666666666666666667 USD` shares against `-8.00 USD` round to an empty cell (duxbury2015) | summed exactly, shown at the display precision: `0.00 USD` | #3237 | `a_two_place_ledger_shows_thirds_and_residues_at_two_places` | yes |
 
 ### Plugins
@@ -851,11 +857,8 @@ tolerance (`1000.00 USD`) both accept it.
 
 This is deliberate: the residual comes only from rounding the division, and
 refusing a transaction balanced to the cent would be wrong. A total that is
-really off (`-999.99 USD` here) is still refused. The BQL `weight` column
-is not the written total: it is the units times the booked per-unit price,
-`999.9999999999999999999999999 USD` here, as in beancount (#2031, closed as
-won't-fix). Pinned by
-`crates/rustledger-loader/tests/total_price_face_value_test.rs` (issue #2831).
+really off (`-999.99 USD` here) is still refused. The BQL `weight` column multiplies the exact per-unit price by the units.
+It therefore returns the written total of `1000 USD`.
 
 The same holds for a lot bought at a total or compound cost
 (<span v-pre>`{{1525.49 USD}}`</span>, `{286.04 # 2.75 USD}`) and later sold whole: rustledger
@@ -864,18 +867,11 @@ weighs the sale at the lot's exact total, beancount at its per-unit cost
 checked exactly.
 Two consequences:
 
-- A sale balanced to the edge of its tolerance balances in both. Its exact
-  residual is compared, never one inflated by the rounded per-unit cost (a
-  whole sale of `19.25 VTI {94.94 # 3.83 USD}` beside another lot, residual
-  exactly `-0.005` against a tolerance of `0.005`, was reported unbalanced
-  here).
+- A residual of `-0.005 USD` fails exact validation. Only an explicit posting can account for a statement difference.
 - An elided gain that falls exactly on a half-cent can differ by one cent.
   `17.125 ACME {286.04 # 2.75 USD}` sold whole at `80.23` against `1373.94`
-  cash leaves exactly `3527.245`, which rounds half-even to `3527.24 USD`
-  here; beancount's rounded per-unit cost makes it
-  `3527.245000000000000000000001`, which it books as `3527.25 USD`. Only a
-  gain the rounding residue pushes across a half-cent differs, and the
-  semantic differential counts such a ledger as this deviation.
+  cash leaves exactly `3527.245 USD`. The gain stays at that value. A
+  two-place display shows `3527.24 USD` with half-even rounding.
 
 Pinned by `crates/rustledger-loader/tests/exact_lot_total_test.rs`.
 
@@ -1094,34 +1090,35 @@ An arithmetic expression that divides by zero or overflows is reported where
 it is (`invalid arithmetic expression`). beancount's C parser crashes on some
 of these and, on a division by zero, replaces the next token with a lexer
 error, so its errors there depend on what follows. This is a beancount bug
-rledger does not copy (Python compatibility policy: fixable locally). An
-expression holding a number beyond 28 digits is reported at that number, as
-P10 below. Overlay `divide-by-zero`. The parity harness compares this error,
-and P10's, only on a line beancount reports (`keep_rledger_errors`, by the
-error's `number_error`).
+rledger does not copy (Python compatibility policy: fixable locally). Division by zero remains an error.
 
-### P10. Numbers Beyond 28 Digits
+### P10. Numbers beyond 28 digits
 
-A number whose integer part needs more significant digits than rledger's
-decimal type holds (about 28) is an error (`invalid number in amount (likely
-exceeds 28-digit Decimal precision)`), where beancount's arbitrary-precision
-decimals accept it. It is reported at the number wherever the number stands:
-an amount, an `@` or `@@` price, a cost spec, a `price` or `balance` directive
-and its tolerance, a metadata, `custom` or `pushmeta` value (the message names
-the place: `in cost`, `in metadata value`, ...), alone or in an expression. Its
-value is not loaded: a cost with such a number is unknown, a `price` or
-`balance` directive whose amount holds it is dropped, a balance keeps no
-tolerance, a metadata value has none (its key still counts: a repeat of it is
-reported, as in beancount). On a line beancount reports an error
-on, or skips while recovering from one, its verdict on the line stands
-instead. See "Decimal Precision" in the project's `AGENTS.md`. Overlay
-`decimal-precision`.
+All monetary values use `rustledger_core::Number`. Replace imports of
+`rustledger_core::Decimal` with `rustledger_core::Number`. Only `Number`
+selects and accesses its private storage. The compact decimal has a 96-bit coefficient
+and up to 28 decimal places. Wider finite decimals use `BigDecimal`. A quotient
+that repeats uses a reduced `BigRational`. Multiplying `(100 / 3)` by three
+returns an ordinary `100`. Written decimal places survive compaction, including
+trailing zeros. They affect inferred currency display precision. Equality,
+ordering and grouping depend only on the numerical value.
 
-The local fork rejects any amount literal that would change value on
-conversion to the 96-bit decimal coefficient and scale 0 through 28.
-For example, `1.0000000000000000000000000000001 USD` produces an error.
-Extra trailing fractional zeros are accepted. Python Beancount keeps the
-digits of the original literal.
+Journal amounts, prices, costs, lot allocations, residuals and inferred gains
+keep the exact value. For example, `0.000000000000000001 * 0.00000000001`
+produces a nonzero amount with 29 fractional places. Every nonzero residual
+fails validation. Legacy tolerance settings have no numerical effect.
+See [broker rounding](options.md#exact-balances-and-broker-rounding).
+
+Canonical text writes a recurring value as `(numerator / denominator)`.
+JSON ledger numbers are strings with the same spelling. Cache versions changed
+because the old fixed-size fields cannot represent these numbers. Rebuild
+caches from the original journals. External readers must support expressions
+in all affected fields. Keep source journals for comments and options.
+
+Only round a presentation copy or use an explicit operation such as BQL
+`ROUND`. The annualized return and XIRR solvers use floating point for the
+final numerical functions. These rates are estimates. All valuations, cash
+flows, same-day netting and time-weighted growth factors remain exact.
 
 ### P11. A BOM in an Account
 

@@ -26,10 +26,10 @@ fn option_description(key: &str) -> Option<&'static str> {
         "account_current_conversions" => "Account for current conversions",
         "account_unrealized_gains" => "Account for unrealized gains",
         "conversion_currency" => "Currency for conversions",
-        "inferred_tolerance_default" => "Default tolerance per currency (e.g. USD:0.005)",
-        "inferred_tolerance_multiplier" => "Deprecated name of tolerance_multiplier",
-        "tolerance_multiplier" => "Multiplier for inferred tolerances",
-        "infer_tolerance_from_cost" => "Infer tolerance from cost and price",
+        "inferred_tolerance_default"
+        | "inferred_tolerance_multiplier"
+        | "tolerance_multiplier"
+        | "infer_tolerance_from_cost" => "Obsolete. Amounts must balance exactly.",
         "use_precise_interpolation" => "Accepted; rustledger always interpolates precisely",
         "booking_method" => "Default booking method (STRICT, FIFO, LIFO, etc.)",
         "use_total_cost_lot_matching" => {

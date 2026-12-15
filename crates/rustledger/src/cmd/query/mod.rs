@@ -70,7 +70,7 @@ pub struct Args {
     #[arg(short = 'f', long)]
     pub format: Option<OutputFormat>,
 
-    /// Numberify output (remove currencies, output raw numbers)
+    /// Hide currency labels after formatting amounts
     #[arg(short = 'm', long)]
     pub numberify: bool,
 
@@ -356,6 +356,7 @@ fn query<W: io::Write>(
         ledger.options.to_account_types(),
         ledger.booking_method,
         rustledger_query::executor::SummaryAccounts::from_options(&ledger.options),
+        (&ledger.options).into(),
         balance_discrepancies,
     );
 
@@ -429,7 +430,7 @@ fn padded_directives(
     directives: &[rustledger_core::Spanned<rustledger_core::Directive>],
     padding: rustledger_booking::Padding,
 ) -> std::borrow::Cow<'_, [rustledger_core::Spanned<rustledger_core::Directive>]> {
-    let pads = padding.is_inserted()
+    let pads = padding.clone().is_inserted()
         && directives
             .iter()
             .any(|s| matches!(s.value, rustledger_core::Directive::Pad(_)));
@@ -455,6 +456,7 @@ struct ShellSettings {
     /// The ledger's `account_previous_*` accounts, which `FROM ... OPEN ON`
     /// summarizes into (#2401).
     summary_accounts: rustledger_query::executor::SummaryAccounts,
+    journal: rustledger_query::executor::JournalOptions,
     /// The balance checker's computed difference per FAILING assertion, from
     /// the validating load. Backs `#balances.discrepancy`.
     balance_discrepancies: Vec<rustledger_loader::BalanceDiscrepancy>,
@@ -467,6 +469,7 @@ impl ShellSettings {
         account_types: rustledger_core::AccountTypes,
         booking_method: rustledger_core::BookingMethod,
         summary_accounts: rustledger_query::executor::SummaryAccounts,
+        journal: rustledger_query::executor::JournalOptions,
         balance_discrepancies: Vec<rustledger_loader::BalanceDiscrepancy>,
     ) -> Self {
         Self {
@@ -478,6 +481,7 @@ impl ShellSettings {
             account_types,
             booking_method,
             summary_accounts,
+            journal,
             balance_discrepancies,
         }
     }
@@ -518,16 +522,13 @@ mod tests {
 
     #[test]
     fn test_padded_directives_matches_the_merge() {
-        let raw = rustledger_booking::Padding::new(
-            rustledger_booking::DEFAULT_TOLERANCE_MULTIPLIER,
-            false,
-        );
+        let raw = rustledger_booking::Padding::new(false);
         for padding in [rustledger_booking::Padding::DEFAULT, raw] {
             for source in [NO_PAD, PAD, OUT_OF_ORDER] {
                 let input = directives(source);
                 assert_eq!(
-                    &*padded_directives(&input, padding),
-                    merge_with_padding_spanned(&input, padding).as_slice(),
+                    &*padded_directives(&input, padding.clone()),
+                    merge_with_padding_spanned(&input, padding.clone()).as_slice(),
                     "{source}"
                 );
             }
@@ -539,7 +540,7 @@ mod tests {
         let tolerance = rustledger_booking::Padding::DEFAULT;
         let input = directives(NO_PAD);
         assert!(matches!(
-            padded_directives(&input, tolerance),
+            padded_directives(&input, tolerance.clone()),
             std::borrow::Cow::Borrowed(_)
         ));
         let input = directives(PAD);
@@ -547,10 +548,7 @@ mod tests {
         assert!(matches!(merged, std::borrow::Cow::Owned(_)));
         assert_eq!(merged.len(), input.len() + 1, "the pad's transaction");
         // Raw mode inserts no padding (#3239): borrowed, pads and all.
-        let raw = rustledger_booking::Padding::new(
-            rustledger_booking::DEFAULT_TOLERANCE_MULTIPLIER,
-            false,
-        );
+        let raw = rustledger_booking::Padding::new(false);
         assert!(matches!(
             padded_directives(&input, raw),
             std::borrow::Cow::Borrowed(_)

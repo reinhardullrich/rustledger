@@ -33,7 +33,7 @@
 //! transaction-walking semantics is tracked in the audit issue.
 
 use crate::config::{CommodityMapping, DetailedMapping, FallbackDetail, FallbackEntry, SourceRef};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Directive, MetaValue, NaiveDate};
 use rustledger_loader::Options;
 use rustledger_parser::Spanned;
@@ -676,7 +676,7 @@ fn active_commodities(
     // should still be considered active for the historical fetch.
     let in_window = |date: NaiveDate| as_of.is_none_or(|cutoff| date <= cutoff);
 
-    let mut balances: HashMap<(String, String), Decimal> = HashMap::new();
+    let mut balances: HashMap<(String, String), Number> = HashMap::new();
     let mut closed: HashSet<String> = HashSet::new();
 
     for spanned in directives {
@@ -692,7 +692,7 @@ fn active_commodities(
                     }
                     if let Some(amount) = posting.amount() {
                         let key = (account.to_string(), amount.currency.to_string());
-                        *balances.entry(key).or_default() += amount.number;
+                        *balances.entry(key).or_default() += amount.number.clone();
                     }
                 }
             }
@@ -718,7 +718,7 @@ fn active_commodities(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{Amount, Close, Commodity, NaiveDate, Open, Posting, Transaction};
     use rustledger_parser::Span;
 

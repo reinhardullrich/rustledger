@@ -17,8 +17,8 @@
 //!
 //! 1. Stock units = 100 × contracts.
 //! 2. The option leg realizes no gain (no price, or a price equal to cost).
-//! 3. The stock basis (put) or proceeds (call) match within half a cent per
-//!    share, compared as totals across every booked lot. A put's stock leg
+//! 3. Check stock basis (put) or proceeds (call) exactly across all lots,
+//!    accounting for the commission. A put's stock leg
 //!    needs a cost, and a call's a price; a call that opens a short stock
 //!    position (no stock held in that account before) may give its
 //!    proceeds as the short lot's cost instead.
@@ -54,15 +54,6 @@
 //! line number). The plugin reads no config: a non-blank config string
 //! gives one warning.
 //!
-//! Each rule runs whenever its own arithmetic fits in `Decimal`: the share
-//! count needs only contracts × 100, so it is still checked when strike ×
-//! shares is out of range. When a rule cannot run for that reason, the
-//! assignment gets an error, `… assignment not checked: amounts exceed the
-//! supported decimal range`, at the entry. It is an error, not a warning,
-//! for the same reason E4004 is: a check that did not run must not pass.
-//! Running positions cannot leave the range after booking, which rejects
-//! such an inventory first; unbooked input that does is not tracked.
-//!
 //! beancount-options has the Python counterpart (rustledger/beancount-options#4)
 //! and both report the same thing. Two details are documented in its README
 //! (`### Configuration`) instead of matched: its config notice is an error
@@ -77,7 +68,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 
 use crate::types::{
     CostNumberData, DirectiveData, PluginAccountTypes, PluginError, PluginInput, PluginOp,
@@ -93,74 +84,35 @@ const SHARES_PER_CONTRACT: u32 = 100;
 /// Plugin that checks the stock leg of short-option assignments.
 pub struct CheckOptionAssignmentPlugin;
 
-/// Why a total could not be computed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gap {
-    /// The posting has no cost (or price), or an incomplete one.
-    Missing,
-    /// The arithmetic leaves `Decimal`'s range.
-    Overflow,
-}
-
 /// Parse a posting's units as a number.
-fn units_of(posting: &PostingData) -> Option<Decimal> {
-    Decimal::from_str(&posting.units.as_ref()?.number).ok()
+fn units_of(posting: &PostingData) -> Option<Number> {
+    Number::from_str(&posting.units.as_ref()?.number).ok()
 }
 
 /// Total cost of a posting's units, as a positive number.
-fn cost_total(posting: &PostingData, units: Decimal) -> Result<Decimal, Gap> {
-    let parse = |s: &str| Decimal::from_str(s).map_err(|_| Gap::Missing);
-    let number = posting
-        .cost
-        .as_ref()
-        .and_then(|c| c.number.as_ref())
-        .ok_or(Gap::Missing)?;
+fn cost_total(posting: &PostingData, units: Number) -> Option<Number> {
+    let parse = |s: &str| Number::from_str(s).ok();
+    let number = posting.cost.as_ref()?.number.as_ref()?;
     let total = match number {
-        CostNumberData::PerUnit { value } => {
-            parse(value)?.checked_mul(units).ok_or(Gap::Overflow)?
-        }
+        CostNumberData::PerUnit { value } => parse(value)? * units,
         CostNumberData::Total { value } | CostNumberData::PerUnitFromTotal { total: value, .. } => {
             parse(value)?
         }
-        CostNumberData::Compound { per_unit, total } => parse(per_unit)?
-            .checked_mul(units)
-            .and_then(|t| t.checked_add(parse(total).ok()?))
-            .ok_or(Gap::Overflow)?,
+        CostNumberData::Compound { per_unit, total } => parse(per_unit)? * units + parse(total)?,
     };
-    Ok(total.abs())
+    Some(total.abs())
 }
 
 /// Total price of a posting's units, as a positive number.
-fn price_total(posting: &PostingData, units: Decimal) -> Result<Decimal, Gap> {
-    let parse = |s: &str| Decimal::from_str(s).map_err(|_| Gap::Missing);
-    let total = match posting.price.as_ref().ok_or(Gap::Missing)?.view() {
-        PriceAnnotationView::Unit(a) => {
-            parse(&a.number)?.checked_mul(units).ok_or(Gap::Overflow)?
-        }
+fn price_total(posting: &PostingData, units: Number) -> Option<Number> {
+    let parse = |s: &str| Number::from_str(s).ok();
+    let total = match posting.price.as_ref()?.view() {
+        PriceAnnotationView::Unit(a) => parse(&a.number)? * units,
         PriceAnnotationView::Total(a) => parse(&a.number)?,
         PriceAnnotationView::UnitIncomplete { .. }
-        | PriceAnnotationView::TotalIncomplete { .. } => return Err(Gap::Missing),
+        | PriceAnnotationView::TotalIncomplete { .. } => return None,
     };
-    Ok(total.abs())
-}
-
-/// Sum of totals: the first `Overflow` wins over any `Missing`, so an
-/// overflow is never reported as a missing cost or price.
-fn sum_totals(totals: impl Iterator<Item = Result<Decimal, Gap>>) -> Result<Decimal, Gap> {
-    let mut sum = Some(Decimal::ZERO);
-    let mut missing = false;
-    for total in totals {
-        match total {
-            Ok(t) => sum = sum.and_then(|s| s.checked_add(t)),
-            Err(Gap::Missing) => missing = true,
-            Err(Gap::Overflow) => return Err(Gap::Overflow),
-        }
-    }
-    match sum {
-        None => Err(Gap::Overflow),
-        Some(_) if missing => Err(Gap::Missing),
-        Some(s) => Ok(s),
-    }
+    Some(total.abs())
 }
 
 /// Whether `account` is under one of the two cash roots the ledger
@@ -199,7 +151,7 @@ fn is_cash_posting(
 /// of `symbols`, the group's own contracts (a sweep purchase, a
 /// foreign-currency settlement priced with `@`, or a second option trade,
 /// even one of the same root and right, would all move the cash). Any
-/// guard failing, a missing cost currency, or arithmetic out of range
+/// guard failing, a missing cost currency, or missing amounts
 /// gives 0: the exact rule, the safe direction, since at worst a
 /// fee-folded ledger gets flagged.
 ///
@@ -216,15 +168,15 @@ fn commission(
     symbols: &[String],
     right: OptionRight,
     currency: Option<&str>,
-    strike_value: Decimal,
+    strike_value: Number,
     one_assignment: bool,
     account_types: &PluginAccountTypes,
-) -> Decimal {
+) -> Number {
     let Some(currency) = currency else {
-        return Decimal::ZERO;
+        return Number::ZERO;
     };
     if !one_assignment {
-        return Decimal::ZERO;
+        return Number::ZERO;
     }
     for posting in postings {
         if posting.cost.is_none() && posting.price.is_none() {
@@ -241,120 +193,67 @@ fn commission(
             .as_ref()
             .is_some_and(|u| u.currency == root || symbols.contains(&u.currency));
         if !group_leg {
-            return Decimal::ZERO;
+            return Number::ZERO;
         }
     }
-    let mut cash = Some(Decimal::ZERO);
+    let mut cash = Some(Number::ZERO);
     for posting in postings {
         if !is_cash_posting(posting, currency, account_types) {
             continue;
         }
         if posting.is_interpolated() {
-            return Decimal::ZERO;
+            return Number::ZERO;
         }
         let number = posting
             .units
             .as_ref()
-            .and_then(|u| Decimal::from_str(&u.number).ok());
-        cash = cash.zip(number).and_then(|(c, n)| c.checked_add(n));
+            .and_then(|u| Number::from_str(&u.number).ok());
+        cash = cash.zip(number).map(|(c, n)| c + n);
     }
     let Some(cash) = cash else {
-        return Decimal::ZERO;
+        return Number::ZERO;
     };
     let fee = match right {
-        OptionRight::Put => Decimal::ZERO
-            .checked_sub(cash)
-            .and_then(|c| c.checked_sub(strike_value)),
-        OptionRight::Call => strike_value.checked_sub(cash),
+        OptionRight::Put => -cash - strike_value,
+        OptionRight::Call => strike_value - cash,
     };
-    fee.map_or(Decimal::ZERO, |f| f.max(Decimal::ZERO))
+    fee.max(Number::ZERO)
 }
 
 /// Option legs of one transaction that close short contracts of one right
-/// on one underlying. Each sum is `None` once it leaves `Decimal`'s range,
-/// so the rules that need it are not run, and the others still are.
+/// on one underlying.
+#[derive(Default)]
 struct Closing {
     symbols: Vec<String>,
-    contracts: Option<Decimal>,
+    contracts: Number,
     /// Σ strike × shares.
-    strike_value: Option<Decimal>,
-    premium: Option<Decimal>,
+    strike_value: Number,
+    premium: Number,
     /// Σ price and Σ cost of the option legs that carry a price.
-    priced: Option<Decimal>,
-    priced_cost: Option<Decimal>,
+    priced: Number,
+    priced_cost: Number,
     premium_realized: bool,
     /// Distinct strikes among the closed contracts.
-    strikes: Vec<Decimal>,
+    strikes: Vec<Number>,
     currency: Option<String>,
 }
 
-impl Default for Closing {
-    fn default() -> Self {
-        Self {
-            symbols: Vec::new(),
-            contracts: Some(Decimal::ZERO),
-            strike_value: Some(Decimal::ZERO),
-            premium: Some(Decimal::ZERO),
-            priced: Some(Decimal::ZERO),
-            priced_cost: Some(Decimal::ZERO),
-            premium_realized: false,
-            strikes: Vec::new(),
-            currency: None,
-        }
-    }
-}
-
-/// Add `term` to `sum`; `None` (out of range) on either side stays `None`.
-fn accumulate(sum: &mut Option<Decimal>, term: Option<Decimal>) {
-    *sum = sum.zip(term).and_then(|(s, t)| s.checked_add(t));
-}
-
 impl Closing {
-    /// Add one option leg closing `units` contracts at `strike`. `premium`
-    /// is `None` when out of range; `price` is the leg's total price.
-    fn add(
-        &mut self,
-        units: Decimal,
-        strike: Decimal,
-        premium: Option<Decimal>,
-        price: Result<Decimal, Gap>,
-    ) {
-        let shares = Decimal::from(SHARES_PER_CONTRACT);
-        accumulate(&mut self.contracts, Some(units));
-        accumulate(
-            &mut self.strike_value,
-            strike
-                .checked_mul(units)
-                .and_then(|v| v.checked_mul(shares)),
-        );
-        accumulate(&mut self.premium, premium);
-        match price {
-            Err(Gap::Missing) => {}
-            Ok(price) => {
-                accumulate(&mut self.priced, Some(price));
-                accumulate(&mut self.priced_cost, premium);
-                self.premium_realized |= premium.is_some_and(|p| p != price);
-            }
-            Err(Gap::Overflow) => {
-                self.priced = None;
-                self.priced_cost = None;
-            }
+    /// Add one priced or unpriced leg of an option closing.
+    fn add(&mut self, units: Number, strike: Number, premium: Number, price: Option<Number>) {
+        let shares = Number::from(SHARES_PER_CONTRACT);
+        self.contracts += &units;
+        self.strike_value += strike * units * shares;
+        self.premium += &premium;
+        if let Some(price) = price {
+            self.premium_realized |= premium != price;
+            self.priced += price;
+            self.priced_cost += premium;
         }
     }
 }
 
-/// What [`check`] found for one closing group.
-#[derive(Debug, PartialEq, Eq)]
-enum Finding {
-    /// The assignment fails a rule.
-    Error(String),
-    /// The assignment's arithmetic leaves `Decimal`'s range before every
-    /// rule could run.
-    Unchecked,
-}
-
-/// Running net units per (account, commodity); `None` once a sum overflowed.
-type Positions = BTreeMap<(String, String), Option<Decimal>>;
+type Positions = BTreeMap<(String, String), Number>;
 
 impl NativePlugin for CheckOptionAssignmentPlugin {
     fn name(&self) -> &'static str {
@@ -408,7 +307,7 @@ impl NativePlugin for CheckOptionAssignmentPlugin {
                 .cmp(&input.directives[b].sort_key())
         });
 
-        let shares_per_contract = Decimal::from(SHARES_PER_CONTRACT);
+        let shares_per_contract = Number::from(SHARES_PER_CONTRACT);
         let mut net: Positions = BTreeMap::new();
 
         for &i in &order {
@@ -418,8 +317,8 @@ impl NativePlugin for CheckOptionAssignmentPlugin {
             };
             let held = |account: &str, commodity: &str| {
                 net.get(&(account.to_string(), commodity.to_string()))
-                    .copied()
-                    .unwrap_or(Some(Decimal::ZERO))
+                    .cloned()
+                    .unwrap_or_default()
             };
 
             // Option legs that close short contracts, by underlying and right.
@@ -432,24 +331,20 @@ impl NativePlugin for CheckOptionAssignmentPlugin {
                 let Some(occ) = parse_occ(symbol) else {
                     continue;
                 };
-                let Some(position) = held(&posting.account, symbol) else {
-                    continue;
-                };
-                if position >= Decimal::ZERO || units <= Decimal::ZERO {
+                let position = held(&posting.account, symbol);
+                if position >= Number::ZERO || units <= Number::ZERO {
                     continue;
                 }
-                let premium = match cost_total(posting, units) {
-                    Ok(premium) => Some(premium),
-                    Err(Gap::Missing) => continue,
-                    Err(Gap::Overflow) => None,
+                let Some(premium) = cost_total(posting, units.clone()) else {
+                    continue;
                 };
-                let price = price_total(posting, units);
+                let price = price_total(posting, units.clone());
                 let c = closings.entry((occ.root.clone(), occ.right)).or_default();
                 if !c.symbols.contains(symbol) {
                     c.symbols.push(symbol.clone());
                 }
                 if !c.strikes.contains(&occ.strike) {
-                    c.strikes.push(occ.strike);
+                    c.strikes.push(occ.strike.clone());
                 }
                 c.currency = c
                     .currency
@@ -459,23 +354,16 @@ impl NativePlugin for CheckOptionAssignmentPlugin {
             }
 
             for ((root, right), c) in &closings {
-                if let Some(finding) = check(
+                if let Some(message) = check(
                     root,
                     *right,
                     c,
                     &txn.postings,
                     &held,
-                    shares_per_contract,
+                    shares_per_contract.clone(),
                     closings.len() == 1,
                     &input.options.account_types,
                 ) {
-                    let message = match finding {
-                        Finding::Error(message) => message,
-                        Finding::Unchecked => format!(
-                            "{} assignment not checked: amounts exceed the supported decimal range",
-                            c.symbols.join(", ")
-                        ),
-                    };
                     let mut error = PluginError::error(message);
                     if let (Some(file), Some(line)) = (&wrapper.filename, wrapper.lineno) {
                         error = error.at(file.clone(), line);
@@ -491,10 +379,8 @@ impl NativePlugin for CheckOptionAssignmentPlugin {
                 };
                 let commodity = &posting.units.as_ref().expect("units parsed").currency;
                 if tracked.contains(commodity.as_str()) {
-                    let entry = net
-                        .entry((posting.account.clone(), commodity.clone()))
-                        .or_insert(Some(Decimal::ZERO));
-                    *entry = entry.and_then(|n| n.checked_add(units));
+                    *net.entry((posting.account.clone(), commodity.clone()))
+                        .or_default() += units;
                 }
             }
         }
@@ -503,37 +389,26 @@ impl NativePlugin for CheckOptionAssignmentPlugin {
     }
 }
 
-/// What one closing group gives, if it is an assignment: the error of the
-/// first rule that fails, or [`Finding::Unchecked`] when a rule's
-/// arithmetic leaves `Decimal`'s range before any rule failed. `None` when
-/// it is not an assignment or passes every rule.
+/// The first failed assignment rule, if any.
 fn check(
     root: &str,
     right: OptionRight,
     c: &Closing,
     postings: &[PostingData],
-    held: &impl Fn(&str, &str) -> Option<Decimal>,
-    shares_per_contract: Decimal,
+    held: &impl Fn(&str, &str) -> Number,
+    shares_per_contract: Number,
     one_assignment: bool,
     account_types: &PluginAccountTypes,
-) -> Option<Finding> {
-    use Finding::{Error, Unchecked};
-    let stock: Vec<(&PostingData, Decimal)> = postings
+) -> Option<String> {
+    let stock: Vec<(&PostingData, Number)> = postings
         .iter()
         .filter(|p| p.units.as_ref().is_some_and(|u| u.currency == root))
         .filter_map(|p| units_of(p).map(|u| (p, u)))
         .collect();
-    // Out of range here means the direction is unknown, so whether this is
-    // an assignment is too: say so rather than pass it.
-    let Some(stock_units) = stock
-        .iter()
-        .try_fold(Decimal::ZERO, |sum, (_, u)| sum.checked_add(*u))
-    else {
-        return Some(Unchecked);
-    };
+    let stock_units: Number = stock.iter().map(|(_, u)| u.clone()).sum();
     let assigned = match right {
-        OptionRight::Put => stock_units > Decimal::ZERO,
-        OptionRight::Call => stock_units < Decimal::ZERO,
+        OptionRight::Put => stock_units > Number::ZERO,
+        OptionRight::Call => stock_units < Number::ZERO,
     };
     if !assigned {
         return None;
@@ -542,133 +417,101 @@ fn check(
     let label = c.symbols.join(", ");
     let currency = c.currency.clone().unwrap_or_default();
     let shares = stock_units.abs();
-    // Rule 1 needs only contracts × 100, so it runs even when the strike
-    // value below is out of range.
-    let Some((contracts, expected_shares)) = c
-        .contracts
-        .and_then(|n| Some((n, n.checked_mul(shares_per_contract)?)))
-    else {
-        return Some(Unchecked);
-    };
+    let contracts = c.contracts.clone();
+    let expected_shares = &contracts * shares_per_contract;
     if shares != expected_shares {
-        return Some(Error(format!(
+        return Some(format!(
             "{label} assignment: {} contract(s) but {} {root}; expected {}",
             contracts.normalize(),
             shares.normalize(),
             expected_shares.normalize()
-        )));
+        ));
     }
-    let (Some(priced), Some(priced_cost)) = (c.priced, c.priced_cost) else {
-        return Some(Unchecked);
-    };
+    let (priced, priced_cost) = (&c.priced, &c.priced_cost);
     if c.premium_realized {
-        return Some(Error(format!(
+        return Some(format!(
             "{label} assignment: option leg priced at {priced:.2} {currency}, not its cost {priced_cost:.2} {currency}; close it at cost and fold the premium into the {root} leg"
-        )));
+        ));
     }
 
-    let (Some(strike_value), Some(premium)) = (c.strike_value, c.premium) else {
-        return Some(Unchecked);
-    };
+    let (strike_value, premium) = (c.strike_value.clone(), c.premium.clone());
     let breakdown_strike = if c.strikes.len() == 1 {
         format!("strike {} × {}", c.strikes[0], expected_shares.normalize())
     } else {
         format!("strike value {strike_value:.2}")
     };
-    let Some(tolerance) = Decimal::new(5, 3).checked_mul(shares) else {
-        return Some(Unchecked);
-    };
-    // Rule 3's acceptance band. `fee` widens it to "fee expensed to fee
-    // folded" when the entry's cash proves a commission (#2732); 0 keeps
-    // the exact rule.
+    // A commission can be expensed or included in the basis. No rounding allowance.
     let fee = commission(
         postings,
         root,
         &c.symbols,
         right,
         c.currency.as_deref(),
-        strike_value,
+        strike_value.clone(),
         one_assignment,
         account_types,
     );
     // The fee widens only the side it can move: a put's basis may carry
     // it, a call's proceeds may lose it.
-    let outside = |actual: Decimal, expected: Decimal| -> Option<bool> {
+    let outside = |actual: Number, expected: Number| {
         let (lo, hi) = match right {
-            OptionRight::Put => (
-                expected.checked_sub(tolerance)?,
-                expected.checked_add(fee)?.checked_add(tolerance)?,
-            ),
-            OptionRight::Call => (
-                expected.checked_sub(fee)?.checked_sub(tolerance)?,
-                expected.checked_add(tolerance)?,
-            ),
+            OptionRight::Put => (expected.clone(), expected + &fee),
+            OptionRight::Call => (&expected - &fee, expected),
         };
-        Some(actual < lo || actual > hi)
+        actual < lo || actual > hi
     };
     match right {
         OptionRight::Put => {
-            let Some(expected) = strike_value.checked_sub(premium) else {
-                return Some(Unchecked);
-            };
-            match sum_totals(stock.iter().map(|(p, u)| cost_total(p, *u))) {
-                Err(Gap::Overflow) => Some(Unchecked),
-                Err(Gap::Missing) => Some(Error(format!(
+            let expected = &strike_value - &premium;
+            match stock
+                .iter()
+                .map(|(p, u)| cost_total(p, u.clone()))
+                .sum::<Option<Number>>()
+            {
+                None => Some(format!(
                     "{label} assignment: {root} purchase has no cost; expected basis {expected:.2} {currency}"
-                ))),
-                Ok(basis) => match outside(basis, expected) {
-                    None => Some(Unchecked),
-                    Some(false) => None,
-                    Some(true) => Some(Error(if fee > Decimal::ZERO {
-                        match expected.checked_add(fee) {
-                            None => return Some(Unchecked),
-                            Some(window_hi) => format!(
-                                "{label} assignment: {root} basis {basis:.2} {currency}, expected {expected:.2} to {window_hi:.2} {currency} ({breakdown_strike} − premium {premium:.2}, + up to {fee:.2} in fees)"
-                            ),
-                        }
+                )),
+                Some(basis) => match outside(basis.clone(), expected.clone()) {
+                    false => None,
+                    true => Some(if fee > Number::ZERO {
+                        let window_hi = &expected + &fee;
+                        format!(
+                            "{label} assignment: {root} basis {basis:.2} {currency}, expected {expected:.2} to {window_hi:.2} {currency} ({breakdown_strike} − premium {premium:.2}, + up to {fee:.2} in fees)"
+                        )
                     } else {
                         format!(
                             "{label} assignment: {root} basis {basis:.2} {currency}, expected {expected:.2} {currency} ({breakdown_strike} − premium {premium:.2})"
                         )
-                    })),
+                    }),
                 },
             }
         }
         OptionRight::Call => {
-            let Some(expected) = strike_value.checked_add(premium) else {
-                return Some(Unchecked);
-            };
+            let expected = &strike_value + &premium;
             // A sale with no price that opens (or extends) a short position
             // gives its proceeds as the short lot's cost.
-            let proceeds = stock.iter().map(|(p, u)| match price_total(p, *u) {
-                Err(Gap::Missing)
-                    if p.cost.is_some()
-                        && held(&p.account, root).is_some_and(|h| h <= Decimal::ZERO) =>
-                {
-                    cost_total(p, *u)
+            let proceeds = stock.iter().map(|(p, u)| match price_total(p, u.clone()) {
+                None if p.cost.is_some() && held(&p.account, root) <= Number::ZERO => {
+                    cost_total(p, u.clone())
                 }
                 total => total,
             });
-            match sum_totals(proceeds) {
-                Err(Gap::Overflow) => Some(Unchecked),
-                Err(Gap::Missing) => Some(Error(format!(
+            match proceeds.sum::<Option<Number>>() {
+                None => Some(format!(
                     "{label} assignment: {root} sale has no price; expected proceeds {expected:.2} {currency}"
-                ))),
-                Ok(proceeds) => match outside(proceeds, expected) {
-                    None => Some(Unchecked),
-                    Some(false) => None,
-                    Some(true) => Some(Error(if fee > Decimal::ZERO {
-                        match expected.checked_sub(fee) {
-                            None => return Some(Unchecked),
-                            Some(window_lo) => format!(
-                                "{label} assignment: {root} proceeds {proceeds:.2} {currency}, expected {window_lo:.2} to {expected:.2} {currency} ({breakdown_strike} + premium {premium:.2}, − up to {fee:.2} in fees)"
-                            ),
-                        }
+                )),
+                Some(proceeds) => match outside(proceeds.clone(), expected.clone()) {
+                    false => None,
+                    true => Some(if fee > Number::ZERO {
+                        let window_lo = &expected - &fee;
+                        format!(
+                            "{label} assignment: {root} proceeds {proceeds:.2} {currency}, expected {window_lo:.2} to {expected:.2} {currency} ({breakdown_strike} + premium {premium:.2}, − up to {fee:.2} in fees)"
+                        )
                     } else {
                         format!(
                             "{label} assignment: {root} proceeds {proceeds:.2} {currency}, expected {expected:.2} {currency} ({breakdown_strike} + premium {premium:.2})"
                         )
-                    })),
+                    }),
                 },
             }
         }

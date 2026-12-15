@@ -4,14 +4,14 @@
 //! number with a currency code. It supports arithmetic operations and tolerance-based
 //! comparison for balance checking.
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
 
 use crate::Currency;
 #[cfg(feature = "rkyv")]
-use crate::intern::AsDecimal;
+use crate::intern::AsNumber;
 
 /// An amount is a quantity paired with a currency.
 ///
@@ -19,7 +19,7 @@ use crate::intern::AsDecimal;
 ///
 /// ```
 /// use rustledger_core::Amount;
-/// use rust_decimal_macros::dec;
+/// use rustledger_core::dec;
 ///
 /// let amount = Amount::new(dec!(100.00), "USD");
 /// assert_eq!(amount.number, dec!(100.00));
@@ -37,8 +37,8 @@ use crate::intern::AsDecimal;
 )]
 pub struct Amount {
     /// The decimal quantity
-    #[cfg_attr(feature = "rkyv", rkyv(with = AsDecimal))]
-    pub number: Decimal,
+    #[cfg_attr(feature = "rkyv", rkyv(with = AsNumber))]
+    pub number: Number,
     /// The currency code (e.g., "USD", "EUR", "AAPL")
     pub currency: Currency,
 }
@@ -46,7 +46,7 @@ pub struct Amount {
 impl Amount {
     /// Create a new amount.
     #[must_use]
-    pub fn new(number: Decimal, currency: impl Into<Currency>) -> Self {
+    pub fn new(number: Number, currency: impl Into<Currency>) -> Self {
         Self {
             number,
             currency: currency.into(),
@@ -57,26 +57,26 @@ impl Amount {
     #[must_use]
     pub fn zero(currency: impl Into<Currency>) -> Self {
         Self {
-            number: Decimal::ZERO,
+            number: Number::ZERO,
             currency: currency.into(),
         }
     }
 
     /// Check if the amount is zero.
     #[must_use]
-    pub const fn is_zero(&self) -> bool {
+    pub fn is_zero(&self) -> bool {
         self.number.is_zero()
     }
 
     /// Check if the amount is positive.
     #[must_use]
-    pub const fn is_positive(&self) -> bool {
+    pub fn is_positive(&self) -> bool {
         self.number.is_sign_positive() && !self.number.is_zero()
     }
 
     /// Check if the amount is negative.
     #[must_use]
-    pub const fn is_negative(&self) -> bool {
+    pub fn is_negative(&self) -> bool {
         self.number.is_sign_negative()
     }
 
@@ -91,85 +91,8 @@ impl Amount {
 
     /// Get the scale (number of decimal places) of this amount.
     #[must_use]
-    pub const fn scale(&self) -> u32 {
+    pub fn scale(&self) -> u32 {
         self.number.scale()
-    }
-
-    /// Calculate the inferred tolerance for this amount.
-    ///
-    /// Tolerance is `0.5 * 10^(-scale)`, so:
-    /// - scale 0 (integer) → tolerance 0.5
-    /// - scale 1 → tolerance 0.05
-    /// - scale 2 → tolerance 0.005
-    #[must_use]
-    pub fn inferred_tolerance(&self) -> Decimal {
-        // tolerance = 5 * 10^(-(scale+1)) = 0.5 * 10^(-scale)
-        Decimal::new(5, self.number.scale() + 1)
-    }
-
-    /// Check if this amount is near zero within tolerance.
-    #[must_use]
-    pub fn is_near_zero(&self, tolerance: Decimal) -> bool {
-        self.number.abs() <= tolerance
-    }
-
-    /// Check if this amount is near another amount within tolerance.
-    ///
-    /// Returns `false` if currencies don't match.
-    #[must_use]
-    pub fn is_near(&self, other: &Self, tolerance: Decimal) -> bool {
-        self.currency == other.currency && (self.number - other.number).abs() <= tolerance
-    }
-
-    /// Check if this amount equals another within the given tolerance.
-    ///
-    /// This is an alias for `is_near()` with a more explicit name for equality comparison.
-    /// Returns `false` if currencies don't match.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use rustledger_core::Amount;
-    /// use rust_decimal_macros::dec;
-    ///
-    /// let a = Amount::new(dec!(100.00), "USD");
-    /// let b = Amount::new(dec!(100.004), "USD");
-    ///
-    /// // Within tolerance of 0.005
-    /// assert!(a.eq_with_tolerance(&b, dec!(0.005)));
-    ///
-    /// // Outside tolerance of 0.003
-    /// assert!(!a.eq_with_tolerance(&b, dec!(0.003)));
-    /// ```
-    #[must_use]
-    pub fn eq_with_tolerance(&self, other: &Self, tolerance: Decimal) -> bool {
-        self.is_near(other, tolerance)
-    }
-
-    /// Check if this amount equals another using auto-inferred tolerance.
-    ///
-    /// The tolerance is computed as the maximum of both amounts' inferred tolerances,
-    /// which is based on their decimal precision (scale).
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use rustledger_core::Amount;
-    /// use rust_decimal_macros::dec;
-    ///
-    /// let a = Amount::new(dec!(100.00), "USD");  // scale 2 -> tolerance 0.005
-    /// let b = Amount::new(dec!(100.004), "USD"); // scale 3 -> tolerance 0.0005
-    ///
-    /// // Uses max tolerance (0.005), so these are equal
-    /// assert!(a.eq_auto_tolerance(&b));
-    /// ```
-    #[must_use]
-    pub fn eq_auto_tolerance(&self, other: &Self) -> bool {
-        if self.currency != other.currency {
-            return false;
-        }
-        let tolerance = self.inferred_tolerance().max(other.inferred_tolerance());
-        (self.number - other.number).abs() <= tolerance
     }
 
     /// Round this amount to the given number of decimal places.
@@ -214,7 +137,7 @@ pub struct AmountParseError {
 pub enum AmountParseErrorReason {
     /// Input had fewer or more than 2 whitespace-separated tokens.
     NotTwoTokens,
-    /// The number token didn't parse as a [`Decimal`] (carries the
+    /// The number token didn't parse as a [`Number`] (carries the
     /// offending token, not the full input).
     InvalidNumber(String),
     /// The currency token isn't a valid beancount commodity, by the
@@ -279,18 +202,19 @@ impl std::str::FromStr for Amount {
     /// Returns [`AmountParseError`] describing which axis of the
     /// expected shape was violated; see [`AmountParseErrorReason`].
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut iter = s.split_whitespace();
-        let (Some(num_tok), Some(cur_tok), None) = (iter.next(), iter.next(), iter.next()) else {
-            return Err(AmountParseError {
-                input: s.to_string(),
-                reason: AmountParseErrorReason::NotTwoTokens,
-            });
+        let invalid_shape = || AmountParseError {
+            input: s.to_string(),
+            reason: AmountParseErrorReason::NotTwoTokens,
         };
-
-        // `from_str_exact` rejects scientific notation, thousands
-        // separators, embedded whitespace — exactly what we want for
-        // strict parsing.
-        let number = Decimal::from_str_exact(num_tok).map_err(|_| AmountParseError {
+        let (num_tok, cur_tok) = s
+            .trim()
+            .rsplit_once(char::is_whitespace)
+            .ok_or_else(invalid_shape)?;
+        let num_tok = num_tok.trim_end();
+        if !num_tok.starts_with('(') && num_tok.contains(char::is_whitespace) {
+            return Err(invalid_shape());
+        }
+        let number = Number::from_str_exact(num_tok).map_err(|_| AmountParseError {
             input: s.to_string(),
             reason: AmountParseErrorReason::InvalidNumber(num_tok.to_string()),
         })?;
@@ -365,7 +289,7 @@ impl Add for &Amount {
             "Cannot add amounts with different currencies"
         );
         Amount {
-            number: self.number + other.number,
+            number: self.number.clone() + other.number.clone(),
             currency: self.currency.clone(),
         }
     }
@@ -380,7 +304,7 @@ impl Sub for &Amount {
             "Cannot subtract amounts with different currencies"
         );
         Amount {
-            number: self.number - other.number,
+            number: self.number.clone() - other.number.clone(),
             currency: self.currency.clone(),
         }
     }
@@ -391,7 +315,7 @@ impl Neg for &Amount {
 
     fn neg(self) -> Amount {
         Amount {
-            number: -self.number,
+            number: -self.number.clone(),
             currency: self.currency.clone(),
         }
     }
@@ -429,7 +353,7 @@ impl AddAssign<&Self> for Amount {
             self.currency, other.currency,
             "Cannot add amounts with different currencies"
         );
-        self.number += other.number;
+        self.number += other.number.clone();
     }
 }
 
@@ -439,7 +363,7 @@ impl SubAssign<&Self> for Amount {
             self.currency, other.currency,
             "Cannot subtract amounts with different currencies"
         );
-        self.number -= other.number;
+        self.number -= other.number.clone();
     }
 }
 
@@ -463,7 +387,7 @@ pub enum IncompleteAmount {
     /// Complete amount with both number and currency
     Complete(Amount),
     /// Only number specified, currency to be inferred from context (cost, price, or other postings)
-    NumberOnly(#[cfg_attr(feature = "rkyv", rkyv(with = AsDecimal))] Decimal),
+    NumberOnly(#[cfg_attr(feature = "rkyv", rkyv(with = AsNumber))] Number),
     /// Only currency specified, number to be interpolated to balance the transaction
     CurrencyOnly(Currency),
 }
@@ -471,13 +395,13 @@ pub enum IncompleteAmount {
 impl IncompleteAmount {
     /// Create a complete amount.
     #[must_use]
-    pub fn complete(number: Decimal, currency: impl Into<Currency>) -> Self {
+    pub fn complete(number: Number, currency: impl Into<Currency>) -> Self {
         Self::Complete(Amount::new(number, currency))
     }
 
     /// Create a number-only incomplete amount.
     #[must_use]
-    pub const fn number_only(number: Decimal) -> Self {
+    pub const fn number_only(number: Number) -> Self {
         Self::NumberOnly(number)
     }
 
@@ -489,10 +413,10 @@ impl IncompleteAmount {
 
     /// Get the number if present.
     #[must_use]
-    pub const fn number(&self) -> Option<Decimal> {
+    pub fn number(&self) -> Option<Number> {
         match self {
-            Self::Complete(a) => Some(a.number),
-            Self::NumberOnly(n) => Some(*n),
+            Self::Complete(a) => Some(a.number.clone()),
+            Self::NumberOnly(n) => Some(n.clone()),
             Self::CurrencyOnly(_) => None,
         }
     }
@@ -558,13 +482,13 @@ mod tests {
 
     #[test]
     fn as_amount_is_the_amount_only_when_it_is_complete() {
-        let complete = IncompleteAmount::Complete(Amount::new(Decimal::from(5), "USD"));
+        let complete = IncompleteAmount::Complete(Amount::new(Number::from(5), "USD"));
         assert_eq!(
             complete.as_amount(),
-            Some(&Amount::new(Decimal::from(5), "USD"))
+            Some(&Amount::new(Number::from(5), "USD"))
         );
         assert_eq!(
-            IncompleteAmount::NumberOnly(Decimal::from(5)).as_amount(),
+            IncompleteAmount::NumberOnly(Number::from(5)).as_amount(),
             None
         );
         assert_eq!(
@@ -572,7 +496,7 @@ mod tests {
             None
         );
     }
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     #[test]
     fn test_new() {
@@ -637,40 +561,6 @@ mod tests {
     }
 
     #[test]
-    fn test_inferred_tolerance() {
-        // scale 0 -> 0.5
-        let a = Amount::new(dec!(100), "USD");
-        assert_eq!(a.inferred_tolerance(), dec!(0.5));
-
-        // scale 2 -> 0.005
-        let b = Amount::new(dec!(100.00), "USD");
-        assert_eq!(b.inferred_tolerance(), dec!(0.005));
-
-        // scale 3 -> 0.0005
-        let c = Amount::new(dec!(100.000), "USD");
-        assert_eq!(c.inferred_tolerance(), dec!(0.0005));
-    }
-
-    #[test]
-    fn test_is_near_zero() {
-        let a = Amount::new(dec!(0.004), "USD");
-        assert!(a.is_near_zero(dec!(0.005)));
-        assert!(!a.is_near_zero(dec!(0.003)));
-    }
-
-    #[test]
-    fn test_is_near() {
-        let a = Amount::new(dec!(100.00), "USD");
-        let b = Amount::new(dec!(100.004), "USD");
-        assert!(a.is_near(&b, dec!(0.005)));
-        assert!(!a.is_near(&b, dec!(0.003)));
-
-        // Different currencies
-        let c = Amount::new(dec!(100.00), "EUR");
-        assert!(!a.is_near(&c, dec!(1.0)));
-    }
-
-    #[test]
     fn test_display() {
         let a = Amount::new(dec!(1234.56), "USD");
         assert_eq!(format!("{a}"), "1234.56 USD");
@@ -681,53 +571,6 @@ mod tests {
         let neg = Amount::new(dec!(-100.00), "USD");
         let abs = neg.abs();
         assert_eq!(abs.number, dec!(100.00));
-    }
-
-    #[test]
-    fn test_eq_with_tolerance() {
-        let a = Amount::new(dec!(100.00), "USD");
-        let b = Amount::new(dec!(100.004), "USD");
-
-        // Within tolerance
-        assert!(a.eq_with_tolerance(&b, dec!(0.005)));
-        assert!(b.eq_with_tolerance(&a, dec!(0.005)));
-
-        // Outside tolerance
-        assert!(!a.eq_with_tolerance(&b, dec!(0.003)));
-
-        // Different currencies
-        let c = Amount::new(dec!(100.00), "EUR");
-        assert!(!a.eq_with_tolerance(&c, dec!(1.0)));
-
-        // Exact match
-        let d = Amount::new(dec!(100.00), "USD");
-        assert!(a.eq_with_tolerance(&d, dec!(0.0)));
-    }
-
-    #[test]
-    #[allow(clippy::many_single_char_names)]
-    fn test_eq_auto_tolerance() {
-        // scale 2 (0.005 tolerance) vs scale 3 (0.0005 tolerance)
-        let a = Amount::new(dec!(100.00), "USD");
-        let b = Amount::new(dec!(100.004), "USD");
-
-        // Uses max tolerance (0.005), difference is 0.004, so equal
-        assert!(a.eq_auto_tolerance(&b));
-
-        // scale 3 vs scale 3 -> tolerance 0.0005
-        let c = Amount::new(dec!(100.000), "USD");
-        let d = Amount::new(dec!(100.001), "USD");
-
-        // Difference 0.001 > tolerance 0.0005, not equal
-        assert!(!c.eq_auto_tolerance(&d));
-
-        // scale 3 vs scale 3, small difference
-        let e = Amount::new(dec!(100.0004), "USD");
-        assert!(c.eq_auto_tolerance(&e)); // 0.0004 <= 0.0005
-
-        // Different currencies
-        let f = Amount::new(dec!(100.00), "EUR");
-        assert!(!a.eq_auto_tolerance(&f));
     }
 
     // ===== FromStr tests (#1179) =====
@@ -787,7 +630,7 @@ mod tests {
         // `"USD 100"` looks like a unit-only form to humans but isn't
         // what Display emits. Reject so users don't get silent wrong
         // results — `USD` would parse as the number token and fail at
-        // `Decimal::from_str_exact`.
+        // `Number::from_str_exact`.
         let err = Amount::from_str("USD 100").expect_err("currency-first must reject");
         assert!(matches!(
             err.reason,
@@ -815,7 +658,7 @@ mod tests {
 
     #[test]
     fn amount_from_str_rejects_scientific_notation() {
-        // `Decimal::from_str_exact` rejects `1e2` — we want that strict
+        // `Number::from_str_exact` rejects `1e2` — we want that strict
         // behavior here so `CONVERT('1e2 USD', 'EUR')` fails loudly
         // rather than parsing incorrectly or coercing.
         let err = Amount::from_str("1e2 USD").expect_err("scientific must reject");

@@ -6,8 +6,8 @@
 use super::sources::{PricePair, PriceSource};
 use super::{PriceRequest, PriceResponse};
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -105,15 +105,15 @@ impl ExternalCommandSource {
         &self,
         line: &str,
         requested_currency: &str,
-    ) -> Result<(Decimal, String)> {
+    ) -> Result<(Number, String)> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 2 {
-            let price = Decimal::from_str(parts[0])
+            let price = Number::from_str(parts[0])
                 .with_context(|| format!("Invalid price value: {}", parts[0]))?;
             let currency = parts[1].to_string();
             Ok((price, currency))
         } else if parts.len() == 1 {
-            let price = Decimal::from_str(parts[0])
+            let price = Number::from_str(parts[0])
                 .with_context(|| format!("Invalid price value: {}", parts[0]))?;
             Ok((price, requested_currency.to_string()))
         } else {
@@ -126,7 +126,7 @@ impl ExternalCommandSource {
         &self,
         line: &str,
         requested_currency: &str,
-    ) -> Result<(Decimal, String, Option<NaiveDate>)> {
+    ) -> Result<(Number, String, Option<NaiveDate>)> {
         let json: serde_json::Value =
             serde_json::from_str(line).with_context(|| "Invalid JSON output")?;
 
@@ -149,13 +149,13 @@ impl ExternalCommandSource {
     }
 
     /// Parse output in beancount format: `2024-01-15 price AAPL 150.00 USD`
-    fn parse_beancount_format(&self, line: &str) -> Result<(Decimal, String, NaiveDate)> {
+    fn parse_beancount_format(&self, line: &str) -> Result<(Number, String, NaiveDate)> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 5 && parts[1] == "price" {
             let date = parts[0]
                 .parse::<NaiveDate>()
                 .with_context(|| format!("Invalid date: {}", parts[0]))?;
-            let price = Decimal::from_str(parts[3])
+            let price = Number::from_str(parts[3])
                 .with_context(|| format!("Invalid price: {}", parts[3]))?;
             let currency = parts[4].to_string();
             Ok((price, currency, date))
@@ -381,17 +381,17 @@ mod tests {
         let source = ExternalCommandSource::new(vec![], Duration::from_secs(30), HashMap::new());
 
         let (price, currency) = source.parse_simple_format("150.00 USD", "USD").unwrap();
-        assert_eq!(price, Decimal::from_str("150.00").unwrap());
+        assert_eq!(price, Number::from_str("150.00").unwrap());
         assert_eq!(currency, "USD");
 
         // Explicit currency in output always wins over the requested fallback.
         let (price, currency) = source.parse_simple_format("  99.99  EUR  ", "USD").unwrap();
-        assert_eq!(price, Decimal::from_str("99.99").unwrap());
+        assert_eq!(price, Number::from_str("99.99").unwrap());
         assert_eq!(currency, "EUR");
 
         // Number-only output adopts the requested currency (regression for #979).
         let (price, currency) = source.parse_simple_format("42", "EUR").unwrap();
-        assert_eq!(price, Decimal::from(42));
+        assert_eq!(price, Number::from(42));
         assert_eq!(currency, "EUR");
     }
 
@@ -405,7 +405,7 @@ mod tests {
                 "USD",
             )
             .unwrap();
-        assert_eq!(price, Decimal::from_str("150.00").unwrap());
+        assert_eq!(price, Number::from_str("150.00").unwrap());
         assert_eq!(currency, "USD");
         assert_eq!(
             date,
@@ -416,7 +416,7 @@ mod tests {
         let (price, currency, date) = source
             .parse_json_format(r#"{"price": "99.99"}"#, "GBP")
             .unwrap();
-        assert_eq!(price, Decimal::from_str("99.99").unwrap());
+        assert_eq!(price, Number::from_str("99.99").unwrap());
         assert_eq!(currency, "GBP");
         assert!(date.is_none());
 
@@ -434,7 +434,7 @@ mod tests {
         let (price, currency, date) = source
             .parse_beancount_format("2024-01-15 price AAPL 150.00 USD")
             .unwrap();
-        assert_eq!(price, Decimal::from_str("150.00").unwrap());
+        assert_eq!(price, Number::from_str("150.00").unwrap());
         assert_eq!(currency, "USD");
         assert_eq!(date, rustledger_core::naive_date(2024, 1, 15).unwrap());
     }
@@ -450,7 +450,7 @@ mod tests {
         let request = PriceRequest::new("AAPL", "USD");
         let response = source.fetch_price(&request).unwrap();
 
-        assert_eq!(response.price, Decimal::from_str("150.00").unwrap());
+        assert_eq!(response.price, Number::from_str("150.00").unwrap());
         assert_eq!(response.currency, "USD");
         // Source name is derived from the command binary
         assert_eq!(response.source, "echo");
@@ -525,7 +525,7 @@ mod tests {
 
         // Currency came from `$RLEDGER_CURRENCY`.
         assert_eq!(response.currency, "AUD");
-        assert_eq!(response.price, Decimal::from_str("42.42").unwrap());
+        assert_eq!(response.price, Number::from_str("42.42").unwrap());
     }
 
     /// `RLEDGER_DATE` is set to the empty string when no date was
@@ -552,7 +552,7 @@ mod tests {
         // (the trailing "today" / date is ignored). Verify the
         // request parsed cleanly — that confirms the shell didn't
         // bail on undefined-variable expansion (`set -u`-style).
-        assert_eq!(response.price, Decimal::from_str("42.00").unwrap());
+        assert_eq!(response.price, Number::from_str("42.00").unwrap());
         assert_eq!(response.currency, "USD");
     }
 }

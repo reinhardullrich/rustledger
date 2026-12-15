@@ -1,9 +1,9 @@
 //! Query execution functions for different query types.
 
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
-use rustledger_core::{Amount, Directive, Inventory, NaiveDate, Position};
+use rustledger_core::{Amount, Directive, NaiveDate, Position};
 
 /// Threshold for parallel row evaluation. Below this, sequential is faster.
 const PARALLEL_THRESHOLD: usize = 1000;
@@ -15,7 +15,7 @@ use crate::ast::{
 use crate::error::QueryError;
 
 use super::Executor;
-use super::types::{PostingSource, QueryResult, Row, RowOrigin, Table, TableRow, Value, hash_row};
+use super::types::{PostingSource, QueryResult, Row, RowOrigin, Table, TableRow, Value};
 
 /// Normalized form of a `JOURNAL ... AT <mode>` clause.
 ///
@@ -124,8 +124,9 @@ impl Executor<'_> {
         let position_columns = (keep_origins && !is_aggregate && !query.distinct)
             .then(|| Self::position_columns(&query.targets))
             .filter(|columns| !columns.is_empty());
-        let origin_of = |ctx: &super::PostingContext<'_>| {
+        let origin_of = |(sequence, ctx): (usize, &super::PostingContext<'_>)| {
             position_columns.as_ref().map(|columns| RowOrigin {
+                sequence,
                 posting: Self::context_source(ctx),
                 columns: std::sync::Arc::clone(columns),
             })
@@ -192,40 +193,22 @@ impl Executor<'_> {
                     .collect();
                 let rows = rows?;
 
-                if query.distinct {
-                    // Sequential deduplication after parallel evaluation
-                    let mut seen_hashes: FxHashSet<u64> =
-                        FxHashSet::with_capacity_and_hasher(rows.len(), Default::default());
-                    for row in rows {
-                        let row_hash = hash_row(&row);
-                        if seen_hashes.insert(row_hash) {
-                            result.add_row(row);
-                        }
-                    }
-                } else {
-                    // Bulk-assign for performance, but keep the
-                    // `row_group_keys` sidecar in lockstep with `rows`
-                    // (issue #1175). The sidecar is a load-bearing
-                    // invariant — `QueryResult::sort_by` `assert_eq!`s
-                    // the lengths because a desynced sidecar would
-                    // silently apply the wrong currency hint to a row.
-                    // Non-aggregate rows get `None` per row, matching
-                    // what `add_row` would set.
-                    let n = rows.len();
-                    result.rows = rows;
-                    result.row_group_keys.resize(n, None);
-                    if position_columns.is_some() {
-                        result.row_origins = postings.iter().map(origin_of).collect();
-                    }
+                // Bulk-assign for performance, but keep the
+                // `row_group_keys` sidecar in lockstep with `rows`
+                // (issue #1175). The sidecar is a load-bearing
+                // invariant — `QueryResult::sort_by` `assert_eq!`s
+                // the lengths because a desynced sidecar would
+                // silently apply the wrong currency hint to a row.
+                // Non-aggregate rows get `None` per row, matching
+                // what `add_row` would set.
+                let n = rows.len();
+                result.rows = rows;
+                result.row_group_keys.resize(n, None);
+                if position_columns.is_some() {
+                    result.row_origins = postings.iter().enumerate().map(origin_of).collect();
                 }
             } else {
                 // Sequential evaluation for small datasets or window queries
-                let mut seen_hashes: FxHashSet<u64> = if query.distinct {
-                    FxHashSet::with_capacity_and_hasher(postings.len(), Default::default())
-                } else {
-                    FxHashSet::default()
-                };
-
                 for (i, ctx) in postings.iter().enumerate() {
                     // Use extended_targets to include hidden columns for ORDER BY
                     let row = if let Some(ref wctxs) = window_contexts {
@@ -233,15 +216,7 @@ impl Executor<'_> {
                     } else {
                         self.evaluate_row(&extended_targets, ctx)?
                     };
-                    if query.distinct {
-                        // O(1) hash-based deduplication
-                        let row_hash = hash_row(&row);
-                        if seen_hashes.insert(row_hash) {
-                            result.add_row(row);
-                        }
-                    } else {
-                        result.add_row_with_origin(row, origin_of(ctx));
-                    }
+                    result.add_row_with_origin(row, origin_of((i, ctx)));
                 }
             }
         }
@@ -286,6 +261,9 @@ impl Executor<'_> {
                 row.truncate(visible_count);
             }
         }
+        if query.distinct {
+            result.distinct();
+        }
 
         // Apply PIVOT BY transformation (AFTER sort + strip — see above
         // comment). At this point `result` is in its final pre-pivot
@@ -325,7 +303,8 @@ impl Executor<'_> {
             // column by position; they are resolved in `sort_results` and must
             // not be materialized as a hidden constant column (which would make
             // the sort key the literal integer for every row).
-            if matches!(spec.expr, Expr::Literal(crate::ast::Literal::Integer(_))) {
+            if matches!(&spec.expr, Expr::Literal(crate::ast::Literal::Number(n)) if n.is_integer())
+            {
                 continue;
             }
             // For aggregate queries, only allow ORDER BY on expressions that are
@@ -340,12 +319,13 @@ impl Executor<'_> {
                 let target_holds = |t: Option<&Target>| t.is_some_and(|t| t.expr == spec.expr);
                 let in_group_by = group_by.iter().any(|g| match g {
                     _ if *g == spec.expr => true,
-                    Expr::Literal(crate::ast::Literal::Integer(n)) => target_holds(
-                        usize::try_from(*n)
-                            .ok()
-                            .and_then(|n| n.checked_sub(1))
-                            .and_then(|i| query.targets.get(i)),
-                    ),
+                    Expr::Literal(crate::ast::Literal::Number(n)) if n.is_integer() => {
+                        target_holds(
+                            n.to_usize()
+                                .and_then(|n| n.checked_sub(1))
+                                .and_then(|i| query.targets.get(i)),
+                        )
+                    }
                     Expr::Column(name) => target_holds(
                         query
                             .targets
@@ -401,7 +381,7 @@ impl Executor<'_> {
         let mut columns = Vec::new();
         let mut index = 0;
         for target in targets {
-            match &target.expr {
+            match Executor::source_expr(&target.expr) {
                 Expr::Wildcard => {
                     if let Some(offset) = wildcard_position {
                         columns.push(index + offset);
@@ -446,7 +426,8 @@ impl Executor<'_> {
         let mut reads = false;
         let mut note = |expr: &Expr| {
             if let Expr::Function(call) = expr
-                && let [Expr::Column(_)] = call.args.as_slice()
+                && let [arg] = call.args.as_slice()
+                && matches!(Self::source_expr(arg), Expr::Column(_))
                 && ["WEIGHT", "COST", "SUM"]
                     .iter()
                     .any(|f| call.name.eq_ignore_ascii_case(f))
@@ -628,13 +609,6 @@ impl Executor<'_> {
             self.resolve_subquery_column_names(&extended_targets, &inner_result.columns, &[])?;
         let mut result = QueryResult::new(outer_column_names);
 
-        // Use FxHashSet for O(1) DISTINCT deduplication
-        let mut seen_hashes: FxHashSet<u64> = if outer_query.distinct {
-            FxHashSet::with_capacity_and_hasher(inner_result.rows.len(), Default::default())
-        } else {
-            FxHashSet::default()
-        };
-
         // The postings this query's own rows keep, for a query over it.
         let mut carrier = (keep_origins && !outer_query.distinct).then(|| {
             OriginCarrier::new(
@@ -664,19 +638,10 @@ impl Executor<'_> {
                 &[],
             )?;
 
-            if outer_query.distinct {
-                // O(1) hash-based deduplication, over the visible columns
-                // only: a hidden sort column must not split duplicates.
-                let row_hash = hash_row(&outer_row[..outer_row.len() - num_hidden]);
-                if seen_hashes.insert(row_hash) {
-                    result.add_row(outer_row);
-                }
-            } else {
-                let origin = carrier
-                    .as_mut()
-                    .and_then(|carrier| carrier.carry(inner_row.origin));
-                result.add_row_with_origin(outer_row, origin);
-            }
+            let origin = carrier
+                .as_mut()
+                .and_then(|carrier| carrier.carry(inner_row.origin));
+            result.add_row_with_origin(outer_row, origin);
         }
 
         // Apply ORDER BY, then remove the hidden columns
@@ -687,6 +652,9 @@ impl Executor<'_> {
         result.columns.truncate(visible_cols);
         for row in &mut result.rows {
             row.truncate(visible_cols);
+        }
+        if outer_query.distinct {
+            result.distinct();
         }
 
         // Apply LIMIT
@@ -707,7 +675,7 @@ impl Executor<'_> {
         let sample = rustledger_core::Transaction::new(date, "").with_synthesized_posting(
             rustledger_core::Posting::new(
                 "Assets:Sample",
-                rustledger_core::Amount::new(rust_decimal::Decimal::ONE, "SAMPLE"),
+                rustledger_core::Amount::new(rustledger_core::Number::ONE, "SAMPLE"),
             ),
         );
         !matches!(
@@ -790,29 +758,6 @@ impl Executor<'_> {
         // A query is aggregate if any SELECT target contains an aggregate function,
         // or if it has an explicit GROUP BY or HAVING clause.
         let is_aggregate = Self::is_aggregate_query(query);
-
-        if is_aggregate {
-            return self.execute_aggregate_from_table(query, table, &column_map);
-        }
-
-        // Find ORDER BY expressions not in SELECT and add as hidden columns.
-        let hidden_targets = self.find_hidden_order_by_targets(query);
-        let num_hidden = hidden_targets.len();
-        let mut extended_targets = query.targets.clone();
-        extended_targets.extend(hidden_targets);
-
-        // Determine column names for the result (including hidden columns)
-        let column_names =
-            self.resolve_subquery_column_names(&extended_targets, &table.columns, &table.hidden)?;
-        let mut result = QueryResult::new(column_names);
-
-        // Use FxHashSet for O(1) DISTINCT deduplication
-        let mut seen_hashes: FxHashSet<u64> = if query.distinct {
-            FxHashSet::with_capacity_and_hasher(table.rows.len(), Default::default())
-        } else {
-            FxHashSet::default()
-        };
-
         // `balance` is a running total over the post-WHERE output stream, in
         // table (entry) order — a streaming window column, not a property of a
         // posting. The materialized table carries an UNFILTERED snapshot, which
@@ -843,11 +788,32 @@ impl Executor<'_> {
         let track_balance = balance_idx.is_some()
             && position_idx.is_some()
             && (selects_all || super::query_references_column(query, "balance"));
+        // An aggregate over filtered postings needs the same running snapshots
+        // as a plain SELECT. Apply WHERE once, before grouping the surviving rows.
+        if is_aggregate && !(track_balance && query.where_clause.is_some()) {
+            return self.execute_aggregate_from_table(query, table, &column_map);
+        }
+        let mut filtered = is_aggregate.then(|| Table {
+            hidden: table.hidden.clone(),
+            ..Table::new(table.columns.clone())
+        });
+        // Find ORDER BY expressions not in SELECT and add as hidden columns.
+        let hidden_targets = self.find_hidden_order_by_targets(query);
+        let num_hidden = hidden_targets.len();
+        let mut extended_targets = query.targets.clone();
+        extended_targets.extend(hidden_targets);
+
+        // Determine column names for the result (including hidden columns)
+        let column_names =
+            self.resolve_subquery_column_names(&extended_targets, &table.columns, &table.hidden)?;
+        let mut result = QueryResult::new(column_names);
+
         // SHARED backing: this is cloned once per output row below, and the
         // clone is what #1086 is about — a contiguous copy per row holds
         // O(rows x lots) positions at once. Structural sharing makes each
         // snapshot O(1) and the chain O(base + deltas).
-        let mut running_balance = Inventory::new_shared();
+        let mut running_balance = super::running_balance::RunningBalance::new();
+        let mut previous_pool_txn: Option<&rustledger_core::Transaction> = None;
 
         // The postings this query's own rows keep, for a query over it.
         let mut carrier = (keep_origins && !query.distinct).then(|| {
@@ -868,13 +834,31 @@ impl Executor<'_> {
             let overridden_row;
             let row = if track_balance {
                 if let Some(Value::Position(pos)) = position_idx.map(|i| &row[i]) {
-                    running_balance
-                        .add((**pos).clone())
-                        .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+                    if let Some((txn, index, method)) = self
+                        .row_posting(row, &column_map, "position")
+                        .and_then(|p| p.pool)
+                    {
+                        if previous_pool_txn.is_some_and(|prev| !std::ptr::eq(prev, txn)) {
+                            running_balance.end_transaction();
+                        }
+                        previous_pool_txn = Some(txn);
+                        running_balance.add(
+                            &txn.postings[index],
+                            txn.date,
+                            (**pos).clone(),
+                            Some(method),
+                        );
+                    } else {
+                        running_balance.add_plain((**pos).clone());
+                    }
                 }
                 let mut r = row.to_vec();
                 if let Some(i) = balance_idx {
-                    r[i] = Value::Inventory(std::sync::Arc::new(running_balance.clone()));
+                    r[i] = Value::Inventory(std::sync::Arc::new(running_balance.snapshot()));
+                }
+                if let Some(rows) = &mut filtered {
+                    rows.add_row_with_origin(r, row.origin.cloned());
+                    continue;
                 }
                 overridden_row = r;
                 TableRow {
@@ -894,25 +878,15 @@ impl Executor<'_> {
                 &table.hidden,
             )?;
 
-            if query.distinct {
-                // DISTINCT should only consider visible columns, not hidden sort columns.
-                let visible: Vec<Value>;
-                let hash_target = if num_hidden > 0 {
-                    visible = result_row[..result_row.len() - num_hidden].to_vec();
-                    &visible
-                } else {
-                    &result_row
-                };
-                let row_hash = hash_row(hash_target);
-                if seen_hashes.insert(row_hash) {
-                    result.add_row(result_row);
-                }
-            } else {
-                let origin = carrier
-                    .as_mut()
-                    .and_then(|carrier| carrier.carry(row.origin));
-                result.add_row_with_origin(result_row, origin);
-            }
+            let origin = carrier
+                .as_mut()
+                .and_then(|carrier| carrier.carry(row.origin));
+            result.add_row_with_origin(result_row, origin);
+        }
+        if let Some(rows) = filtered {
+            let mut grouped = query.clone();
+            grouped.where_clause = None;
+            return self.execute_aggregate_from_table(&grouped, &rows, &column_map);
         }
 
         // Apply ORDER BY
@@ -928,6 +902,9 @@ impl Executor<'_> {
             for row in &mut result.rows {
                 row.truncate(visible_count);
             }
+        }
+        if query.distinct {
+            result.distinct();
         }
 
         // Apply PIVOT BY, in the same pipeline slot `execute_select` uses:
@@ -999,8 +976,8 @@ impl Executor<'_> {
 
         // Group table rows by GROUP BY key.
         // Maintain a Vec of keys in insertion order for deterministic results.
-        let mut group_map: HashMap<String, (Vec<Value>, Vec<TableRow<'_>>)> = HashMap::default();
-        let mut key_order: Vec<String> = Vec::new();
+        let mut group_map: HashMap<Vec<Value>, usize> = HashMap::default();
+        let mut groups: Vec<Vec<TableRow<'_>>> = Vec::new();
 
         for i in 0..table.rows.len() {
             let row = table.row(i);
@@ -1020,20 +997,17 @@ impl Executor<'_> {
                 vec![]
             };
 
-            let key = Self::make_group_key(&key_values);
-            let entry = group_map.entry(key.clone()).or_insert_with(|| {
-                key_order.push(key);
-                (key_values, Vec::new())
+            let idx = group_map.entry(key_values).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
             });
-            entry.1.push(row);
+            groups[*idx].push(row);
         }
 
         // For pure aggregates (no GROUP BY), always produce one row even if no
         // rows matched: COUNT(*) should return 0, SUM/AVG return NULL.
         if group_map.is_empty() && group_by_exprs.is_none() {
-            let empty_key = String::new();
-            group_map.insert(empty_key.clone(), (vec![], vec![]));
-            key_order.push(empty_key);
+            groups.push(Vec::new());
         } else if group_map.is_empty() {
             // No groups, so no rows -- but do NOT return here. ORDER BY and
             // LIMIT are no-ops on an empty result, PIVOT is not: it reshapes
@@ -1059,8 +1033,7 @@ impl Executor<'_> {
 
         // Evaluate aggregate expressions per group and apply HAVING.
         // Iterate in insertion order for deterministic results.
-        for key in key_order {
-            let (_, group_rows) = group_map.remove(&key).expect("key must exist in group_map");
+        for group_rows in groups {
             let mut row = Vec::new();
             for target in &extended_targets {
                 let val =
@@ -1120,6 +1093,9 @@ impl Executor<'_> {
         result.columns.truncate(visible_cols);
         for row in &mut result.rows {
             row.truncate(visible_cols);
+        }
+        if query.distinct {
+            result.distinct();
         }
 
         if let Some(pivot_exprs) = &query.pivot_by {
@@ -1245,11 +1221,12 @@ impl Executor<'_> {
         // through the default FROM's own route, computed here, once, for a
         // row a query reads. Any other column, an alias of some other value
         // included, keeps the value path.
-        if let [Expr::Column(column)] = func.args.as_slice()
-            && let Some(posting) = self.row_posting(row, column_map, column)
-            && let Some(value) = super::posting_function(name_upper, posting)
+        if let [arg] = func.args.as_slice()
+            && let Expr::Column(column) = Self::source_expr(arg)
+            && let Some(source) = self.row_posting(row, column_map, column)
+            && let Some(value) = super::posting_function(name_upper, source.posting)
         {
-            return value;
+            return Ok(value);
         }
 
         // Evaluate function arguments.
@@ -1551,8 +1528,8 @@ impl Executor<'_> {
                             posting,
                             txn.date,
                             p.clone(),
-                            self.account_is_average(&posting.account),
-                        )?;
+                            self.pool_method(&posting.account),
+                        );
                     }
 
                     // Apply AT function if specified, using the at_mode
@@ -1575,17 +1552,15 @@ impl Executor<'_> {
                             // The posting's booked cost, as `cost(position)`
                             // gives it: exact for a `{{T}}` lot (#2425).
                             let value = if let Some(cost) = super::compute_posting_cost(posting) {
-                                cost?
+                                cost
                             } else if let Some(units) = posting.amount() {
                                 // A cost not booked to a number and currency:
-                                // resolve it, checked (this was a bare `*`).
+                                // resolve the cost from the original spec.
                                 if let Some(cost_spec) = &posting.cost
-                                    && let Some(cost) = cost_spec.resolve(units.number, txn.date)
+                                    && let Some(cost) =
+                                        cost_spec.resolve(units.number.clone(), txn.date)
                                 {
-                                    let total = units
-                                        .number
-                                        .checked_mul(cost.number)
-                                        .ok_or_else(|| super::overflow_err(&cost.currency))?;
+                                    let total = &units.number * cost.number;
                                     Value::Amount(Amount::new(total, &cost.currency))
                                 } else {
                                     Value::Amount(units.clone())
@@ -1594,9 +1569,7 @@ impl Executor<'_> {
                                 Value::Null
                             };
                             if let Value::Amount(amount) = &value {
-                                cost_balance
-                                    .add(Position::simple(amount.clone()))
-                                    .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+                                cost_balance.add(Position::simple(amount.clone()));
                             }
                             value
                         }
@@ -1621,24 +1594,18 @@ impl Executor<'_> {
                     // AT mode; that diverged from bean-query, where AT
                     // cost collapses the balance to cost-currency totals
                     // and AT units strips lots from the balance.
-                    // An out-of-range cost basis is reported, not
-                    // clamped: a query cell showing a saturated total is
-                    // indistinguishable from a real one (#1863).
                     let balance_cell = match at_mode {
                         AtMode::Cost => Value::Inventory(std::sync::Arc::new(cost_balance.clone())),
                         AtMode::Units => Value::Inventory(std::sync::Arc::new(
-                            cumulative_balance
-                                .snapshot()?
-                                .at_units()
-                                .map_err(|e| QueryError::Evaluation(e.to_string()))?,
+                            cumulative_balance.snapshot().at_units(),
                         )),
                         AtMode::None => {
-                            Value::Inventory(std::sync::Arc::new(cumulative_balance.snapshot()?))
+                            Value::Inventory(std::sync::Arc::new(cumulative_balance.snapshot()))
                         }
                         AtMode::Other => self.evaluate_function_on_values(
                             at_other.unwrap_or_default(),
                             &[Value::Inventory(std::sync::Arc::new(
-                                cumulative_balance.snapshot()?,
+                                cumulative_balance.snapshot(),
                             ))],
                         )?,
                     };
@@ -1663,11 +1630,11 @@ impl Executor<'_> {
                                 .as_ref()
                                 .map_or_else(String::new, ToString::to_string),
                         ),
-                        Value::Integer(JOURNAL_PAYEE_MAXWIDTH),
+                        Value::Number(JOURNAL_PAYEE_MAXWIDTH.into()),
                     ])?;
                     let narration = Self::maxwidth_on_values(&[
                         Value::String(txn.narration.to_string()),
-                        Value::Integer(JOURNAL_NARRATION_MAXWIDTH),
+                        Value::Number(JOURNAL_NARRATION_MAXWIDTH.into()),
                     ])?;
                     let row = vec![
                         Value::Date(txn.date),
@@ -1726,8 +1693,8 @@ impl Executor<'_> {
         // gave `55`), and `AT currency` failed only on the first row, so an
         // empty selection answered nothing (#2826).
         let sample = Value::Position(Box::new(Position::with_cost(
-            Amount::new(rust_decimal::Decimal::ONE, "X"),
-            rustledger_core::Cost::new(rust_decimal::Decimal::ONE, "Y"),
+            Amount::new(rustledger_core::Number::ONE, "X"),
+            rustledger_core::Cost::new(rustledger_core::Number::ONE, "Y"),
         )));
         match self.evaluate_function_on_values(name, &[sample]) {
             Ok(Value::Amount(_) | Value::Position(_) | Value::Inventory(_)) => Ok(()),
@@ -1889,16 +1856,12 @@ impl Executor<'_> {
                 match at_func.to_uppercase().as_str() {
                     "COST" => {
                         // Sum up cost basis
-                        let cost_inventory = balance
-                            .at_cost()
-                            .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+                        let cost_inventory = balance.at_cost();
                         Value::Inventory(std::sync::Arc::new(cost_inventory))
                     }
                     "UNITS" => {
                         // Just the units (remove cost info)
-                        let units_inventory = balance
-                            .at_units()
-                            .map_err(|e| QueryError::Evaluation(e.to_string()))?;
+                        let units_inventory = balance.at_units();
                         Value::Inventory(std::sync::Arc::new(units_inventory))
                     }
                     // Every other `AT f` returned through
@@ -1913,6 +1876,62 @@ impl Executor<'_> {
         }
 
         Ok(result)
+    }
+
+    fn print_options(&self, text: &mut String) -> Result<(), QueryError> {
+        use rustledger_core::format::escape_string;
+        let mut option = |name: &str, value: &str| {
+            text.push_str(&format!("option \"{name}\" \"{}\"\n", escape_string(value)));
+        };
+        let roots = &self.account_types;
+        let defaults = rustledger_core::AccountTypes::default();
+        for (name, value, default) in [
+            ("name_assets", &roots.assets, defaults.assets),
+            ("name_liabilities", &roots.liabilities, defaults.liabilities),
+            ("name_equity", &roots.equity, defaults.equity),
+            ("name_income", &roots.income, defaults.income),
+            ("name_expenses", &roots.expenses, defaults.expenses),
+        ] {
+            if *value != default {
+                option(name, value);
+            }
+        }
+        if self.booking_method != rustledger_core::BookingMethod::Strict {
+            option("booking_method", &self.booking_method.to_string());
+        }
+        for currency in &self.journal.operating_currency {
+            option("operating_currency", currency);
+        }
+        if self.journal.render_commas {
+            option("render_commas", "TRUE");
+        }
+        if self.journal.raw_plugins.is_some() {
+            option("plugin_processing_mode", "raw");
+        }
+        for (currency, &scale) in &self.journal.display_precision {
+            if scale > rustledger_core::Number::MAX_INPUT_SCALE {
+                return Err(QueryError::Evaluation(format!(
+                    "invalid display precision for {currency}"
+                )));
+            }
+            let mut example = format!("{currency}:");
+            if scale > 0 {
+                example.push_str("0.");
+                example.extend(std::iter::repeat_n('0', scale as usize - 1));
+            }
+            example.push('1');
+            option("display_precision", &example);
+        }
+        if let Some(plugins) = &self.journal.raw_plugins {
+            for name in plugins {
+                let plugin =
+                    rustledger_core::BuiltinPlugin::from_module(name).ok_or_else(|| {
+                        QueryError::Evaluation(format!("unknown built-in plugin {name}"))
+                    })?;
+                text.push_str(&format!("plugin \"{}\"\n", plugin.module()));
+            }
+        }
+        Ok(())
     }
 
     /// Execute a PRINT query.
@@ -1989,6 +2008,9 @@ impl Executor<'_> {
         // with one tree cache for all of them.
         let mut canonicalizer = rustledger_parser::format::Canonicalizer::new();
         let mut previous: Option<std::mem::Discriminant<Directive>> = None;
+        // The query stream also contains the transactions created by pad.
+        // On reload, the original pad will create those again.
+        let mut pads = std::collections::HashSet::new();
         for (index, entry) in self.window_entries(from, self.resolved_directives().enumerate())? {
             let synthesized;
             let directive = match &entry {
@@ -2009,6 +2031,35 @@ impl Executor<'_> {
                 }
             }
 
+            if from.is_none() {
+                let origin = index
+                    .and_then(|i| self.spanned_directives?.get(i))
+                    .map(|s| (s.file_id, s.span));
+                match directive {
+                    Directive::Pad(pad) => {
+                        pads.insert((
+                            origin,
+                            pad.date,
+                            pad.account.clone(),
+                            pad.source_account.clone(),
+                        ));
+                    }
+                    Directive::Transaction(txn) if rustledger_booking::is_synthesized_pad(txn) => {
+                        if let [target, source] = txn.postings.as_slice()
+                            && pads.contains(&(
+                                origin,
+                                txn.date,
+                                target.account.clone(),
+                                source.account.clone(),
+                            ))
+                        {
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             // beancount's `print_entries`: a blank line before every
             // transaction and commodity, and where the directive type
             // changes; the first entry is compared with its own type.
@@ -2017,8 +2068,11 @@ impl Executor<'_> {
                 directive,
                 Directive::Transaction(_) | Directive::Commodity(_)
             ) || previous.is_some_and(|p| p != kind);
-            previous = Some(kind);
             let mut text = String::new();
+            if previous.is_none() && from.is_none() {
+                self.print_options(&mut text)?;
+            }
+            previous = Some(kind);
             if blank {
                 text.push('\n');
             }
@@ -2080,7 +2134,14 @@ impl Executor<'_> {
         let declared = create
             .columns
             .iter()
-            .filter_map(|c| Some((c.name.clone(), c.type_hint.as_ref()?.to_lowercase())))
+            .filter_map(|c| {
+                let hint = c.type_hint.as_ref()?.to_lowercase();
+                let kind = match hint.as_str() {
+                    "int" | "integer" | "decimal" => "number".to_string(),
+                    _ => hint,
+                };
+                Some((c.name.clone(), kind))
+            })
             .collect();
 
         self.tables.insert(&create.table_name, table, declared);
@@ -2101,12 +2162,14 @@ impl Executor<'_> {
         if origins.iter().all(Option::is_none) {
             return Vec::new();
         }
+        let mut saved = FxHashMap::default();
         origins
             .into_iter()
             .map(|origin| {
                 let origin = origin?;
                 Some(RowOrigin {
-                    posting: self.detach_source(origin.posting)?,
+                    sequence: origin.sequence,
+                    posting: self.detach_source(origin.posting, &mut saved)?,
                     columns: origin.columns,
                 })
             })
@@ -2238,7 +2301,6 @@ impl Executor<'_> {
                 match unary.op {
                     UnaryOperator::Neg => match value {
                         Value::Number(n) => Ok(Value::Number(-n)),
-                        Value::Integer(i) => Ok(Value::Integer(-i)),
                         _ => Err(QueryError::Type(
                             "cannot negate non-numeric value".to_string(),
                         )),
@@ -2273,20 +2335,7 @@ impl Executor<'_> {
                             let year = self.evaluate_literal_expr(&func.args[0])?;
                             let month = self.evaluate_literal_expr(&func.args[1])?;
                             let day = self.evaluate_literal_expr(&func.args[2])?;
-                            match (year, month, day) {
-                                (Value::Integer(y), Value::Integer(m), Value::Integer(d)) => {
-                                    if let Some(date) =
-                                        rustledger_core::naive_date(y as i32, m as u32, d as u32)
-                                    {
-                                        Ok(Value::Date(date))
-                                    } else {
-                                        Err(QueryError::Type("invalid date components".to_string()))
-                                    }
-                                }
-                                _ => Err(QueryError::Type(
-                                    "DATE() requires integer arguments".to_string(),
-                                )),
-                            }
+                            Self::date_construct_on_values(&[year, month, day])
                         } else {
                             Err(QueryError::Evaluation(
                                 "DATE() requires 1 or 3 arguments".to_string(),
@@ -2471,7 +2520,7 @@ impl OriginCarrier {
         let mut pass_through = Vec::new();
         let mut index = 0;
         for target in targets {
-            match &target.expr {
+            match Executor::source_expr(&target.expr) {
                 Expr::Wildcard => {
                     for (source, name) in source_columns.iter().enumerate() {
                         if !Executor::wildcard_hidden(name, hidden) {
@@ -2523,6 +2572,7 @@ impl OriginCarrier {
             }
         }?;
         Some(RowOrigin {
+            sequence: origin.sequence,
             posting: origin.posting.clone(),
             columns,
         })

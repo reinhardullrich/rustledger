@@ -376,7 +376,7 @@ pub fn auto_extract(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal::Decimal;
+    use rustledger_core::Number;
     use rustledger_core::{Amount, Posting, Transaction};
     use std::str::FromStr;
 
@@ -420,11 +420,11 @@ mod tests {
         let txn = Transaction::new(date, "Test transaction")
             .with_synthesized_posting(Posting::new(
                 "Assets:Bank",
-                Amount::new(Decimal::from_str("100").unwrap(), "USD"),
+                Amount::new(Number::from_str("100").unwrap(), "USD"),
             ))
             .with_synthesized_posting(Posting::new(
                 "Expenses:Food",
-                Amount::new(Decimal::from_str("-100").unwrap(), "USD"),
+                Amount::new(Number::from_str("-100").unwrap(), "USD"),
             ));
         let directives = vec![Directive::Transaction(txn)];
         let result = ImportResult::new(directives);
@@ -502,11 +502,11 @@ mod tests {
         let txn = Transaction::new(date, "Test")
             .with_synthesized_posting(Posting::new(
                 "Assets:Bank",
-                Amount::new(Decimal::from_str("-50").unwrap(), "USD"),
+                Amount::new(Number::from_str("-50").unwrap(), "USD"),
             ))
             .with_synthesized_posting(Posting::new(
                 "Expenses:Food",
-                Amount::new(Decimal::from_str("50").unwrap(), "USD"),
+                Amount::new(Number::from_str("50").unwrap(), "USD"),
             ));
         Directive::Transaction(txn)
     }
@@ -597,7 +597,7 @@ mod tests {
         let balance = rustledger_core::Balance::new(
             date,
             "Assets:Bank",
-            Amount::new(Decimal::from_str("1000").unwrap(), "USD"),
+            Amount::new(Number::from_str("1000").unwrap(), "USD"),
         );
         let directive = Directive::Balance(balance);
         let fp = directive_fingerprint(&directive);

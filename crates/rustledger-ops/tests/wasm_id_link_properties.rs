@@ -5,7 +5,7 @@
 //! `/` even when the id itself contains `/`.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Directive, Posting, Transaction};
 use rustledger_ops::dedup::{
     FuzzyDedupConfig, WASM_ID_LINK_PREFIX, find_import_duplicates, wasm_id_link,
@@ -66,10 +66,7 @@ fn decode_name(link: &str) -> Option<Vec<u8>> {
 
 fn txn(narration: &str, link: &str) -> Transaction {
     Transaction::new("2024-01-15".parse().unwrap(), narration)
-        .with_synthesized_posting(Posting::new(
-            BANK,
-            Amount::new(Decimal::new(-250, 2), "EUR"),
-        ))
+        .with_synthesized_posting(Posting::new(BANK, Amount::new(Number::new(-250, 2), "EUR")))
         .with_synthesized_posting(Posting::auto("Expenses:Food"))
         .with_link(link)
 }

@@ -21,7 +21,7 @@
 //! — identical `Ok` (matched lots AND cost basis) or identical `Err`.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{
     Amount, BookingMethod, Cost, CostNumber, CostSpec, Inventory, NaiveDate, Position, naive_date,
 };
@@ -41,9 +41,9 @@ fn position_strategy() -> impl Strategy<Value = Position> {
         proptest::option::of(0usize..LABELS.len()),
     )
         .prop_map(|(units, cost, d, label)| {
-            let mut c = Cost::new(Decimal::from(cost), "USD").with_date(day(d));
+            let mut c = Cost::new(Number::from(cost), "USD").with_date(day(d));
             c.label = label.map(|i| LABELS[i].to_string());
-            Position::with_cost(Amount::new(Decimal::from(units), CURRENCY), c)
+            Position::with_cost(Amount::new(Number::from(units), CURRENCY), c)
         })
 }
 
@@ -77,7 +77,7 @@ fn spec_strategy() -> impl Strategy<Value = Option<CostSpec>> {
             ..CostSpec::default()
         })),
         Just(Some(CostSpec::default().with_number(CostNumber::PerUnit {
-            value: Decimal::from(9999),
+            value: Number::from(9999),
         }),)),
         Just(Some(CostSpec {
             merge: true,
@@ -101,11 +101,11 @@ proptest! {
     ) {
         let mut inv = Inventory::new();
         for pos in &positions {
-            inv.add(pos.clone()).expect("fixture fits in Decimal");
+            inv.add(pos.clone());
         }
 
         let currency = if wrong_currency { "MSFT" } else { CURRENCY };
-        let units = Amount::new(Decimal::from(-amount), currency);
+        let units = Amount::new(Number::from(-amount), currency);
 
         let preview = inv.try_reduce(&units, spec.as_ref(), method);
         let mut committed_inv = inv.clone();

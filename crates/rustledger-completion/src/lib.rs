@@ -211,7 +211,17 @@ pub fn classify_context(before_cursor: &str) -> CompletionContext {
                 // marker before the amount is typed). Strip any leading `@`/`{`
                 // so the amount underneath is recognized.
                 let amount = last.trim_start_matches('@').trim_start_matches('{');
-                if amount.is_empty() || amount.parse::<f64>().is_ok() || amount.ends_with('.') {
+                let amount = if amount.ends_with(')') {
+                    posting_content
+                        .rfind('(')
+                        .map_or(amount, |i| posting_content[i..].trim_end())
+                } else {
+                    amount
+                };
+                if amount.is_empty()
+                    || amount.parse::<rustledger_core::Number>().is_ok()
+                    || amount.ends_with('.')
+                {
                     return CompletionContext::ExpectingCurrency;
                 }
             }
@@ -756,6 +766,10 @@ mod tests {
 
     #[test]
     fn classify_expecting_currency() {
+        assert_eq!(
+            ctx("  Assets:Bank  (100 / 3) "),
+            CompletionContext::ExpectingCurrency
+        );
         assert_eq!(
             ctx("  Assets:Bank  100.00 "),
             CompletionContext::ExpectingCurrency

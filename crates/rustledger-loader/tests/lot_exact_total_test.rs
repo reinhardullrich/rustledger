@@ -1,6 +1,6 @@
 //! A lot's sales add up to exactly what it cost (#2425).
 //!
-//! `3 X {{500 USD}}` resolves to a per-unit cost of 500/3, which `Decimal`
+//! `3 X {{500 USD}}` resolves to a per-unit cost of 500/3, which `Number`
 //! rounds to 166.6666666666666666666666667, and `3 ×` that is not 500. A lot
 //! kept only that per-unit cost, so selling it whole was booked at
 //! 500.0000000000000000000000001 and failed against `500 USD` with `residual
@@ -8,7 +8,7 @@
 //! inventory now keeps the lot's exact total: a partial sale takes `units ×
 //! per-unit` and the lot keeps the rest, which the sale that empties it takes.
 
-use rustledger_core::{Decimal, Directive};
+use rustledger_core::{Directive, Number};
 use rustledger_loader::{Ledger, LoadOptions, load};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -27,21 +27,8 @@ fn load_source(source: &str) -> Ledger {
     load(f.path(), &options).expect("the ledger loads")
 }
 
-/// `value` as an integer count of 1e-28, so sums of 28-digit numbers are
-/// exact: adding them as `Decimal`s rounds whenever the sum needs a 29th
-/// digit, which would blur exactly the drift these tests look for. Scaled in
-/// `i128`, since a `Decimal` above ~7.9 cannot itself hold 28 decimals.
-const fn exact(value: Decimal) -> i128 {
-    let shift = 28 - value.scale();
-    value
-        .mantissa()
-        .checked_mul(10_i128.pow(shift))
-        .expect("the test's values fit in i128 at scale 28")
-}
-
-/// The sum of what every booked posting to `account` weighs, by the balance
-/// check's own rule, as [`exact`] units.
-fn weight_sum(ledger: &Ledger, account: &str) -> i128 {
+/// Sum booked weights directly, including repeating fractions.
+fn weight_sum(ledger: &Ledger, account: &str) -> Number {
     ledger
         .directives
         .iter()
@@ -52,13 +39,13 @@ fn weight_sum(ledger: &Ledger, account: &str) -> i128 {
         .flat_map(|t| t.postings.iter())
         .filter(|p| p.account.as_str() == account)
         .map(|p| {
-            let units = p.amount().expect("booked units").number;
+            let units = p.amount().expect("booked units").number.clone();
             let number = p
                 .cost
                 .as_deref()
-                .and_then(|c| c.number)
+                .and_then(|c| c.number.clone())
                 .expect("a booked cost");
-            exact(rustledger_booking::cost_number_weight(units, &number).expect("fits in Decimal"))
+            rustledger_booking::cost_number_weight(units, &number)
         })
         .sum()
 }
@@ -80,7 +67,7 @@ fn a_whole_total_cost_lot_sold_at_its_total_balances() {
 "#,
     );
     assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
-    assert_eq!(weight_sum(&ledger, "Assets:B"), 0);
+    assert_eq!(weight_sum(&ledger, "Assets:B"), Number::ZERO);
 }
 
 /// Deterministic pseudo-random numbers, so the sweep's ledger is the same on
@@ -111,7 +98,7 @@ impl Lcg {
 fn every_generated_lot_sold_down_realizes_exactly_its_total() {
     let mut rng = Lcg(0x2425);
     let mut source = String::from("2024-01-01 open Assets:C\n2024-01-01 open Income:G\n");
-    let mut expected: BTreeMap<String, i128> = BTreeMap::new();
+    let mut expected: BTreeMap<String, Number> = BTreeMap::new();
     for i in 0..200_u64 {
         let method = if i % 2 == 0 { "FIFO" } else { "AVERAGE" };
         let sign: i64 = if i % 4 >= 2 { -1 } else { 1 };
@@ -157,21 +144,31 @@ fn every_generated_lot_sold_down_realizes_exactly_its_total() {
             ));
         }
         assert_eq!(left, 0, "the sales take every unit");
-        expected.insert(account, exact(Decimal::from(cost)));
+        expected.insert(account, Number::from(cost));
     }
 
-    // One loss needs 30 digits after allocating 6 of the last 22 units.
-    // The full lots lost 986059 + 473670 - 27000 = 1432729 USD.
-    // The partial lot lost 19401.81818181818181818181818 USD.
-    // Require rejection of the single inferred amount, then book the
-    // same sale with the full lots' loss written separately.
-    let original = load_source(&source);
-    assert_eq!(original.errors.len(), 1, "{:?}", original.errors);
-    let error = &original.errors[0];
-    assert_eq!(error.code, "BOOK");
-    assert!(error.message.contains("sell 96"), "{error:?}");
-    assert!(error.message.contains("decimal precision"), "{error:?}");
-
+    // The partial lot in the first sale of account 96 loses 213420/11 USD.
+    // Verify the single gain posting, with no manual split.
+    let ledger = load_source(&source);
+    assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
+    let tx = ledger
+        .directives
+        .iter()
+        .find_map(|s| match &s.value {
+            Directive::Transaction(tx) if tx.narration.as_str() == "sell 96" => Some(tx),
+            _ => None,
+        })
+        .unwrap();
+    let gains: Vec<_> = tx
+        .postings
+        .iter()
+        .filter(|p| p.account.as_str() == "Income:G")
+        .collect();
+    assert_eq!(gains.len(), 1);
+    assert_eq!(
+        gains[0].amount().unwrap().number,
+        Number::from(1432729) + Number::from(213420) / 11
+    );
     let sale = source.find("2024-02-01 * \"sell 96\"").unwrap();
     let gain = sale + source[sale..].find("  Income:G\n").unwrap();
     source.insert_str(gain, "  Income:G  1432729 USD\n");
@@ -181,19 +178,19 @@ fn every_generated_lot_sold_down_realizes_exactly_its_total() {
     for account in expected.keys() {
         assert_eq!(
             weight_sum(&ledger, account),
-            0,
+            Number::ZERO,
             "{account}: the lots' purchases and sales net to exactly zero"
         );
     }
 
-    let mut realized: BTreeMap<String, i128> = BTreeMap::new();
+    let mut realized: BTreeMap<String, Number> = BTreeMap::new();
     for g in &ledger.capital_gains {
         let lot_value = if g.short_sale {
             &g.proceeds
         } else {
             &g.cost_basis
         };
-        *realized.entry(g.account.to_string()).or_default() += exact(lot_value.number);
+        *realized.entry(g.account.to_string()).or_default() += lot_value.number.clone();
     }
     assert_eq!(
         realized, expected,
@@ -247,6 +244,6 @@ fn every_whole_sale_is_exact() {
     let ledger = load_source(&source);
     assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
     for account in &accounts {
-        assert_eq!(weight_sum(&ledger, account), 0, "{account}");
+        assert_eq!(weight_sum(&ledger, account), Number::ZERO, "{account}");
     }
 }

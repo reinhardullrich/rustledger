@@ -1,12 +1,12 @@
 //! Transaction validation.
 
-use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
+use rustledger_core::Number;
 use rustledger_core::{Amount, BookingMethod, Inventory, NaiveDate, Posting, Transaction};
 
 use super::helpers::push_account_not_open;
 use crate::error::{ErrorCode, ValidationError};
-use crate::{AccountState, LedgerState, PendingPostingError, ValidationOptions};
+use crate::{AccountState, LedgerState, PendingPostingError};
 
 /// Early-phase transaction validation — runs on pre-booking directives.
 ///
@@ -181,10 +181,7 @@ pub fn validate_transaction_late(
         return;
     }
 
-    // Check transaction balance, computing the tolerances only if the
-    // check reads them. Skipped when booking found this very transaction's
-    // residual exactly zero in every currency (`crate::BookingReuse`): the
-    // check's fast tier, which would return before reporting anything.
+    // Skip recomputation when booking already proved exact balance.
     // Interpolation computes that sum as a by-product, the same weights in
     // the same order (`rustledger_booking::Rollback::residual_zero`); the
     // drift guards (debug builds, and verify mode) recompute it here and
@@ -199,11 +196,7 @@ pub fn validate_transaction_late(
         }
     } else {
         let before = errors.len();
-        validate_transaction_balance(
-            txn,
-            || std::borrow::Cow::Owned(calculate_tolerances(txn, &state.options)),
-            errors,
-        );
+        validate_transaction_balance(txn, errors);
         if errors.len() > before && kept_under_error_recovery(&state.options, location) {
             errors.truncate(before);
         }
@@ -361,7 +354,7 @@ pub fn validate_transaction_structure(
     let is_zero_cost_single = txn.postings.len() == 1
         && txn.postings[0].cost.as_ref().is_some_and(|c| {
             // Either per-unit or total carrying zero counts.
-            c.number.is_some_and(|cn| {
+            c.number.clone().is_some_and(|cn| {
                 cn.per_unit().is_some_and(|n| n.is_zero())
                     || cn.total().is_some_and(|n| n.is_zero())
             })
@@ -436,7 +429,7 @@ pub fn validate_transaction_structure(
     // to per-unit for raw `PerUnit` specs.
     for posting in &txn.postings {
         if let Some(cost) = &posting.cost
-            && let Some(cn) = cost.number
+            && let Some(cn) = cost.number.clone()
         {
             // Read-only destructure: the `BookedCost { total: value, .. }`
             // pattern pulls the user-written `total` out for the negative
@@ -455,7 +448,7 @@ pub fn validate_transaction_structure(
                     ..
                 }) => ("total", value),
                 rustledger_core::CostNumber::Compound { per_unit, total } => {
-                    if per_unit < Decimal::ZERO {
+                    if per_unit < Number::ZERO {
                         ("per-unit", per_unit)
                     } else {
                         ("total", total)
@@ -485,7 +478,7 @@ pub fn validate_transaction_structure(
                 }
                 errors.push(error);
             }
-            if value < Decimal::ZERO {
+            if value < Number::ZERO {
                 let units_str = posting.amount().map_or_else(
                     || "?".to_string(),
                     |a| format!("{} {}", a.number, a.currency),
@@ -598,26 +591,8 @@ pub fn validate_posting_currency(
     }
 }
 
-/// Validate that the transaction balances within tolerance.
-///
-/// Tolerance is calculated per-currency based on:
-/// 1. The quantum (precision) of amounts in postings
-/// 2. Cost-based tolerance when `infer_tolerance_from_cost` is enabled:
-///    each cost or price contributes
-///    `min(units_quantum * tolerance_multiplier * number, 0.5)`, summed per
-///    currency (see [`rustledger_booking::transaction_tolerances`])
-///
-/// `tolerances` is called only when they are read: only a transaction whose
-/// `rust_decimal` residual is not exactly zero is compared against them, and
-/// that is almost none. The validator's walk passes [`calculate_tolerances`],
-/// so a balanced transaction no longer builds a tolerance map it never reads
-/// (~2% of `rledger check`). The tolerances are a pure function of the
-/// transaction, so when they are computed cannot change the result.
-pub fn validate_transaction_balance<'t>(
-    txn: &Transaction,
-    tolerances: impl FnOnce() -> std::borrow::Cow<'t, FxHashMap<rustledger_core::Currency, Decimal>>,
-    errors: &mut Vec<ValidationError>,
-) {
+/// Each currency must have exactly zero residual after booking.
+pub fn validate_transaction_balance(txn: &Transaction, errors: &mut Vec<ValidationError>) {
     // Skip balance checking if there are any empty cost specs (e.g., `{}`).
     // Empty cost specs will have their cost filled in by lot matching during booking,
     // and if there's no matching lot, that error will be reported separately.
@@ -661,40 +636,8 @@ pub fn validate_transaction_balance<'t>(
         return;
     }
 
-    // Fast path: use rust_decimal first. If ALL residuals are exactly zero,
-    // the transaction definitely balances — skip the expensive BigDecimal
-    // calculation. We only skip on exact zero (not "within tolerance")
-    // because Decimal arithmetic can lose precision during cost/price
-    // multiplication, potentially under-reporting a non-zero residual.
-    // `None` = the fast tier's arithmetic left `rust_decimal`'s range, so it
-    // has no opinion; fall through to the exact tier rather than skipping.
-    // Short-circuiting on `None` here would pass an arbitrarily unbalanced
-    // transaction (#1863).
-    let all_zero = rustledger_booking::calculate_residual(txn)
-        .is_some_and(|residuals| residuals.values().all(|r| *r == Decimal::ZERO));
-
-    if all_zero {
-        return;
-    }
-
-    // Slow path: use arbitrary-precision arithmetic for edge cases where
-    // Decimal's 28-digit precision causes false positives.
-    let residuals = rustledger_booking::calculate_residual_precise(txn);
-    let tolerances = tolerances();
-
-    for (currency, residual) in &residuals {
-        // Get the tolerance for this currency, defaulting to 0 (exact balance).
-        // Python beancount uses 0 as default when no posting contributes decimal
-        // precision for a currency (all integer amounts → exact balance required).
-        let tolerance: bigdecimal::BigDecimal = tolerances
-            .get(currency)
-            .map(|d| {
-                use std::str::FromStr;
-                bigdecimal::BigDecimal::from_str(&d.to_string()).unwrap_or_default()
-            })
-            .unwrap_or_default();
-
-        if residual.abs() > tolerance {
+    for (currency, residual) in rustledger_booking::calculate_residual(txn) {
+        if !residual.is_zero() {
             errors.push(ValidationError::new(
                 ErrorCode::TransactionUnbalanced,
                 format!("Transaction does not balance: residual {residual} {currency}"),
@@ -702,27 +645,6 @@ pub fn validate_transaction_balance<'t>(
             ));
         }
     }
-}
-/// Calculate per-currency balance tolerances for a transaction.
-///
-/// Thin wrapper over the canonical
-/// [`rustledger_booking::transaction_tolerances`], wiring in the
-/// ledger-driven knobs from [`ValidationOptions`]. The semantics live in
-/// `rustledger-booking` so every consumer (validator, embedders) shares one
-/// implementation.
-#[must_use]
-pub fn calculate_tolerances(
-    txn: &Transaction,
-    options: &ValidationOptions,
-) -> FxHashMap<rustledger_core::Currency, Decimal> {
-    rustledger_booking::transaction_tolerances(
-        txn,
-        &rustledger_booking::ToleranceOptions {
-            multiplier: options.tolerance_multiplier,
-            infer_from_cost: options.infer_tolerance_from_cost,
-            defaults: &options.inferred_tolerance_default,
-        },
-    )
 }
 
 /// Update inventories with booking validation for each posting.
@@ -834,14 +756,15 @@ fn check_skipped_updates(
 
 /// [`validate_transaction_late`]'s drift guard: a transaction booking
 /// recorded as balanced exactly (`rustledger_booking::Rollback::residual_zero`)
-/// has every currency's fast-tier residual zero. Out of line, as above.
+/// has every currency's exact residual zero. Out of line, as above.
 #[cold]
 #[inline(never)]
 fn check_booked_zero_residual(txn: &Transaction) {
     rustledger_core::verify_assert!(
         rustledger_core::fast_paths::FastPath::ValidateBookingReuse,
         rustledger_booking::calculate_residual(txn)
-            .is_some_and(|residuals| residuals.values().all(rust_decimal::Decimal::is_zero)),
+            .values()
+            .all(rustledger_core::Number::is_zero),
         "booking recorded a zero residual the balance check does not find \
          (the drift guard of rustledger_booking::Rollback::residual_zero): \
          the transaction of {} {:?}\n  {txn:?}",
@@ -896,7 +819,7 @@ fn apply_postings(
             // is `book`'s order; saves the second map lookup. Not for a
             // cost-less posting in general: `AVERAGE` pools cost-less
             // positions too, so adding one ahead of a sale moves its basis.
-            add_posting(inv, posting, units, txn, errors);
+            process_inventory_addition(inv, posting, units, txn);
         } else {
             deferred.push((posting, units));
         }
@@ -904,29 +827,7 @@ fn apply_postings(
 
     for (posting, units) in deferred {
         let inv = crate::account_inventory(inventories, inventory_accounts, &posting.account);
-        add_posting(inv, posting, units, txn, errors);
-    }
-}
-
-/// Add `posting` to `inv`, reporting an overflow as a validation error.
-fn add_posting(
-    inv: &mut Inventory,
-    posting: &Posting,
-    units: &Amount,
-    txn: &Transaction,
-    errors: &mut Vec<ValidationError>,
-) {
-    if let Err(e) = process_inventory_addition(inv, posting, units, txn) {
-        errors.push(
-            ValidationError::new(
-                ErrorCode::ArithmeticOverflow,
-                rustledger_core::BookingError::Overflow(e.clone())
-                    .with_account(posting.account.clone())
-                    .to_string(),
-                txn.date,
-            )
-            .with_context(format!("currency: {}", e.currency)),
-        );
+        process_inventory_addition(inv, posting, units, txn);
     }
 }
 
@@ -979,7 +880,8 @@ pub fn process_inventory_reduction(
                 rustledger_core::BookingError::AmbiguousMatch { .. } => {
                     "Specify cost, date, or label to disambiguate".to_string()
                 }
-                rustledger_core::BookingError::NoMatchingLot { .. }
+                rustledger_core::BookingError::InvalidLotTotal
+                | rustledger_core::BookingError::NoMatchingLot { .. }
                 | rustledger_core::BookingError::CurrencyMismatch { .. }
                 | rustledger_core::BookingError::MergeMismatch { .. }
                 | rustledger_core::BookingError::MergeSpecMismatch { .. }
@@ -987,8 +889,8 @@ pub fn process_inventory_reduction(
                 | rustledger_core::BookingError::AverageSpecDateOrLabel { .. } => {
                     format!("cost spec: {:?}", posting.cost)
                 }
-                rustledger_core::BookingError::Overflow(e) => {
-                    format!("currency: {}", e.currency)
+                rustledger_core::BookingError::ZeroQuantity { currency } => {
+                    format!("currency: {currency}")
                 }
             };
             errors.push(
@@ -1004,231 +906,23 @@ pub fn process_inventory_reduction(
 }
 
 /// Process an inventory addition (buying/adding units).
-///
-/// # Errors
-///
-/// [`rustledger_core::OverflowError`] when the account's running total leaves
-/// `rust_decimal`'s range (#1863).
 pub fn process_inventory_addition(
     inv: &mut Inventory,
     posting: &Posting,
     units: &Amount,
     txn: &Transaction,
-) -> Result<(), rustledger_core::OverflowError> {
+) {
     let position =
         rustledger_core::Position::from_posting(units, posting.cost.as_deref(), txn.date);
 
-    inv.add(position)
-}
-
-/// [`validate_transaction_balance`] against a map computed up front, for the
-/// tests that pin its verdicts.
-#[cfg(test)]
-fn balance_with_map(
-    txn: &Transaction,
-    tolerances: &FxHashMap<rustledger_core::Currency, Decimal>,
-    errors: &mut Vec<ValidationError>,
-) {
-    validate_transaction_balance(txn, || std::borrow::Cow::Borrowed(tolerances), errors);
-}
-
-#[cfg(test)]
-mod tolerance_tests {
-    //! Direct unit tests for `calculate_tolerances` (#1309 cluster 3).
-    //! The semantics now live in `rustledger_booking::transaction_tolerances`;
-    //! these tests exercise the full path through the `ValidationOptions`
-    //! wrapper, pinning the tolerance arithmetic and the per-currency
-    //! default/floor logic against drift on either side.
-    use super::*;
-    use rust_decimal_macros::dec;
-
-    fn cur(s: &str) -> rustledger_core::Currency {
-        rustledger_core::Currency::from(s)
-    }
-
-    fn mk_txn(postings: Vec<Posting>) -> Transaction {
-        let mut t = Transaction::new(rustledger_core::naive_date(2024, 1, 1).unwrap(), "t");
-        for p in postings {
-            t = t.with_synthesized_posting(p);
-        }
-        t
-    }
-
-    #[test]
-    fn decimal_quantum_reflects_scale() {
-        assert_eq!(
-            rustledger_booking::decimal_quantum(dec!(100.00)),
-            dec!(0.01)
-        ); // scale 2
-        assert_eq!(
-            rustledger_booking::decimal_quantum(dec!(10.436)),
-            dec!(0.001)
-        ); // scale 3
-        assert_eq!(rustledger_booking::decimal_quantum(dec!(5)), dec!(1)); // scale 0 -> ONE
-    }
-
-    #[test]
-    fn tolerance_base_is_quantum_times_multiplier_max() {
-        // 10.00 USD -> 0.01 * 0.5 = 0.005; 5.000 USD -> 0.001 * 0.5 = 0.0005;
-        // per-currency max = 0.005. An integer (scale-0) amount contributes
-        // nothing, so CAD gets no tolerance entry at all.
-        let t = calculate_tolerances(
-            &mk_txn(vec![
-                Posting::new("Assets:A", Amount::new(dec!(10.00), "USD")),
-                Posting::new("Assets:B", Amount::new(dec!(5.000), "USD")),
-                Posting::new("Assets:C", Amount::new(dec!(100), "CAD")),
-            ]),
-            &ValidationOptions::default(),
-        );
-        assert_eq!(t.get(&cur("USD")), Some(&dec!(0.005)));
-        assert!(
-            !t.contains_key(&cur("CAD")),
-            "integer-only currency gets no tolerance"
-        );
-        assert_eq!(t.len(), 1);
-    }
-
-    #[test]
-    fn tolerance_cost_inferred_is_units_quantum_times_mult_times_cost() {
-        // infer_from_cost: 10.00 STK {2.00 USD}
-        //   units_quantum 0.01 * 0.5 = 0.005; * cost_per_unit 2.00 = 0.01.
-        let opts = ValidationOptions {
-            infer_tolerance_from_cost: true,
-            ..ValidationOptions::default()
-        };
-        let p = Posting::new("Assets:Stock", Amount::new(dec!(10.00), "STK")).with_cost(
-            rustledger_core::CostSpec::empty()
-                .with_number(rustledger_core::CostNumber::PerUnit { value: dec!(2.00) })
-                .with_currency("USD"),
-        );
-        let t = calculate_tolerances(&mk_txn(vec![p]), &opts);
-        // USD from the cost; STK from the units-quantum base (0.01 * 0.5).
-        // Assert the whole map so an unexpected/missing entry is caught.
-        assert_eq!(t.get(&cur("USD")), Some(&dec!(0.01)));
-        assert_eq!(t.get(&cur("STK")), Some(&dec!(0.005)));
-        assert_eq!(t.len(), 2);
-    }
-
-    #[test]
-    fn tolerance_price_inferred_is_units_quantum_times_mult_times_price() {
-        // Price inference (still gated by `infer_tolerance_from_cost`):
-        // 10.00 STK @ 3.00 USD -> USD 0.005 * 3.00 = 0.015; STK keeps its
-        // 0.01 * 0.5 = 0.005 units-quantum base.
-        let opts = ValidationOptions {
-            infer_tolerance_from_cost: true,
-            ..ValidationOptions::default()
-        };
-        let p = Posting::new("Assets:Stock", Amount::new(dec!(10.00), "STK")).with_price(
-            rustledger_core::PriceAnnotation::unit(Amount::new(dec!(3.00), "USD")),
-        );
-        let t = calculate_tolerances(&mk_txn(vec![p]), &opts);
-        assert_eq!(t.get(&cur("USD")), Some(&dec!(0.015)));
-        assert_eq!(t.get(&cur("STK")), Some(&dec!(0.005)));
-        assert_eq!(t.len(), 2);
-    }
-
-    #[test]
-    fn tolerance_per_currency_default_acts_as_floor() {
-        // Default 0.1 for USD exceeds the computed 0.005 -> floor wins.
-        let mut opts = ValidationOptions::default();
-        opts.inferred_tolerance_default
-            .insert("USD".to_string(), dec!(0.1));
-        let t = calculate_tolerances(
-            &mk_txn(vec![Posting::new(
-                "Assets:A",
-                Amount::new(dec!(10.00), "USD"),
-            )]),
-            &opts,
-        );
-        assert_eq!(t.get(&cur("USD")), Some(&dec!(0.1)));
-        assert_eq!(t.len(), 1, "only the USD currency should appear");
-    }
-
-    /// #2685: `*` is beancount's fallback for a currency with no tolerance,
-    /// not a floor: it reaches integer-only USD but leaves cents-written USD
-    /// at its inferred 0.005.
-    #[test]
-    fn tolerance_wildcard_default_is_the_fallback_for_currencies_without_one() {
-        let mut opts = ValidationOptions::default();
-        opts.inferred_tolerance_default
-            .insert("*".to_string(), dec!(0.2));
-        let t = calculate_tolerances(
-            &mk_txn(vec![Posting::new("Assets:A", Amount::new(dec!(10), "USD"))]),
-            &opts,
-        );
-        assert_eq!(t.get(&cur("USD")), Some(&dec!(0.2)));
-        assert_eq!(t.len(), 1, "only the USD currency should appear");
-        let t = calculate_tolerances(
-            &mk_txn(vec![Posting::new(
-                "Assets:A",
-                Amount::new(dec!(10.00), "USD"),
-            )]),
-            &opts,
-        );
-        assert_eq!(t.get(&cur("USD")), Some(&dec!(0.005)));
-    }
-
-    /// #2554 pinned the `Decimal::MAX` clamp of a cost/price tolerance past
-    /// the range here: 22 prices of `MAX` gave a true USD tolerance of
-    /// `22 x 0.05 x MAX = 1.1 MAX`. Since #2717 each contribution is capped
-    /// at beancount's `MAXIMUM_TOLERANCE`, so the tolerance is `22 x 0.5 =
-    /// 11`, exactly, end to end through the balance validator, whose residual
-    /// is EXACT and can itself pass `MAX`:
-    /// - a residual of 11 passes, and one of 11.1 fails;
-    /// - residuals of `0.5 MAX`, `MAX` and past `MAX` all fail.
-    #[test]
-    fn the_capped_tolerance_never_passes_an_imbalance_the_true_one_fails() {
-        let max = Decimal::MAX;
-        let opts = ValidationOptions {
-            infer_tolerance_from_cost: true,
-            ..ValidationOptions::default()
-        };
-        let unbalanced = |cash: &[Decimal]| {
-            let mut postings: Vec<Posting> = (0..22)
-                .map(|i| {
-                    let units = if i % 2 == 0 { dec!(0.1) } else { dec!(-0.1) };
-                    Posting::new("Assets:Stock", Amount::new(units, "CORP")).with_price(
-                        rustledger_core::PriceAnnotation::unit(Amount::new(max, "USD")),
-                    )
-                })
-                .collect();
-            for &n in cash {
-                postings.push(Posting::new("Assets:Cash", Amount::new(n, "USD")));
-            }
-            let txn = mk_txn(postings);
-            let tolerances = calculate_tolerances(&txn, &opts);
-            assert_eq!(
-                tolerances.get(&cur("USD")),
-                Some(&dec!(11)),
-                "22 capped 0.5s"
-            );
-            let mut errors = Vec::new();
-            balance_with_map(&txn, &tolerances, &mut errors);
-            errors
-                .iter()
-                .filter(|e| e.code == ErrorCode::TransactionUnbalanced)
-                .count()
-        };
-        let half = Decimal::from_str_exact("39614081257132168796771975167").unwrap();
-        let twentieth = Decimal::from_str_exact("3961408125713216879677197517").unwrap();
-        assert_eq!(unbalanced(&[dec!(11)]), 0, "within the capped sum");
-        assert_eq!(unbalanced(&[dec!(11.1)]), 1, "past the capped sum");
-        assert_eq!(unbalanced(&[half]), 1, "0.5 MAX");
-        assert_eq!(unbalanced(&[max]), 1, "MAX");
-        assert_eq!(unbalanced(&[max, twentieth]), 1, "past MAX");
-    }
+    inv.add(position);
 }
 
 #[cfg(test)]
 mod validator_comparison_tests {
-    //! #1309 follow-up: kill the comparison-operator mutants in the
-    //! structure / lifecycle / balance validators (the survivors in
-    //! transaction.rs outside `calculate_tolerances`). Each test pins a
-    //! boundary case so a `<`/`>` -> `<=`/`>=`/`==` mutation flips an
-    //! observable error.
     use super::*;
     use crate::AccountState;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     fn d(y: i32, m: u32, day: u32) -> rustledger_core::NaiveDate {
         rustledger_core::naive_date(y, m, day).unwrap()
@@ -1279,80 +973,22 @@ mod validator_comparison_tests {
         );
     }
 
-    // ---- validate_transaction_balance: `residual.abs() > tolerance`
-
-    fn usd_tol(t: Decimal) -> FxHashMap<rustledger_core::Currency, Decimal> {
-        let mut m = FxHashMap::default();
-        m.insert(rustledger_core::Currency::from("USD"), t);
-        m
-    }
-
     #[test]
-    fn balance_residual_equal_to_tolerance_is_ok() {
-        // residual exactly == tolerance must NOT error. Kills `>` -> `>=`.
-        let txn = Transaction::new(d(2024, 1, 1), "edge")
-            .with_synthesized_posting(Posting::new("Assets:A", Amount::new(dec!(0.01), "USD")));
-        let mut errs = Vec::new();
-        balance_with_map(&txn, &usd_tol(dec!(0.01)), &mut errs);
+    fn exact_residual_required_in_each_currency() {
+        let txn = Transaction::new(d(2024, 1, 1), "different currencies")
+            .with_synthesized_posting(Posting::new("Assets:A", Amount::new(dec!(0.001), "USD")))
+            .with_synthesized_posting(Posting::new("Assets:B", Amount::new(dec!(-0.001), "EUR")));
+        let mut errors = Vec::new();
+        validate_transaction_balance(&txn, &mut errors);
+        assert_eq!(errors.len(), 2);
         assert!(
-            !has(&errs, ErrorCode::TransactionUnbalanced),
-            "a residual exactly at tolerance must pass: {errs:?}"
+            errors
+                .iter()
+                .all(|e| e.code == ErrorCode::TransactionUnbalanced)
         );
     }
 
-    #[test]
-    fn balance_residual_above_tolerance_errors() {
-        let txn = Transaction::new(d(2024, 1, 1), "unbalanced")
-            .with_synthesized_posting(Posting::new("Assets:A", Amount::new(dec!(0.02), "USD")));
-        let mut errs = Vec::new();
-        balance_with_map(&txn, &usd_tol(dec!(0.01)), &mut errs);
-        assert!(
-            has(&errs, ErrorCode::TransactionUnbalanced),
-            "a residual above tolerance must error: {errs:?}"
-        );
-    }
-
-    /// The validator's walk computes the tolerances only for a transaction
-    /// whose residual is not exactly zero, and its verdict is the one the
-    /// eagerly computed map gives.
-    #[test]
-    fn test_validate_transaction_balance_reads_tolerances_only_off_zero() {
-        let balanced = Transaction::new(d(2024, 1, 1), "balanced")
-            .with_synthesized_posting(Posting::new("Assets:A", Amount::new(dec!(0.02), "USD")))
-            .with_synthesized_posting(Posting::new("Assets:B", Amount::new(dec!(-0.02), "USD")));
-        let mut errs = Vec::new();
-        validate_transaction_balance(
-            &balanced,
-            || panic!("a zero residual must not compute tolerances"),
-            &mut errs,
-        );
-        assert!(errs.is_empty(), "{errs:?}");
-
-        let opts = ValidationOptions::default();
-        for second in [dec!(-0.015), dec!(-0.025), dec!(-0.026), dec!(-0.03)] {
-            let txn = Transaction::new(d(2024, 1, 1), "off zero")
-                .with_synthesized_posting(Posting::new("Assets:A", Amount::new(dec!(0.02), "USD")))
-                .with_synthesized_posting(Posting::new("Assets:B", Amount::new(second, "USD")));
-            let mut eager = Vec::new();
-            balance_with_map(&txn, &calculate_tolerances(&txn, &opts), &mut eager);
-            let mut called = false;
-            let mut lazy = Vec::new();
-            validate_transaction_balance(
-                &txn,
-                || {
-                    called = true;
-                    std::borrow::Cow::Owned(calculate_tolerances(&txn, &opts))
-                },
-                &mut lazy,
-            );
-            assert!(called, "{second}");
-            assert_eq!(format!("{eager:?}"), format!("{lazy:?}"), "{second}");
-        }
-    }
-
-    // ---- validate_transaction_structure: `value < Decimal::ZERO` (cost)
-
-    fn cost_posting(cost: Decimal) -> Posting {
+    fn cost_posting(cost: Number) -> Posting {
         Posting::new("Assets:Stock", Amount::new(dec!(10), "STK")).with_cost(
             rustledger_core::CostSpec::empty()
                 .with_number(rustledger_core::CostNumber::PerUnit { value: cost })
@@ -1390,12 +1026,12 @@ mod validator_comparison_tests {
     /// only are not, as in beancount (bean-check 3.2.3).
     #[test]
     fn test_validate_transaction_structure_zero_units_at_cost() {
-        let at_cost = |units: Decimal, spec: rustledger_core::CostSpec| {
+        let at_cost = |units: Number, spec: rustledger_core::CostSpec| {
             Transaction::new(d(2024, 1, 1), "zero").with_synthesized_posting(
                 Posting::new("Assets:Stock", Amount::new(units, "STK")).with_cost(spec),
             )
         };
-        let per_unit = |v: Decimal| {
+        let per_unit = |v: Number| {
             rustledger_core::CostSpec::empty()
                 .with_number(rustledger_core::CostNumber::PerUnit { value: v })
                 .with_currency("USD")

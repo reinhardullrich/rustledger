@@ -22,9 +22,8 @@
 //!   Equity:Opening-Balances -1000.00 USD
 //! ```
 
-use bigdecimal::BigDecimal;
-use rust_decimal::Decimal;
 use rustc_hash::{FxHashMap, FxHashSet};
+use rustledger_core::Number;
 use rustledger_core::{
     Account, Amount, Cost, Currency, Directive, NaiveDate, Position, Posting, Spanned, Transaction,
 };
@@ -57,9 +56,7 @@ pub fn is_synthesized_pad(txn: &Transaction) -> bool {
             .starts_with(SYNTH_PAD_NARRATION_PREFIX)
 }
 
-/// Whether, and with which tolerance, a pad expansion inserts padding: the
-/// one input every pad computation and balance view here takes besides the
-/// directives.
+/// Whether the ledger inserts explicitly requested pad entries.
 ///
 /// Beancount pads through its `beancount.ops.pad` plugin. It adds that
 /// plugin to every load in its default `plugin_processing_mode`; under
@@ -73,40 +70,25 @@ pub fn is_synthesized_pad(txn: &Transaction) -> bool {
 ///
 /// Built from a ledger's options by `rustledger_loader::Options::padding`;
 /// [`Self::DEFAULT`] is for a caller holding no ledger options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Padding {
-    tolerance_multiplier: Decimal,
     inserted: bool,
 }
 
 impl Padding {
-    /// Padding inserted with beancount's default `tolerance_multiplier`
-    /// ([`crate::DEFAULT_TOLERANCE_MULTIPLIER`]): the default mode's, for a
-    /// ledger with no options.
-    pub const DEFAULT: Self = Self::new(crate::DEFAULT_TOLERANCE_MULTIPLIER, true);
+    /// Insert explicitly requested pads.
+    pub const DEFAULT: Self = Self::new(true);
 
-    /// A ledger's padding: `tolerance_multiplier` is its option of that
-    /// name (a difference within a balance's tolerance is not padded,
-    /// [`balance_tolerance`]); `inserted` is whether beancount's `pad`
-    /// plugin runs for it.
+    /// Select whether the pad plugin runs.
     #[must_use]
-    pub const fn new(tolerance_multiplier: Decimal, inserted: bool) -> Self {
-        Self {
-            tolerance_multiplier,
-            inserted,
-        }
+    pub const fn new(inserted: bool) -> Self {
+        Self { inserted }
     }
 
     /// Whether padding is inserted at all.
     #[must_use]
-    pub const fn is_inserted(self) -> bool {
+    pub fn is_inserted(self) -> bool {
         self.inserted
-    }
-
-    /// The `tolerance_multiplier` a padding amount is measured with.
-    #[must_use]
-    pub const fn tolerance_multiplier(self) -> Decimal {
-        self.tolerance_multiplier
     }
 }
 
@@ -128,9 +110,7 @@ pub struct PadResult {
     /// Beancount gives a padding entry the `pad`'s source location and its
     /// postings the `balance`'s, so a query reports both (#2825).
     pub padding_origins: Vec<PadOrigin>,
-    /// Any errors encountered during pad processing: running totals and pad
-    /// amounts out of range (#1863), beancount's "Attempt to pad an entry
-    /// with cost" once per lot at cost ([`PaddedAtCost`]), and unused pads.
+    /// Errors for unused pads and padding lots held at cost.
     pub errors: Vec<PadError>,
 }
 
@@ -172,46 +152,6 @@ impl PadError {
     }
 }
 
-/// Multiplier beancount applies to a `balance`'s inferred tolerance: twice
-/// the `tolerance_multiplier` option (`beancount/ops/balance.py`,
-/// `get_balance_tolerance`).
-const BALANCE_TOLERANCE_MULTIPLIER: Decimal = Decimal::TWO;
-
-/// The tolerance a `balance` assertion of `expected` is checked with.
-///
-/// A `pad` measures its difference against it too: this is beancount's
-/// `get_balance_tolerance`, which both its balance check and its `pad`
-/// plugin call.
-///
-/// - `explicit`: the `~ tolerance` written on the directive, which always
-///   wins.
-/// - `tolerance_multiplier`: the `tolerance_multiplier` option (default
-///   0.5, [`crate::DEFAULT_TOLERANCE_MULTIPLIER`]).
-///
-/// Otherwise the tolerance is `tolerance_multiplier * 2` units of the
-/// asserted amount's last digit, and zero for an integer amount, which must
-/// match exactly.
-///
-/// CANONICAL: the balance check in `rustledger-validate` and [`plan_pads`]
-/// both call this, so a difference a pad leaves alone is one the check
-/// passes (#2901).
-#[must_use]
-pub fn balance_tolerance(
-    expected: Decimal,
-    explicit: Option<Decimal>,
-    tolerance_multiplier: Decimal,
-) -> Decimal {
-    if let Some(t) = explicit {
-        return t;
-    }
-    let scale = expected.scale();
-    if scale > 0 {
-        tolerance_multiplier * BALANCE_TOLERANCE_MULTIPLIER * Decimal::new(1, scale)
-    } else {
-        Decimal::ZERO
-    }
-}
-
 /// The pad rule, beancount's `pad` plugin (`beancount/ops/pad.py`).
 ///
 /// Each account with a `pad` is a pad group, walked on its own:
@@ -229,8 +169,7 @@ pub fn balance_tolerance(
 ///   next `pad` (`padded_lots`), whatever its difference, and so does a
 ///   balance on a sub-account: `pad A`, `balance A:B 30` (held),
 ///   `balance A 100` pads nothing and fails the second balance.
-/// - A pad inserts padding only for a difference beyond the balance's
-///   tolerance ([`balance_tolerance`]). A pad that never inserts padding is
+/// - A pad inserts the exact difference. An unused pad is
 ///   an `Unused Pad entry`, even if a balance reached it.
 ///
 /// The padding goes into the group's account, whichever account the balance
@@ -275,7 +214,7 @@ struct PadGroup {
     /// balance reads its amount without summing the subtree.
     real: RunningTotals,
     /// The padding this group has inserted, per currency.
-    padded: FxHashMap<Currency, Decimal>,
+    padded: FxHashMap<Currency, Number>,
     /// Beancount's `pad_balance` itself: the real postings under the account
     /// and the group's own padding, as positions (lots at cost included) in
     /// the order they came. The "pad an entry with cost" check reads it.
@@ -283,44 +222,15 @@ struct PadGroup {
 }
 
 /// Running units per currency, by hash, so a group holding many currencies
-/// stays linear. A total that leaves `Decimal`'s range (#1863) carries on in
-/// `BigDecimal`, so it never needs re-summing, and reads as unrepresentable
-/// only while it is out of range.
-///
-/// Stricter than Python, on purpose: beancount sums `pad_balance` in a
-/// 28-digit `decimal` context, so a total that passes through
-/// `100000000000000000000000000001` rounds the trailing 1 away and pads it
-/// back later; this keeps it exact. Pinned by
-/// `test_plan_pads_keeps_an_overflowed_total_exact`.
+/// stays linear. Number promotes and reduces each running sum as needed.
 #[derive(Debug, Default)]
-struct RunningTotals {
-    fast: FxHashMap<Currency, Decimal>,
-    wide: FxHashMap<Currency, BigDecimal>,
-}
-
+struct RunningTotals(FxHashMap<Currency, Number>);
 impl RunningTotals {
-    fn add(&mut self, currency: &Currency, number: Decimal) {
-        if let Some(wide) = self.wide.get_mut(currency) {
-            *wide += rustledger_core::to_bigdecimal(number);
-            return;
-        }
-        let total = self.fast.entry(currency.clone()).or_default();
-        if let Some(sum) = total.checked_add(number) {
-            *total = sum;
-        } else {
-            let wide =
-                rustledger_core::to_bigdecimal(*total) + rustledger_core::to_bigdecimal(number);
-            self.fast.remove(currency);
-            self.wide.insert(currency.clone(), wide);
-        }
+    fn add(&mut self, currency: &Currency, number: Number) {
+        *self.0.entry(currency.clone()).or_default() += number;
     }
-
-    /// The total of `currency`, or `None` when it cannot be represented.
-    fn get(&self, currency: &Currency) -> Option<Decimal> {
-        match self.wide.get(currency) {
-            None => Some(self.fast.get(currency).copied().unwrap_or_default()),
-            Some(wide) => rustledger_core::decimal_from_big_exact(wide),
-        }
+    fn get(&self, currency: &Currency) -> Number {
+        self.0.get(currency).cloned().unwrap_or_default()
     }
 }
 
@@ -340,7 +250,7 @@ type LotKey = (Currency, Option<Cost>);
 struct GroupInventory {
     /// Each lot's place in `order`, its units, and the cost it prints with
     /// (equal to the key's, but as last written).
-    lots: FxHashMap<LotKey, (u64, Decimal, Option<Cost>)>,
+    lots: FxHashMap<LotKey, (u64, Number, Option<Cost>)>,
     /// The lots, by the order they were added.
     order: BTreeMap<u64, LotKey>,
     next: u64,
@@ -349,7 +259,7 @@ struct GroupInventory {
 }
 
 impl GroupInventory {
-    fn add(&mut self, currency: &Currency, cost: Option<&Cost>, number: Decimal) {
+    fn add(&mut self, currency: &Currency, cost: Option<&Cost>, number: Number) {
         #[cfg(test)]
         tests::WORK.with(|n| n.set(n.get() + 1));
         let key: LotKey = (currency.clone(), cost.cloned());
@@ -364,13 +274,7 @@ impl GroupInventory {
             }
             return;
         };
-        // Python's `decimal` keeps a sum's scale (`1.00 + 1.00` is `2.00`),
-        // which the printed inventory shows. A lot that leaves the range is
-        // left as it was: the running total (`RunningTotals`) is what pads,
-        // and the account's own overflow is reported on its posting.
-        let Some(sum) = rustledger_core::checked_add_python_scale(*units, number) else {
-            return;
-        };
+        let sum = &*units + number;
         if sum.is_zero() {
             let slot = *slot;
             self.order.remove(&slot);
@@ -401,7 +305,7 @@ impl GroupInventory {
                 #[cfg(test)]
                 tests::WORK.with(|n| n.set(n.get() + 1));
                 Some(Position {
-                    units: Amount::new(*units, &key.0),
+                    units: Amount::new(units.clone(), &key.0),
                     cost: cost.clone(),
                 })
             })
@@ -425,15 +329,12 @@ struct TrackedPad {
 /// What a pad group does for a balance.
 enum PadAction {
     /// Nothing is padded: the group has no active pad open to the currency,
-    /// or the difference is within the balance's tolerance. The currency is
+    /// or the assertion already holds. The currency is
     /// used up all the same.
     Compare,
     /// Pad this amount into the group's account, and its negation out of the
     /// active pad's source.
-    Pad(Decimal),
-    /// The group's amount, or the difference, cannot be represented: nothing
-    /// is padded, and the caller reports it (#1863).
-    Unrepresentable,
+    Pad(Number),
 }
 
 impl PadTracker {
@@ -581,8 +482,8 @@ impl PadTracker {
         }
         for prefix in prefixes(account.as_str()) {
             if let Some(group) = self.groups.get_mut(prefix) {
-                group.real.add(&units.currency, units.number);
-                group.held.add(&units.currency, cost, units.number);
+                group.real.add(&units.currency, units.number.clone());
+                group.held.add(&units.currency, cost, units.number.clone());
             }
         }
     }
@@ -600,7 +501,7 @@ impl PadTracker {
     }
 
     /// Apply the rule for the group of `group_account` to a `balance` of
-    /// `asserted`, checked with `tolerance`.
+    /// `asserted`.
     ///
     /// Returns what to do, and the active pad when the group can pad. When
     /// it pads a currency the group holds at cost, also beancount's "pad an
@@ -610,7 +511,6 @@ impl PadTracker {
         &mut self,
         group_account: &Account,
         asserted: &Amount,
-        tolerance: Decimal,
     ) -> (PadAction, Option<(&TrackedPad, Option<PaddedAtCost>)>) {
         let Some(group) = self.groups.get_mut(group_account) else {
             return (PadAction::Compare, None);
@@ -621,31 +521,23 @@ impl PadTracker {
         let Some(active) = group.active.filter(|_| fresh) else {
             return (PadAction::Compare, None);
         };
-        let own_padding = group.padded.get(currency).copied().unwrap_or_default();
+        let own_padding = group.padded.get(currency).cloned().unwrap_or_default();
         let mut at_cost = None;
-        let action = match group
-            .real
-            .get(currency)
-            .and_then(|r| r.checked_add(own_padding))
-            .and_then(|current| asserted.number.checked_sub(current))
-        {
-            None => PadAction::Unrepresentable,
-            Some(difference) if difference.abs() <= tolerance => PadAction::Compare,
-            Some(difference) => match own_padding.checked_add(difference) {
-                None => PadAction::Unrepresentable,
-                Some(padded) => {
-                    let lots = group.held.lots_at_cost(currency);
-                    if lots > 0 {
-                        at_cost = Some(PaddedAtCost {
-                            lots,
-                            balance: group.held.render(),
-                        });
-                    }
-                    group.padded.insert(currency.clone(), padded);
-                    self.pads[active].used = true;
-                    PadAction::Pad(difference)
-                }
-            },
+        let difference = &asserted.number - (group.real.get(currency) + &own_padding);
+        let action = if difference.is_zero() {
+            PadAction::Compare
+        } else {
+            let padded = own_padding + &difference;
+            let lots = group.held.lots_at_cost(currency);
+            if lots > 0 {
+                at_cost = Some(PaddedAtCost {
+                    lots,
+                    balance: group.held.render(),
+                });
+            }
+            group.padded.insert(currency.clone(), padded);
+            self.pads[active].used = true;
+            PadAction::Pad(difference)
         };
         (action, Some((&self.pads[active], at_cost)))
     }
@@ -654,21 +546,7 @@ impl PadTracker {
     /// inventory, as beancount adds it to `pad_balance`.
     fn padded(&mut self, group_account: &Account, units: &Amount) {
         if let Some(group) = self.groups.get_mut(group_account) {
-            group.held.add(&units.currency, None, units.number);
-        }
-    }
-
-    /// Take back `difference` of `currency` from the padding of
-    /// `group_account`'s group: padding [`Self::balance`] planned that could
-    /// not be applied. It restores a total that existed a moment ago, so it
-    /// cannot overflow.
-    fn retract(&mut self, group_account: &Account, currency: &Currency, difference: Decimal) {
-        if let Some(padded) = self
-            .groups
-            .get_mut(group_account)
-            .and_then(|group| group.padded.get_mut(currency))
-        {
-            *padded -= difference;
+            group.held.add(&units.currency, None, units.number.clone());
         }
     }
 }
@@ -709,33 +587,6 @@ impl PaddedAtCost {
     }
 }
 
-/// The units of `currency` in `totals`.
-fn units_of(totals: &Totals, currency: &Currency) -> Decimal {
-    totals
-        .iter()
-        .find(|(c, _)| c == currency)
-        .map_or(Decimal::ZERO, |(_, n)| *n)
-}
-
-/// Add `number` `currency` to `totals`. A total that would leave the
-/// representable range is left as it was and reported (#1863).
-fn add_units(
-    totals: &mut Totals,
-    currency: &Currency,
-    number: Decimal,
-) -> Result<(), rustledger_core::OverflowError> {
-    if let Some((_, total)) = totals.iter_mut().find(|(c, _)| c == currency) {
-        *total = total
-            .checked_add(number)
-            .ok_or_else(|| rustledger_core::OverflowError {
-                currency: currency.clone(),
-            })?;
-    } else {
-        totals.push((currency.clone(), number));
-    }
-    Ok(())
-}
-
 /// The padding beancount inserts for a ledger, from [`plan_pads`].
 ///
 /// This is the one pad computation. [`process_pads`] turns it into the
@@ -753,12 +604,6 @@ pub struct PadPlan {
     pub paddings: Vec<PlannedPadding>,
     /// The pads that inserted no padding (`Unused Pad entry`), in walk order.
     pub unused: Vec<UnusedPad>,
-    /// Pad amounts that could not be computed or applied (#1863), each with
-    /// the index of the balance it was for: no padding is planned for them.
-    pub failed: Vec<(usize, PadError)>,
-    /// Running balances that left the representable range on a posting. The
-    /// validator reports these itself, from its own inventories.
-    pub inventory_errors: Vec<PadError>,
 }
 
 /// One padding entry of a [`PadPlan`]: `units` into `target`, their
@@ -889,8 +734,6 @@ where
 /// `sorted` must be in booking order ([`rustledger_core::booking_sort_key`]),
 /// each directive with its index in the caller's input (the indices
 /// [`PadOrigin`] and [`UnusedPad`] report) and its [`SourcePosition`].
-/// `tolerance_multiplier` is the ledger's `tolerance_multiplier` option,
-/// which a balance's tolerance derives from ([`balance_tolerance`]).
 ///
 /// Inventories track every account a posting names, opened or not, as
 /// beancount's padding reads every posting: tracking only opened accounts
@@ -903,12 +746,11 @@ where
 /// which decides the order a transaction's postings enter a group, is
 /// beancount's entry order instead (by the lines), as its
 /// `realization.postings_by_account` meets them.
-pub fn plan_pads<'a, I>(sorted: I, tolerance_multiplier: Decimal) -> PadPlan
+pub fn plan_pads<'a, I>(sorted: I) -> PadPlan
 where
     I: IntoIterator<Item = (usize, &'a Directive, SourcePosition)>,
 {
     let sorted: Vec<(usize, &Directive, SourcePosition)> = sorted.into_iter().collect();
-    let mut inventories = PadInventories::default();
     // A group for every account a `pad` names, before the walk, so each
     // group holds every posting under it from the first one, as beancount's
     // `pad_balance` does.
@@ -939,30 +781,12 @@ where
             Directive::Transaction(txn) => {
                 let mut posted = Vec::new();
                 for posting in &txn.postings {
-                    if let Some(units) = posting.amount() {
-                        // A running balance that leaves range makes every pad
-                        // measured against it wrong, so report it here rather
-                        // than pad from a clamped total (#1863).
-                        match inventories.add(&posting.account, &units.currency, units.number) {
-                            // The lot as booking resolved it, the canonical
-                            // way (`Position::from_posting`), when the posting
-                            // falls in a group that can read it.
-                            Ok(()) if pads.covers(&posting.account) => {
-                                let position = Position::from_posting(
-                                    units,
-                                    posting.cost.as_deref(),
-                                    txn.date,
-                                );
-                                posted.push((&posting.account, units, position.cost));
-                            }
-                            Ok(()) => {}
-                            Err(e) => {
-                                plan.inventory_errors.push(
-                                    PadError::new(txn.date, e.to_string())
-                                        .with_account(posting.account.clone()),
-                                );
-                            }
-                        }
+                    if let Some(units) = posting.amount()
+                        && pads.covers(&posting.account)
+                    {
+                        let position =
+                            Position::from_posting(units, posting.cost.as_deref(), txn.date);
+                        posted.push((&posting.account, units, position.cost));
                     }
                 }
                 pads.post_transaction(&mut posted);
@@ -973,13 +797,11 @@ where
             }
 
             Directive::Balance(bal) => {
-                let tolerance =
-                    balance_tolerance(bal.amount.number, bal.tolerance(), tolerance_multiplier);
                 // Every group the balance is in: its account's and its
                 // ancestors'. Each measures its own account AND sub-accounts,
                 // as the balance check sums them.
                 for group in pads.groups_of(&bal.account) {
-                    let (action, pad) = pads.balance(&group, &bal.amount, tolerance);
+                    let (action, pad) = pads.balance(&group, &bal.amount);
                     let (difference, pad) = match (action, pad) {
                         (PadAction::Pad(difference), Some((pad, at_cost))) => (
                             difference,
@@ -991,51 +813,10 @@ where
                                 at_cost,
                             ),
                         ),
-                        // A pad amount that cannot be represented must not be
-                        // clamped: the synthetic transaction it produces is
-                        // written into the ledger as if the user had entered
-                        // it (#1863).
-                        (PadAction::Unrepresentable, _) => {
-                            plan.failed.push((
-                                index,
-                                PadError::new(
-                                    bal.date,
-                                    format!(
-                                        "cannot compute the pad amount for {group}: the {} \
-                                         balance exceeds the representable range (±7.9e28)",
-                                        bal.amount.currency
-                                    ),
-                                ),
-                            ));
-                            continue;
-                        }
                         _ => continue,
                     };
                     let (pad_index, pad_date, target, source, at_cost) = pad;
                     let currency = &bal.amount.currency;
-                    // The padding must also fit each account it posts to, as
-                    // the ledger sums it (its real postings and all the
-                    // padding into or out of it): a padding entry that
-                    // overflows its source must not be written out (#1863).
-                    // Both halves land, or neither: the group's own padding
-                    // is taken back if the source half cannot.
-                    let applied = inventories
-                        .pad(&target, currency, difference)
-                        .and_then(|()| {
-                            inventories
-                                .pad(&source, currency, -difference)
-                                .inspect_err(|_| {
-                                    // Restores a total that existed a moment
-                                    // ago, so it cannot overflow.
-                                    drop(inventories.pad(&target, currency, -difference));
-                                })
-                        });
-                    if let Err(e) = applied {
-                        pads.retract(&group, currency, difference);
-                        plan.failed
-                            .push((index, PadError::new(bal.date, e.to_string())));
-                        continue;
-                    }
                     let units = Amount::new(difference, currency);
                     pads.padded(&group, &units);
                     plan.paddings.push(PlannedPadding {
@@ -1047,7 +828,7 @@ where
                         target,
                         source,
                         units,
-                        asserted: bal.amount.clone(),
+                        asserted: (*bal.amount).clone(),
                         at_cost,
                     });
                 }
@@ -1081,19 +862,14 @@ where
 /// * `directives` - The directives to process. Order does not matter:
 ///   `process_pads` sorts a view of them by date internally before
 ///   applying pad math.
-/// * `padding` - The ledger's [`Padding`] ([`Padding::DEFAULT`] when the
-///   caller has no options): its `tolerance_multiplier` (a difference within
-///   a balance's tolerance is not padded, [`balance_tolerance`]), and
-///   whether beancount's `pad` plugin runs at all. When it does not, the
+/// * `padding` controls whether the pad plugin runs. When disabled, the
 ///   result is empty: no padding, and no error, as beancount reports none.
 ///
 /// # Returns
 ///
 /// A `PadResult` containing:
 /// - The synthetic padding transactions derived from the input
-/// - Any errors encountered: out-of-range totals (#1863), "Attempt to pad an
-///   entry with cost" once per lot at cost, dated at its balance, and
-///   unused pads
+/// - Errors for unused pads and padding lots held at cost.
 ///
 /// The input directives are NOT echoed back in the result; the caller
 /// already owns them. To get the source merged with the synth
@@ -1182,7 +958,7 @@ fn process_entries(
     mut sorted: Vec<(usize, &Directive, SourcePosition)>,
     padding: Padding,
 ) -> PadResult {
-    if !padding.is_inserted() {
+    if !padding.clone().is_inserted() {
         return PadResult::default();
     }
     let date_of: Vec<NaiveDate> = sorted.iter().map(|(_, d, _)| d.date()).collect();
@@ -1193,7 +969,7 @@ fn process_entries(
     // puts Balance before Pad, so that balance is seen first and the pad ends
     // up with nothing to satisfy.
     sorted.sort_by_key(|(_, d, _)| rustledger_core::booking_sort_key(d));
-    let plan = plan_pads(sorted, padding.tolerance_multiplier());
+    let plan = plan_pads(sorted);
 
     let mut padding_transactions = Vec::with_capacity(plan.paddings.len());
     let mut padding_origins = Vec::with_capacity(plan.paddings.len());
@@ -1208,8 +984,7 @@ fn process_entries(
         padding_origins.push(p.origin);
     }
 
-    let mut errors = plan.inventory_errors;
-    errors.extend(plan.failed.into_iter().map(|(_, e)| e));
+    let mut errors = Vec::new();
     // Padding a currency held at cost, once per lot, at the balance, as
     // beancount reports it.
     for p in &plan.paddings {
@@ -1236,75 +1011,6 @@ fn process_entries(
         padding_transactions,
         padding_origins,
         errors,
-    }
-}
-
-/// Every account's units per currency from real postings, and the padding
-/// into or out of it, so a padding entry is checked to fit each account it
-/// posts to ([`PadInventories::pad`]). What a pad measures is the pad
-/// group's own running inventory (the private `PadTracker`), not this.
-#[derive(Debug, Default)]
-struct PadInventories {
-    by_account: FxHashMap<Account, Totals>,
-    /// The padding into or out of each account, every pad group's, kept
-    /// apart from `by_account`: a group measures real postings and its own
-    /// padding only, while the ledger holds them all, which is what an entry
-    /// must fit ([`Self::pad`]).
-    padded: FxHashMap<Account, Totals>,
-}
-
-/// One account's units per currency.
-type Totals = smallvec::SmallVec<[(Currency, Decimal); 2]>;
-
-impl PadInventories {
-    /// Add `number` `currency` to `account`, created on first use. A total
-    /// that would leave the representable range is left as it was and
-    /// reported (#1863).
-    ///
-    /// This is a plain `checked_add` on the running total. It does not apply
-    /// `Inventory::add`'s near-ceiling check (#2554), so a total the
-    /// validator's booked inventory refuses can still be accepted here.
-    fn add(
-        &mut self,
-        account: &Account,
-        currency: &Currency,
-        number: Decimal,
-    ) -> Result<(), rustledger_core::OverflowError> {
-        // The key clone is a reference-count bump (`Account` is interned).
-        add_units(
-            self.by_account.entry(account.clone()).or_default(),
-            currency,
-            number,
-        )
-    }
-
-    /// Record `number` `currency` of padding into `account` (out of it when
-    /// negative), if the account's total in the ledger, its real postings
-    /// and all its padding, stays representable; otherwise nothing changes
-    /// and the overflow is reported (#1863).
-    ///
-    /// One account, not a subtree.
-    fn pad(
-        &mut self,
-        account: &Account,
-        currency: &Currency,
-        number: Decimal,
-    ) -> Result<(), rustledger_core::OverflowError> {
-        let real = self
-            .by_account
-            .get(account)
-            .map_or(Decimal::ZERO, |totals| units_of(totals, currency));
-        let padded = self.padded.entry(account.clone()).or_default();
-        let fits = real
-            .checked_add(units_of(padded, currency))
-            .and_then(|total| total.checked_add(number))
-            .is_some();
-        if !fits {
-            return Err(rustledger_core::OverflowError {
-                currency: currency.clone(),
-            });
-        }
-        add_units(padded, currency, number)
     }
 }
 
@@ -1580,8 +1286,7 @@ pub fn merge_with_padding_spanned(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DEFAULT_TOLERANCE_MULTIPLIER;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{Balance, Open, Pad};
 
     std::thread_local! {
@@ -1621,7 +1326,7 @@ mod tests {
             directives.push(Directive::Balance(Balance::new(
                 day,
                 &account,
-                Amount::new(Decimal::from(i + 2), currency),
+                Amount::new(Number::from(i + 2), currency),
             )));
         }
         directives
@@ -1667,8 +1372,8 @@ mod tests {
 
     /// A transaction moving `units` of `currency` into `account`, at a
     /// per-unit `cost` in USD dated 2024-01-01 when given, from `Equity:O`.
-    fn moved(account: &str, units: Decimal, currency: &str, cost: Option<Decimal>) -> Directive {
-        let mut posting = Posting::new(account, Amount::new(units, currency));
+    fn moved(account: &str, units: Number, currency: &str, cost: Option<Number>) -> Directive {
+        let mut posting = Posting::new(account, Amount::new(units.clone(), currency));
         if let Some(cost) = cost {
             posting = posting.with_cost(
                 rustledger_core::CostSpec::empty()
@@ -1731,10 +1436,7 @@ mod tests {
         );
     }
 
-    /// Scenario E: two sub-accounts holding 5e28 USD each take the parent's
-    /// running total out of `Decimal`'s range. It carries on in
-    /// `BigDecimal`, so no balance re-sums the subtree (20k took 11.2 s when
-    /// every balance after the overflow did).
+    /// Large parent totals do not trigger repeated scans of the subtree.
     #[test]
     fn test_plan_pads_overflowed_group_total_stays_linear() {
         let n = 300;
@@ -1742,13 +1444,12 @@ mod tests {
         let mut directives = parent_pad_loop(n, "USD", |_, account| {
             vec![moved(account, dec!(1.00), "USD", None)]
         });
-        directives.push(moved("Assets:P:X1", big, "USD", None));
+        directives.push(moved("Assets:P:X1", big.clone(), "USD", None));
         directives.push(moved("Assets:P:X2", big, "USD", None));
         let (result, work) = work(&directives);
-        // The parent's 1e29 cannot be padded against: each balance reports
-        // it rather than padding from a clamped total (#1863).
-        assert!(result.padding_transactions.is_empty());
-        assert_eq!(work, n as usize + 2, "one group update per posting");
+        // All balances are padded exactly, including the parent at 1e29.
+        assert_eq!(result.padding_transactions.len(), n as usize);
+        assert_eq!(work, 3 * n as usize + 2);
     }
 
     /// Stricter than Python, on purpose (see `RunningTotals`): the parent's
@@ -1762,9 +1463,9 @@ mod tests {
         let big = dec!(50000000000000000000000000000);
         let directives = vec![
             Directive::Open(Open::new(date(2024, 1, 1), "Equity:O")),
-            moved("Assets:P:X1", big, "USD", None),
-            moved("Assets:P:X2", big + dec!(1), "USD", None),
-            moved("Assets:P:X1", -big, "USD", None),
+            moved("Assets:P:X1", big.clone(), "USD", None),
+            moved("Assets:P:X2", big.clone() + dec!(1), "USD", None),
+            moved("Assets:P:X1", -big.clone(), "USD", None),
             Directive::Pad(Pad::new(date(2024, 1, 2), "Assets:P", "Equity:O")),
             balance(date(2024, 1, 3), "Assets:P", big + dec!(1)),
         ];
@@ -1854,7 +1555,7 @@ mod tests {
             .map(|(i, d)| (i, d, SourcePosition::at_index(i)))
             .collect();
         sorted.sort_by_key(|(_, d, _)| rustledger_core::booking_sort_key(d));
-        let plan = plan_pads(sorted, DEFAULT_TOLERANCE_MULTIPLIER);
+        let plan = plan_pads(sorted);
         assert!(
             plan.paddings.iter().all(|p| p.at_cost.is_none()),
             "no lot at cost under Assets:P"
@@ -2080,21 +1781,21 @@ mod tests {
     }
 
     /// A transaction moving `number` USD from `Assets:B` into `account`.
-    fn transfer(on: NaiveDate, account: &str, number: Decimal) -> Directive {
+    fn transfer(on: NaiveDate, account: &str, number: Number) -> Directive {
         Directive::Transaction(
             Transaction::new(on, "t")
-                .with_synthesized_posting(Posting::new(account, Amount::new(number, "USD")))
+                .with_synthesized_posting(Posting::new(account, Amount::new(number.clone(), "USD")))
                 .with_synthesized_posting(Posting::new("Assets:B", Amount::new(-number, "USD"))),
         )
     }
 
-    fn balance(on: NaiveDate, account: &str, number: Decimal) -> Directive {
+    fn balance(on: NaiveDate, account: &str, number: Number) -> Directive {
         Directive::Balance(Balance::new(on, account, Amount::new(number, "USD")))
     }
 
     /// The padding amounts `process_pads` synthesizes into `Assets:A`, and its
     /// unused-pad count.
-    fn padding_and_unused(directives: &[Directive]) -> (Vec<Decimal>, usize) {
+    fn padding_and_unused(directives: &[Directive]) -> (Vec<Number>, usize) {
         let result = process_pads(directives, Padding::DEFAULT);
         let amounts = result
             .padding_transactions
@@ -2102,7 +1803,7 @@ mod tests {
             .map(|t| {
                 let p = &t.postings[0];
                 assert_eq!(p.account.as_str(), "Assets:A");
-                p.amount().expect("padding has units").number
+                p.amount().expect("padding has units").number.clone()
             })
             .collect();
         let unused = result
@@ -2231,8 +1932,8 @@ mod tests {
             // Unused: reported when the plugin runs.
             Directive::Pad(Pad::new(date(2024, 1, 5), "Assets:Bank", "Equity:Opening")),
         ];
-        let raw = Padding::new(DEFAULT_TOLERANCE_MULTIPLIER, false);
-        let result = process_pads(&directives, raw);
+        let raw = Padding::new(false);
+        let result = process_pads(&directives, raw.clone());
         assert!(result.padding_transactions.is_empty());
         assert!(result.padding_origins.is_empty());
         assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -2240,14 +1941,14 @@ mod tests {
             .map(SourcePosition::at_index)
             .collect();
         assert!(
-            process_pads_at(&directives, &positions, raw)
+            process_pads_at(&directives, &positions, raw.clone())
                 .errors
                 .is_empty()
         );
 
         let mut sorted = directives.clone();
         sorted.sort_by_key(Directive::date);
-        assert_eq!(merge_with_padding(&directives, raw), sorted);
+        assert_eq!(merge_with_padding(&directives, raw.clone()), sorted);
         let spanned: Vec<Spanned<Directive>> = directives
             .iter()
             .cloned()
@@ -2721,7 +2422,7 @@ mod tests {
                 .postings
                 .first()
                 .and_then(|p| p.amount())
-                .map(|a| a.number),
+                .map(|a| a.number.clone()),
             Some(dec!(1000))
         );
     }
@@ -2805,11 +2506,11 @@ mod tests {
                 Transaction::new(pad_day, "unrelated")
                     .with_synthesized_posting(Posting::new(
                         &account,
-                        Amount::new(Decimal::from(i), "USD"),
+                        Amount::new(Number::from(i), "USD"),
                     ))
                     .with_synthesized_posting(Posting::new(
                         "Equity:Opening",
-                        Amount::new(-Decimal::from(i), "USD"),
+                        Amount::new(-Number::from(i), "USD"),
                     )),
             ));
             directives.push(Directive::Pad(Pad::new(
@@ -2820,7 +2521,7 @@ mod tests {
             directives.push(Directive::Balance(Balance::new(
                 date(2024, 2, 3 + i % 7),
                 &account,
-                Amount::new(Decimal::from(100 + i), "USD"),
+                Amount::new(Number::from(100 + i), "USD"),
             )));
         }
         rustledger_core::sort_directives(&mut directives);
@@ -2871,124 +2572,21 @@ mod tests {
         );
     }
 
-    /// A difference within the balance's tolerance is not padded, and the
-    /// tolerance follows the ledger's `tolerance_multiplier`: `100.004`
-    /// against `balance 100.00` is within 0.5 * 2 * 0.01 = 0.01, as in
-    /// beancount (`Unused Pad entry`), and beyond a multiplier of 0 (#2901).
     #[test]
-    fn test_process_pads_within_the_balance_tolerance_pads_nothing() {
+    fn explicit_pad_corrects_even_a_subcent_difference() {
         let directives = vec![
             transfer(date(2024, 1, 2), "Assets:A", dec!(100.004)),
             Directive::Pad(Pad::new(date(2024, 1, 3), "Assets:A", "Equity:O")),
             balance(date(2024, 1, 10), "Assets:A", dec!(100.00)),
         ];
-        let result = process_pads(&directives, Padding::DEFAULT);
-        assert!(result.padding_transactions.is_empty());
-        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
-        assert!(
-            result.errors[0]
-                .message
-                .contains("no corresponding balance")
-        );
-
-        let strict = process_pads(&directives, Padding::new(Decimal::ZERO, true));
+        let strict = process_pads(&directives, Padding::DEFAULT);
         assert_eq!(strict.padding_transactions.len(), 1);
         assert_eq!(
             strict.padding_transactions[0].postings[0]
                 .amount()
-                .map(|a| a.number),
+                .map(|a| a.number.clone()),
             Some(dec!(-0.004))
         );
         assert!(strict.errors.is_empty(), "{:?}", strict.errors);
-    }
-}
-
-#[cfg(test)]
-mod tolerance_tests {
-    use super::*;
-    use rust_decimal_macros::dec;
-
-    /// Default `tolerance_multiplier` from `ValidationOptions::default()`
-    /// (also the loader's default via `Options::new()`).
-    fn default_mul() -> Decimal {
-        dec!(0.5)
-    }
-
-    #[test]
-    fn explicit_tolerance_always_wins() {
-        // Even an absurdly-small / absurdly-large explicit tolerance
-        // overrides the scale-derived default. This is the
-        // contract `~ tolerance` on a Balance directive provides.
-        assert_eq!(
-            balance_tolerance(dec!(100.00), Some(dec!(0.001)), default_mul()),
-            dec!(0.001)
-        );
-        assert_eq!(
-            balance_tolerance(dec!(100.00), Some(dec!(50)), default_mul()),
-            dec!(50)
-        );
-    }
-
-    #[test]
-    fn integer_amount_requires_exact_match() {
-        // scale == 0 means the asserted amount has no decimal places.
-        // Python beancount requires an exact match in that case; the
-        // helper returns ZERO to make `difference > 0` strict.
-        assert_eq!(
-            balance_tolerance(dec!(100), None, default_mul()),
-            Decimal::ZERO
-        );
-    }
-
-    #[test]
-    fn two_decimal_amount_uses_default_quantum() {
-        // For `100.00 USD` with the default multiplier 0.5:
-        //   tolerance = 0.5 * 2 * 0.01 = 0.01
-        // This is the Beancount-spec rule the LSP and the validator
-        // both depend on; if this changes, every balance assertion
-        // shifts pass/fail.
-        assert_eq!(
-            balance_tolerance(dec!(100.00), None, default_mul()),
-            dec!(0.01)
-        );
-    }
-
-    #[test]
-    fn higher_precision_scales_down() {
-        // 4 decimal places: tolerance = 0.5 * 2 * 0.0001 = 0.0001
-        assert_eq!(
-            balance_tolerance(dec!(100.0000), None, default_mul()),
-            dec!(0.0001)
-        );
-    }
-
-    #[test]
-    fn multiplier_one_doubles_default() {
-        // File overrides `option "inferred_tolerance_multiplier" "1.0"`:
-        //   tolerance = 1.0 * 2 * 0.01 = 0.02
-        assert_eq!(balance_tolerance(dec!(100.00), None, dec!(1.0)), dec!(0.02));
-    }
-
-    #[test]
-    fn multiplier_zero_forces_strict_match() {
-        // `option "inferred_tolerance_multiplier" "0.0"` is the
-        // canonical way to force strict equality on a decimal
-        // amount. The helper must yield zero so the validator emits
-        // a diagnostic on any rounding drift.
-        assert_eq!(
-            balance_tolerance(dec!(100.00), None, dec!(0.0)),
-            Decimal::ZERO
-        );
-    }
-
-    #[test]
-    fn negative_amount_uses_same_scale_logic() {
-        // Tolerance is sign-independent (the validator applies it
-        // against `(actual - expected).abs()`), but the helper does
-        // not flip sign on negative expected: scale() is unsigned.
-        assert_eq!(
-            balance_tolerance(dec!(-100.00), None, default_mul()),
-            dec!(0.01)
-        );
     }
 }

@@ -59,7 +59,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Directive, MetaValue, NaiveDate, Posting, Transaction};
 use rustledger_ops::categorize::RulesEngine;
 use rustledger_ops::feed::{Exclusion, FeedAccountMap, SoftBalance, feed_id_link};
@@ -263,13 +263,13 @@ pub struct FeedConversion {
 fn contra_for(
     rule: Option<rustledger_ops::categorize::RuleMatch>,
     mapped: &rustledger_ops::feed::FeedAccount,
-    amount: Decimal,
+    amount: Number,
     options: &ConvertOptions,
 ) -> (String, ContraSource) {
     if let Some(m) = rule {
         return (m.account, ContraSource::Rule);
     }
-    let money_in = amount > Decimal::ZERO;
+    let money_in = amount > Number::ZERO;
     let own = if money_in {
         &mapped.default_credit
     } else {
@@ -354,7 +354,7 @@ pub fn feed_to_entries(
     let mut ambiguous_reported: Vec<&str> = Vec::new();
 
     // (date, id, account, amount, narration) sorts the entries.
-    let mut keyed: Vec<((NaiveDate, String, String, Decimal, String), FeedEntry)> = Vec::new();
+    let mut keyed: Vec<((NaiveDate, String, String, Number, String), FeedEntry)> = Vec::new();
     let mut accounts: Vec<&crate::feed_record::FeedAccountRecord> =
         snapshot.accounts.iter().collect();
     accounts.sort_by(|a, b| {
@@ -467,20 +467,20 @@ pub fn feed_to_entries(
             }
         };
         let sign = if mapped.invert {
-            Decimal::NEGATIVE_ONE
+            Number::NEGATIVE_ONE
         } else {
-            Decimal::ONE
+            Number::ONE
         };
 
         let mut newest_posted: Option<NaiveDate> = None;
         let mut pending_skipped = 0usize;
         // Every pending amount, imported or not, for the soft balance
         // check: the institution's balance may count them or not.
-        let pending: Vec<Decimal> = record
+        let pending: Vec<Number> = record
             .transactions
             .iter()
             .filter(|t| t.status == TransactionStatus::Pending && !t.amount.is_zero())
-            .map(|t| t.amount * sign)
+            .map(|t| t.amount.clone() * sign.clone())
             .collect();
         let mut txns: Vec<&crate::feed_record::FeedTransaction> =
             record.transactions.iter().collect();
@@ -548,16 +548,19 @@ pub fn feed_to_entries(
                     ),
                 ));
             }
-            let amount = t.amount * sign;
+            let amount = t.amount.clone() * sign.clone();
             let (contra, contra_source) = contra_for(
                 rules.and_then(|r| r.categorize(t.payee.as_deref(), &t.description)),
                 mapped,
-                amount,
+                amount.clone(),
                 options,
             );
             let mut txn = Transaction::new(date, t.description.as_str())
                 .with_flag(flag)
-                .with_synthesized_posting(Posting::new(account, Amount::new(amount, &currency)))
+                .with_synthesized_posting(Posting::new(
+                    account,
+                    Amount::new(amount.clone(), &currency),
+                ))
                 .with_synthesized_posting(Posting::auto(contra.as_str()));
             if let Some(payee) = &t.payee {
                 txn = txn.with_payee(payee.as_str());
@@ -637,7 +640,7 @@ pub fn feed_to_entries(
             .filter(|b| b.kind == BalanceKind::Booked)
         {
             let date = balance.at.date_in(tz);
-            let amount = balance.amount * sign;
+            let amount = balance.amount.clone() * sign.clone();
             let shown = format!("{amount} {currency}");
             if date > options.today {
                 out.notes.push(note(
@@ -766,8 +769,8 @@ pub fn feed_to_entries(
 }
 
 fn cmp_keys(
-    a: &(NaiveDate, String, String, Decimal, String),
-    b: &(NaiveDate, String, String, Decimal, String),
+    a: &(NaiveDate, String, String, Number, String),
+    b: &(NaiveDate, String, String, Number, String),
 ) -> Ordering {
     a.0.cmp(&b.0)
         .then_with(|| a.1.cmp(&b.1))
@@ -864,15 +867,12 @@ mod tests {
         let mut m = map(&[("simplefin-id", "ACT-1"), ("simplefin-key", "one")]);
         m.mapped[0].invert = true;
         let out = convert(&feed(1_796_040_000, TXN), &m);
-        assert_eq!(out.balances[0].amount, Decimal::new(500, 2));
+        assert_eq!(out.balances[0].amount, Number::new(500, 2));
         let Directive::Transaction(t) = &out.entries[0].directive else {
             unreachable!()
         };
         // C was +1.00: inverted, it is money out, so its contra is an expense.
-        assert_eq!(
-            t.postings[0].amount().unwrap().number,
-            Decimal::NEGATIVE_ONE
-        );
+        assert_eq!(t.postings[0].amount().unwrap().number, Number::NEGATIVE_ONE);
         assert_eq!(t.postings[1].account.as_str(), "Expenses:Unknown");
     }
 
@@ -906,7 +906,7 @@ mod tests {
         };
         let (card, bank) = (account("Liabilities:Card"), account("Assets:Bank"));
         let contra = |a: &rustledger_ops::feed::FeedAccount, cents: i64| {
-            contra_for(None, a, Decimal::new(cents, 2), &options)
+            contra_for(None, a, Number::new(cents, 2), &options)
         };
         // Decision 30: a payment onto a liability is a transfer; a charge an
         // expense; on an asset, money in is income and out an expense.
@@ -921,11 +921,11 @@ mod tests {
         let mut renamed = options.clone();
         renamed.account_types.liabilities = "Schulden".into();
         assert_eq!(
-            contra_for(None, &account("Schulden:Karte"), Decimal::ONE, &renamed).0,
+            contra_for(None, &account("Schulden:Karte"), Number::ONE, &renamed).0,
             "Assets:Transfers"
         );
         assert_eq!(
-            contra_for(None, &card, Decimal::ONE, &renamed).0,
+            contra_for(None, &card, Number::ONE, &renamed).0,
             "Income:Unknown"
         );
         // The account's own overrides come next ...
@@ -945,7 +945,7 @@ mod tests {
             confidence: 1.0,
         };
         assert_eq!(
-            contra_for(Some(rule), &own, Decimal::ONE, &options),
+            contra_for(Some(rule), &own, Number::ONE, &options),
             ("Expenses:Fees".to_string(), ContraSource::Rule)
         );
     }
@@ -1015,7 +1015,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(t.narration.as_str(), "b");
-        assert_eq!(out.balances[0].amount, Decimal::new(-200, 2));
+        assert_eq!(out.balances[0].amount, Number::new(-200, 2));
         // The other connection's account is unmapped, and the note says how
         // to map it.
         assert!(
@@ -1157,7 +1157,7 @@ mod tests {
         assert!(out.entries.is_empty());
         assert_eq!(
             out.balances[0].pending,
-            [Decimal::new(8800, 2), Decimal::new(100, 2)]
+            [Number::new(8800, 2), Number::new(100, 2)]
         );
     }
 }

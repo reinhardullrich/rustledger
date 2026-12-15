@@ -7,8 +7,8 @@
 //! `open.date` failed. `entry.accounts` was silently NULL. Expected values
 //! are bean-query's (beanquery 0.2.0 on beancount 3.2.3) on the same ledger.
 
-use rust_decimal_macros::dec;
 use rustledger_booking::BookingEngine;
+use rustledger_core::dec;
 use rustledger_core::{BookingMethod, Directive, NaiveDate};
 use rustledger_query::{Executor, Value, parse};
 
@@ -350,13 +350,17 @@ fn date_attributes() {
              WHERE account = 'Assets:Stock'"
         ),
         vec![
-            [2020, 1, 3, 2020, 1].map(Value::Integer).to_vec(),
-            [2020, 1, 9, 2020, 1].map(Value::Integer).to_vec(),
+            [2020, 1, 3, 2020, 1]
+                .map(|n| Value::Number(n.into()))
+                .to_vec(),
+            [2020, 1, 9, 2020, 1]
+                .map(|n| Value::Number(n.into()))
+                .to_vec(),
         ]
     );
     assert_eq!(
         rows("SELECT open.date.year, year(open.date) FROM #accounts LIMIT 1"),
-        vec![vec![Value::Integer(2020), Value::Integer(2020)]]
+        vec![vec![Value::Number(2020.into()), Value::Number(2020.into())]]
     );
     assert!(error("SELECT date.weekday").contains("date has no attribute 'weekday'"));
 }

@@ -23,7 +23,7 @@
 //!   Expenses:Accommodation:Caroline   134.50 USD
 //! ```
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use std::collections::HashSet;
 use std::str::FromStr;
 
@@ -66,7 +66,7 @@ impl NativePlugin for SplitExpensesPlugin {
             };
         }
 
-        let num_members = Decimal::from(members.len());
+        let num_members = Number::from(members.len());
         let mut new_accounts: HashSet<String> = HashSet::new();
         let mut earliest_date: Option<String> = None;
         // Accounts already opened by the user; we must not synthesize
@@ -114,8 +114,8 @@ impl NativePlugin for SplitExpensesPlugin {
                         // Split this posting among members
                         if let Some(ref units) = posting.units {
                             // Parse the amount
-                            if let Ok(amount) = Decimal::from_str(&units.number) {
-                                let split_amount = amount / num_members;
+                            if let Ok(amount) = Number::from_str(&units.number) {
+                                let split_amount = amount / num_members.clone();
 
                                 for member in &members {
                                     // Create subaccount with member name

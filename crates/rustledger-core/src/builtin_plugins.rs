@@ -19,7 +19,7 @@ pub enum BuiltinPlugin {
     /// unused pad (E2003) and one padding a lot held at cost (E2005).
     Pad,
     /// `beancount.ops.balance`: compares each `balance` with its account
-    /// (E2001, E2002).
+    /// (E2001).
     Balance,
     /// `beancount.ops.documents`: discovers the files under
     /// `option "documents"` and reports a `document` whose file does not

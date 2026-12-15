@@ -54,7 +54,7 @@ fn find_directive_by_type(directives: &JsValue, target: &str) -> JsValue {
 fn directive_meta_exposed_to_js_1168() {
     // Fixture covers every wire shape `MetaValueJson` emits:
     //   - String (description, source)
-    //   - Number → String on the wire (precision, preserves digits)
+    //   - Number → {number: string} on the wire (precision, preserves digits)
     //   - Bool (TRUE)
     //   - posting-level meta nested inside `postings[0].meta`
     let source = r#"
@@ -93,15 +93,14 @@ fn directive_meta_exposed_to_js_1168() {
     );
 
     // Commodity directive: `precision: 2` is a Number host-side;
-    // the FFI-WASI-compatible wire format stringifies numbers to
-    // preserve precision. Expect a string `"2"` on the JS side.
+    // the number field preserves its exact spelling.
     let commodity = find_directive_by_type(&directives, "commodity");
     let commodity_meta = get_field(&commodity, "meta");
     let precision = get_field(&commodity_meta, "precision");
     assert_eq!(
-        precision.as_string().as_deref(),
+        get_field(&precision, "number").as_string().as_deref(),
         Some("2"),
-        "Number metadata must serialize as a string",
+        "Number metadata must carry its exact text",
     );
 
     // Transaction-level meta: string + boolean.

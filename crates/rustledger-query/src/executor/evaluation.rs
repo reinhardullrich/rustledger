@@ -76,45 +76,17 @@ impl Executor<'_> {
                 // the general evaluation.
                 let eq_or_ne = matches!(op.op, BinaryOperator::Eq | BinaryOperator::Ne);
                 match (&op.left, &op.right) {
-                    (Expr::Column(col), Expr::Literal(lit))
-                        if eq_or_ne && col.to_uppercase() == "YEAR" =>
+                    (Expr::Column(col), Expr::Literal(Literal::Number(n)))
+                        if eq_or_ne
+                            && (col.eq_ignore_ascii_case("year")
+                                || col.eq_ignore_ascii_case("month")) =>
                     {
-                        // Handle both Integer and Number for year comparison
-                        let year_val = match lit {
-                            Literal::Integer(n) => Some(*n as i32),
-                            Literal::Number(n) => n.to_string().parse::<i32>().ok(),
-                            _ => None,
-                        };
-                        if let Some(n) = year_val {
-                            let matches = i32::from(txn.date.year()) == n;
-                            Ok(if op.op == BinaryOperator::Eq {
-                                matches
-                            } else {
-                                !matches
-                            })
+                        let part = if col.eq_ignore_ascii_case("year") {
+                            rustledger_core::Number::from(txn.date.year())
                         } else {
-                            Ok(false)
-                        }
-                    }
-                    (Expr::Column(col), Expr::Literal(lit))
-                        if eq_or_ne && col.to_uppercase() == "MONTH" =>
-                    {
-                        // Handle both Integer and Number for month comparison
-                        let month_val = match lit {
-                            Literal::Integer(n) => Some(*n as u32),
-                            Literal::Number(n) => n.to_string().parse::<u32>().ok(),
-                            _ => None,
+                            rustledger_core::Number::from(txn.date.month())
                         };
-                        if let Some(n) = month_val {
-                            let matches = txn.date.month() as u32 == n;
-                            Ok(if op.op == BinaryOperator::Eq {
-                                matches
-                            } else {
-                                !matches
-                            })
-                        } else {
-                            Ok(false)
-                        }
+                        Ok((part == *n) == (op.op == BinaryOperator::Eq))
                     }
                     (Expr::Column(col), Expr::Literal(Literal::Date(d)))
                         if col.to_uppercase() == "DATE" =>
@@ -300,9 +272,9 @@ impl Executor<'_> {
                 _ => Err(no_such_attribute("amount", name)),
             },
             Value::Date(date) => match lower.as_str() {
-                "year" => Ok(Value::Integer(i64::from(date.year()))),
-                "month" => Ok(Value::Integer(i64::from(date.month()))),
-                "day" => Ok(Value::Integer(i64::from(date.day()))),
+                "year" => Ok(Value::Number(rustledger_core::Number::from(date.year()))),
+                "month" => Ok(Value::Number(rustledger_core::Number::from(date.month()))),
+                "day" => Ok(Value::Number(rustledger_core::Number::from(date.day()))),
                 _ => Err(no_such_attribute("date", name)),
             },
             Value::Position(position) => match lower.as_str() {
@@ -324,7 +296,7 @@ impl Executor<'_> {
     /// label has NULL in that field, as there.
     pub(super) fn cost_object(cost: &rustledger_core::Cost) -> Value {
         let mut obj = BTreeMap::new();
-        obj.insert("number".to_string(), Value::Number(cost.number));
+        obj.insert("number".to_string(), Value::Number(cost.number.clone()));
         obj.insert(
             "currency".to_string(),
             Value::String(cost.currency.to_string()),
@@ -443,20 +415,13 @@ impl Executor<'_> {
                 .amount()
                 .map_or(Value::Null, |u| Value::Amount(u.clone()))),
             "cost" => {
-                // The posting's cost, unsigned: what `units` cost, whichever
-                // side of the lot they are on. From the canonical weight rule,
-                // which for a per-unit cost is `|units| × per-unit` and for a
-                // total-carrying one (`{{T}}`, or the sale that empties such a
-                // lot) is that total exactly (#2425). This multiplied the
-                // resolved per-unit cost back out, which gave 500.00…01 for a
-                // lot that cost 500, with a bare `*` that panicked on overflow.
+                // The cost column reports the magnitude on either side of the lot.
                 if let Some(units) = posting.amount()
                     && let Some(cost) = &posting.cost
                     && let Some(number) = cost.number.as_ref()
                     && let Some(currency) = &cost.currency
                 {
-                    let total = rustledger_booking::cost_number_weight(units.number, number)
-                        .ok_or_else(|| super::overflow_err(currency))?;
+                    let total = number.total_for(units.number.clone());
                     return Ok(Value::Amount(Amount::new(total.abs(), currency.clone())));
                 }
                 Ok(Value::Null)
@@ -490,15 +455,15 @@ impl Executor<'_> {
                     Ok(Value::Null)
                 }
             }
-            "year" => Ok(Value::Integer(ctx.transaction.date.year().into())),
-            "month" => Ok(Value::Integer(ctx.transaction.date.month().into())),
-            "day" => Ok(Value::Integer(ctx.transaction.date.day().into())),
+            "year" => Ok(Value::Number(ctx.transaction.date.year().into())),
+            "month" => Ok(Value::Number(ctx.transaction.date.month().into())),
+            "day" => Ok(Value::Number(ctx.transaction.date.day().into())),
             "currency" => Ok(posting.amount().map_or(Value::Null, |u| {
                 Value::String(u.currency.as_str().to_owned())
             })),
             "number" => Ok(posting
                 .amount()
-                .map_or(Value::Null, |u| Value::Number(u.number))),
+                .map_or(Value::Null, |u| Value::Number(u.number.clone()))),
             // Posting flag (separate from transaction flag)
             "posting_flag" => Ok(posting
                 .flag
@@ -534,7 +499,7 @@ impl Executor<'_> {
                     posting
                         .cost
                         .as_ref()
-                        .and_then(|cs| cs.resolve(units.number, ctx.transaction.date))
+                        .and_then(|cs| cs.resolve(units.number.clone(), ctx.transaction.date))
                 })
                 .and_then(|cost| cost.date)
                 .map_or(Value::Null, Value::Date)),
@@ -612,7 +577,7 @@ impl Executor<'_> {
             // id - directive index (matches Python beancount's id column)
             "id" => Ok(ctx
                 .directive_index
-                .map_or(Value::Null, |idx| Value::Integer(idx as i64))),
+                .map_or(Value::Null, |idx| Value::Number(idx.into()))),
             _ => Err(QueryError::UnknownColumn(name.to_string())),
         }
     }
@@ -621,8 +586,7 @@ impl Executor<'_> {
     pub(super) fn evaluate_literal(&self, lit: &Literal) -> Result<Value, QueryError> {
         Ok(match lit {
             Literal::String(s) => Value::String(s.value().to_string()),
-            Literal::Number(n) => Value::Number(*n),
-            Literal::Integer(i) => Value::Integer(*i),
+            Literal::Number(n) => Value::Number(n.clone()),
             Literal::Date(d) => Value::Date(*d),
             Literal::Boolean(b) => Value::Boolean(*b),
             Literal::Null => Value::Null,
@@ -717,18 +681,21 @@ pub(super) const STRUCTURED_TYPES: &[(&str, &[(&str, &str)])] = &[
         "close",
         &[("meta", "dict"), ("date", "date"), ("account", "str")],
     ),
-    ("amount", &[("number", "decimal"), ("currency", "str")]),
+    ("amount", &[("number", "number"), ("currency", "str")]),
     ("position", &[("units", "amount"), ("cost", "cost")]),
     (
         "cost",
         &[
-            ("number", "decimal"),
+            ("number", "number"),
             ("currency", "str"),
             ("date", "date"),
             ("label", "str"),
         ],
     ),
-    ("date", &[("year", "int"), ("month", "int"), ("day", "int")]),
+    (
+        "date",
+        &[("year", "number"), ("month", "number"), ("day", "number")],
+    ),
 ];
 
 /// The attributes of the structured type `type_name`, or `None` when the

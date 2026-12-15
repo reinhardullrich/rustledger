@@ -50,6 +50,7 @@ const EXPECTED: &str = r#"
       {
         "cost": {
           "currency": "USD",
+          "date": "2024-01-02",
           "number": "100.00"
         },
         "units": {
@@ -62,6 +63,7 @@ const EXPECTED: &str = r#"
           {
             "cost": {
               "currency": "USD",
+              "date": "2024-01-02",
               "number": "100.00"
             },
             "units": {
@@ -88,6 +90,7 @@ const EXPECTED: &str = r#"
           {
             "cost": {
               "currency": "USD",
+              "date": "2024-01-02",
               "number": "100.00"
             },
             "units": {
@@ -112,6 +115,8 @@ const EXPECTED: &str = r#"
       {
         "cost": {
           "currency": "USD",
+          "date": "2024-01-03",
+          "label": "lot-b",
           "number": "120.50"
         },
         "units": {
@@ -124,6 +129,7 @@ const EXPECTED: &str = r#"
           {
             "cost": {
               "currency": "USD",
+              "date": "2024-01-02",
               "number": "100.00"
             },
             "units": {
@@ -134,6 +140,8 @@ const EXPECTED: &str = r#"
           {
             "cost": {
               "currency": "USD",
+              "date": "2024-01-03",
+              "label": "lot-b",
               "number": "120.50"
             },
             "units": {
@@ -167,6 +175,7 @@ const EXPECTED: &str = r#"
           {
             "cost": {
               "currency": "USD",
+              "date": "2024-01-02",
               "number": "100.00"
             },
             "units": {
@@ -177,6 +186,8 @@ const EXPECTED: &str = r#"
           {
             "cost": {
               "currency": "USD",
+              "date": "2024-01-03",
+              "label": "lot-b",
               "number": "120.50"
             },
             "units": {
@@ -201,6 +212,7 @@ const EXPECTED: &str = r#"
       {
         "cost": {
           "currency": "USD",
+          "date": "2024-01-02",
           "number": "100.00"
         },
         "units": {
@@ -213,6 +225,8 @@ const EXPECTED: &str = r#"
           {
             "cost": {
               "currency": "USD",
+              "date": "2024-01-03",
+              "label": "lot-b",
               "number": "120.50"
             },
             "units": {
@@ -237,6 +251,8 @@ const EXPECTED: &str = r#"
       {
         "cost": {
           "currency": "USD",
+          "date": "2024-01-03",
+          "label": "lot-b",
           "number": "120.50"
         },
         "units": {
@@ -249,6 +265,8 @@ const EXPECTED: &str = r#"
           {
             "cost": {
               "currency": "USD",
+              "date": "2024-01-03",
+              "label": "lot-b",
               "number": "120.50"
             },
             "units": {
@@ -282,6 +300,8 @@ const EXPECTED: &str = r#"
           {
             "cost": {
               "currency": "USD",
+              "date": "2024-01-03",
+              "label": "lot-b",
               "number": "120.50"
             },
             "units": {
@@ -315,6 +335,8 @@ const EXPECTED: &str = r#"
           {
             "cost": {
               "currency": "USD",
+              "date": "2024-01-03",
+              "label": "lot-b",
               "number": "120.50"
             },
             "units": {
@@ -359,9 +381,13 @@ fn test_query_json_running_balance_output_is_pinned() {
 
 /// Run `query` over [`LEDGER`] in `format`.
 fn run_query(format: &str, query: &str) -> String {
+    query_source(LEDGER, format, query)
+}
+
+fn query_source(source: &str, format: &str, query: &str) -> String {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("pin.beancount");
-    std::fs::write(&path, LEDGER).expect("write ledger");
+    std::fs::write(&path, source).expect("write ledger");
     let args = Args::try_parse_from([
         "query",
         "--no-cache",
@@ -428,5 +454,64 @@ fn test_query_json_inventory_lists_the_positions_csv_prints() {
                 .collect();
             assert_eq!(json_positions, csv_positions, "{query}: {csv_row}");
         }
+    }
+}
+
+#[test]
+fn metadata_numbers_and_text_remain_distinct_in_both_query_paths() {
+    let source = r#"2024-01-01 open Assets:A
+2024-01-01 open Equity:B
+2024-01-02 * "test"
+  ratio: (100 / 3)
+  literal: "(100 / 3)"
+  Assets:A 1 EUR
+    ratio: (100 / 3)
+    literal: "(100 / 3)"
+  Equity:B
+"#;
+    for sql in [
+        "SELECT meta FROM entries",
+        "SELECT meta WHERE account = 'Assets:A'",
+    ] {
+        let out: serde_json::Value =
+            serde_json::from_str(&query_source(source, "json", sql)).unwrap();
+        let meta = &out["rows"].as_array().unwrap().last().unwrap()[0];
+        assert_eq!(meta["literal"], "(100 / 3)");
+        assert_eq!(meta["ratio"], serde_json::json!({"number": "(100 / 3)"}));
+    }
+}
+
+#[test]
+fn csv_uses_written_precision_even_after_compaction() {
+    for (whole, scale, operation) in [
+        ("1", 29, ""),
+        ("9", 28, ""),
+        ("1000000000000000000000", 8, ""),
+        ("9", 28, " + 0"),
+        ("9", 28, " * 1"),
+        ("9", 28, " / 1"),
+        ("0", 40, " * 1"),
+    ] {
+        let source = format!(
+            r#"2024-01-01 open Assets:A
+2024-01-01 open Equity:B
+2024-01-02 * "sample"
+  Assets:A ({whole}.{}{operation}) EUR
+  Equity:B
+2024-01-03 * "fraction"
+  Assets:A (1 / 3) EUR
+  Equity:B
+"#,
+            "0".repeat(scale)
+        );
+        let out = query_source(
+            &source,
+            "csv",
+            "SELECT units(position) WHERE account = 'Assets:A'",
+        );
+        assert_eq!(
+            out.lines().last().unwrap(),
+            format!("0.{} EUR", "3".repeat(scale))
+        );
     }
 }

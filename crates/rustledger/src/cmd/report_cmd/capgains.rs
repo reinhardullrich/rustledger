@@ -42,8 +42,8 @@
 use super::returns::{fmt_rate, fmt_rate_pct, json_rate};
 use super::{OutputFormat, csv_escape, json_escape};
 use anyhow::Result;
-use rust_decimal::Decimal;
 use rustledger_booking::{CapitalGain, UnclassifiedDisposal};
+use rustledger_core::Number;
 use rustledger_core::{DisplayContext, NaiveDate};
 use rustledger_returns::{CashFlow, xirr};
 use std::collections::BTreeMap;
@@ -84,14 +84,14 @@ struct Disposal {
     sold: NaiveDate,
     account: String,
     commodity: String,
-    units: Decimal,
+    units: Number,
     acquired: Option<NaiveDate>,
     /// Whole days held (`sold - acquired`), `None` if the lot carried no date.
     held_days: Option<i64>,
     term: Term,
-    proceeds: Decimal,
-    cost_basis: Decimal,
-    gain: Decimal,
+    proceeds: Number,
+    cost_basis: Number,
+    gain: Number,
     /// The cost currency the figures are denominated in.
     currency: String,
     /// Closing a short position — excluded from IRR (see [`lot_flows`]).
@@ -122,7 +122,7 @@ struct Disposal {
 /// [`solve_irr`]. Dropping it would silently flatter every pooled rate by hiding
 /// capital that never came back.
 fn lot_flows(d: &Disposal) -> Option<[CashFlow; 2]> {
-    if d.short_sale || d.cost_basis <= Decimal::ZERO || d.proceeds < Decimal::ZERO {
+    if d.short_sale || d.cost_basis <= Number::ZERO || d.proceeds < Number::ZERO {
         return None;
     }
     let acquired = d.acquired?;
@@ -130,8 +130,8 @@ fn lot_flows(d: &Disposal) -> Option<[CashFlow; 2]> {
         return None;
     }
     Some([
-        CashFlow::new(acquired, -d.cost_basis),
-        CashFlow::new(d.sold, d.proceeds),
+        CashFlow::new(acquired, -d.cost_basis.clone()),
+        CashFlow::new(d.sold, d.proceeds.clone()),
     ])
 }
 
@@ -155,7 +155,7 @@ fn solve_irr(flows: &[CashFlow]) -> Option<f64> {
         return None;
     }
     // Nothing came back from a closed round trip: the whole outlay was lost.
-    if flows.iter().all(|f| f.amount <= Decimal::ZERO) {
+    if flows.iter().all(|f| f.amount <= Number::ZERO) {
         return Some(-1.0);
     }
     xirr(flows)
@@ -304,13 +304,13 @@ fn to_disposals(gains: &[CapitalGain], long_term_days: Option<i64>) -> (Vec<Disp
                 sold: g.sale_date,
                 account: g.account.to_string(),
                 commodity: g.currency.to_string(),
-                units: g.units,
+                units: g.units.clone(),
                 acquired: g.acquired_date,
                 held_days,
                 term,
-                proceeds: g.proceeds.number,
-                cost_basis: g.cost_basis.number,
-                gain: g.proceeds.number - g.cost_basis.number,
+                proceeds: g.proceeds.number.clone(),
+                cost_basis: g.cost_basis.number.clone(),
+                gain: g.proceeds.number.clone() - g.cost_basis.number.clone(),
                 currency: g.cost_basis.currency.to_string(),
                 short_sale: g.short_sale,
                 irr: None,
@@ -424,19 +424,19 @@ pub(super) fn report_capgains<W: Write>(
 }
 
 /// Per-(currency, term) running totals for the summary.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Totals {
-    proceeds: Decimal,
-    cost_basis: Decimal,
-    gain: Decimal,
+    proceeds: Number,
+    cost_basis: Number,
+    gain: Number,
     count: usize,
 }
 
 impl Totals {
     fn add(&mut self, d: &Disposal) {
-        self.proceeds += d.proceeds;
-        self.cost_basis += d.cost_basis;
-        self.gain += d.gain;
+        self.proceeds += d.proceeds.clone();
+        self.cost_basis += d.cost_basis.clone();
+        self.gain += d.gain.clone();
         self.count += 1;
     }
 }
@@ -448,12 +448,8 @@ fn render<W: Write>(
     format: &OutputFormat,
     writer: &mut W,
 ) -> Result<()> {
-    // TEXT is for humans, so it renders amounts through the ledger `DisplayContext`
-    // (display precision, thousands separators). CSV and JSON are machine-readable,
-    // so they emit the EXACT `Decimal` verbatim (via `Display`) — never the display
-    // formatter, which would round to display precision and inject `render_commas`
-    // separators, corrupting the exported figures.
-    let money = |n: Decimal, ccy: &str| ctx.format_amount_number(n, ccy);
+    // CSV and text use the currency's precision. JSON writes exact amounts.
+    let money = |n: Number, ccy: &str| ctx.format_amount_number(n, ccy);
     // Summary: per currency, split short-term / long-term / unknown. Only the TEXT
     // and JSON renderers use these; the CSV renderer emits per-disposal rows only,
     // so skip the buckets entirely for it.
@@ -481,21 +477,20 @@ fn render<W: Write>(
                 if with_irr { ",irr_pct" } else { "" }
             )?;
             for d in rows {
-                // Raw `Decimal` (no separators, no rounding) for machine parsing.
                 writeln!(
                     writer,
                     "{},{},{},{},{},{},{},{},{},{},{}{}",
                     d.sold,
                     csv_escape(&d.account),
                     csv_escape(&d.commodity),
-                    d.units,
+                    money(d.units.clone(), &d.commodity),
                     d.acquired.map_or_else(String::new, |a| a.to_string()),
                     d.held_days.map_or_else(String::new, |h| h.to_string()),
                     d.term.as_str(),
                     csv_escape(&d.currency),
-                    d.proceeds,
-                    d.cost_basis,
-                    d.gain,
+                    money(d.proceeds.clone(), &d.currency),
+                    money(d.cost_basis.clone(), &d.currency),
+                    money(d.gain.clone(), &d.currency),
                     // 2-decimal percent (e.g. `10.42`), empty when undefined or
                     // beyond the reporting cap.
                     if with_irr {
@@ -649,12 +644,12 @@ fn render<W: Write>(
                         &format!("{} {}", d.commodity, short_account(&d.account)),
                         22
                     ),
-                    money(d.units, &d.commodity),
+                    money(d.units.clone(), &d.commodity),
                     d.acquired
                         .map_or_else(|| "  —".to_string(), |a| format!("  {a}")),
                     d.term.abbr(),
-                    money(d.proceeds, &d.currency),
-                    money(d.gain, &d.currency),
+                    money(d.proceeds.clone(), &d.currency),
+                    money(d.gain.clone(), &d.currency),
                     irr_cell(d.irr),
                 )?;
             }
@@ -678,8 +673,8 @@ fn render<W: Write>(
                             writer,
                             "{label:<12}{:>3} disposals   proceeds {:>15}   gain {:>15} {c}{}",
                             t.count,
-                            money(t.proceeds, c),
-                            money(t.gain, c),
+                            money(t.proceeds.clone(), c),
+                            money(t.gain.clone(), c),
                             // The Unknown bucket is dateless by definition, so its
                             // pooled rate can never be defined — a permanent `n/a`
                             // there would be noise.
@@ -691,9 +686,9 @@ fn render<W: Write>(
                         )?;
                     }
                 }
-                let net = short.get(c).map(|t| t.gain).unwrap_or_default()
-                    + long.get(c).map(|t| t.gain).unwrap_or_default()
-                    + unknown.get(c).map(|t| t.gain).unwrap_or_default();
+                let net = short.get(c).map(|t| t.gain.clone()).unwrap_or_default()
+                    + long.get(c).map(|t| t.gain.clone()).unwrap_or_default()
+                    + unknown.get(c).map(|t| t.gain.clone()).unwrap_or_default();
                 writeln!(
                     writer,
                     "{:<12}net realized gain {:>15} {c}{}",
@@ -788,7 +783,7 @@ mod tests {
     }
 
     fn money(n: i64, ccy: &str) -> Amount {
-        Amount::new(Decimal::from(n), ccy)
+        Amount::new(Number::from(n), ccy)
     }
 
     /// Build a canonical `CapitalGain` (as the loader would hand the report),
@@ -806,7 +801,7 @@ mod tests {
         CapitalGain {
             account: account.into(),
             currency: "AAPL".into(),
-            units: Decimal::from(units),
+            units: Number::from(units),
             cost_basis: money(basis, "USD"),
             proceeds: money(proceeds, "USD"),
             sale_date: sale,
@@ -1042,7 +1037,7 @@ mod tests {
 
     /// A rate too large to report (a one-day round trip annualizes past the cap)
     /// shows `>9999%` in text and is EMPTY/`null` in machine output — never a
-    /// 31-digit number that this project's own `Decimal` could not parse back.
+    /// 31-digit number that this project's own `Number` could not parse back.
     #[test]
     fn unreportably_large_rate_is_capped_in_text_and_omitted_in_machine_output() {
         // 1 day, 1000 -> 1200: annualizes to ~8e30.
@@ -1222,7 +1217,7 @@ mod tests {
         let cross = CapitalGain {
             account: "Assets:Broker:Stock".into(),
             currency: "AAPL".into(),
-            units: Decimal::from(3),
+            units: Number::from(3),
             cost_basis: money(270, "EUR"),
             proceeds: money(450, "USD"), // different currency than the basis
             sale_date: d(2024, 1, 1),
@@ -1232,7 +1227,7 @@ mod tests {
         let (ds, cross_count) = to_disposals(&[same, cross], None);
         assert_eq!(ds.len(), 1, "only the same-currency disposal is kept");
         assert_eq!(cross_count, 1, "the cross-currency disposal is counted");
-        assert_eq!(ds[0].gain, Decimal::from(250));
+        assert_eq!(ds[0].gain, Number::from(250));
     }
 
     #[test]

@@ -40,7 +40,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use serde_json::{Map, Value};
 
 use crate::feed_record::{
@@ -175,9 +175,9 @@ pub struct SimplefinAccount {
     /// The currency as given: a code, `""`, or a custom-currency URL.
     pub currency: String,
     /// The booked balance.
-    pub balance: Decimal,
+    pub balance: Number,
     /// The available balance, when given.
-    pub available_balance: Option<Decimal>,
+    pub available_balance: Option<Number>,
     /// When the balances were true.
     pub balance_date: jiff::Timestamp,
     /// Its transactions, in file order.
@@ -192,7 +192,7 @@ pub struct SimplefinTransaction {
     /// When it posted; `None` for `0`, `null` or absent (pending).
     pub posted: Option<jiff::Timestamp>,
     /// The amount; positive is money into the account.
-    pub amount: Decimal,
+    pub amount: Number,
     /// The description.
     pub description: String,
     /// The payee, when given and not empty.
@@ -739,10 +739,10 @@ fn read_transaction(value: &Value) -> Result<SimplefinTransaction, String> {
 
 /// A decimal-string field. A JSON number is refused: it would have gone
 /// through a float, and the protocol sends strings.
-fn decimal(value: Option<&Value>, key: &str) -> Result<Option<Decimal>, String> {
+fn decimal(value: Option<&Value>, key: &str) -> Result<Option<Number>, String> {
     match value {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Decimal::from_str_exact(s.trim())
+        Some(Value::String(s)) => Number::from_str_exact(s.trim())
             .map(Some)
             .map_err(|e| format!("`{key}` {s:?} is not a decimal: {e}")),
         Some(other) => Err(format!("`{key}` is {other}, not a decimal string")),
@@ -851,10 +851,10 @@ pub fn to_feed_snapshot(doc: &SimplefinDocument) -> FeedSnapshot {
         let valid = rustledger_parser::is_valid_currency(&a.currency);
         let mut balances = vec![FeedBalance {
             kind: BalanceKind::Booked,
-            amount: a.balance,
+            amount: a.balance.clone(),
             at: moment(a.balance_date),
         }];
-        if let Some(available) = a.available_balance {
+        if let Some(available) = a.available_balance.clone() {
             balances.push(FeedBalance {
                 kind: BalanceKind::Available,
                 amount: available,
@@ -880,7 +880,7 @@ pub fn to_feed_snapshot(doc: &SimplefinDocument) -> FeedSnapshot {
                     },
                     posted: posted.map(moment),
                     transacted: t.transacted_at.map(moment),
-                    amount: t.amount,
+                    amount: t.amount.clone(),
                     description: t.description.clone(),
                     payee: t.payee.clone(),
                     memo: t.memo.clone(),
@@ -982,11 +982,9 @@ mod tests {
             "balance": "1.00", "balance-date": 1796947200,
             "transactions": [{"id": "T-9", "posted": 1, "amount": 4.5, "description": ""}]}]}"#;
         let too_precise = text.replace("4.5", r#""1.00000000000000000000000000001""#);
-        assert!(
-            parse_str(&too_precise, "r.json")
-                .unwrap_err()
-                .to_string()
-                .contains("not a decimal")
+        assert_eq!(
+            parse_str(&too_precise, "r.json").unwrap().accounts[0].transactions[0].amount,
+            Number::ONE + Number::new(1, 29)
         );
         let err = parse_str(text, "r.json").unwrap_err().to_string();
         assert!(

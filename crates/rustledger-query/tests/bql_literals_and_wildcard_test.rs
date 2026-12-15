@@ -1,8 +1,8 @@
 //! BQL literals, signs, syntax-error positions (#2830) and the postings
 //! wildcard (#2829), each against beanquery 0.2.0 / beancount 3.2.3.
 
-use rust_decimal::Decimal;
 use rustledger_core::Directive;
+use rustledger_core::Number;
 use rustledger_query::{Executor, Value, parse};
 use std::str::FromStr;
 
@@ -40,7 +40,6 @@ fn run(bql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
 fn scalar(expr: &str) -> String {
     let (_, rows) = run(&format!("SELECT {expr} LIMIT 1"));
     match &rows[0][0] {
-        Value::Integer(i) => i.to_string(),
         Value::Number(n) => n.normalize().to_string(),
         other => panic!("{expr}: expected a number, got {other:?}"),
     }
@@ -143,7 +142,7 @@ fn test_parse_refuses_a_sign_before_the_wildcard() {
         );
     }
     let (_, rows) = run("SELECT count(*)");
-    assert_eq!(rows[0][0], Value::Integer(4));
+    assert_eq!(rows[0][0], Value::Number(4.into()));
     let (columns, _) = run("SELECT * LIMIT 1");
     assert_eq!(columns.len(), 5);
 }
@@ -222,7 +221,7 @@ fn test_parse_keeps_the_wildcard_where_bean_query_takes_it() {
     assert_eq!(columns.len(), 6);
     assert_eq!(rows[0][5], Value::String("Assets:Bank".to_string()));
     let (_, rows) = run("SELECT count( * )");
-    assert_eq!(rows[0][0], Value::Integer(4));
+    assert_eq!(rows[0][0], Value::Number(4.into()));
     assert_eq!(scalar("-1 * 2"), "-2");
     assert_eq!(scalar("2*3"), "6");
 }
@@ -342,7 +341,7 @@ fn test_select_star_is_the_postings_wildcard_in_every_form() {
         assert_eq!(columns, five, "{query}");
         assert_eq!(rows[0].len(), 5, "{query}");
         assert!(
-            matches!(&rows[0][4], Value::Position(p) if p.units.number == Decimal::from_str("10").unwrap()),
+            matches!(&rows[0][4], Value::Position(p) if p.units.number == Number::from_str("10").unwrap()),
             "{query}: {:?}",
             rows[0][4]
         );
@@ -439,7 +438,7 @@ fn test_execute_refuses_a_wildcard_argument_but_count() {
         run(query);
     }
     let (_, rows) = run("SELECT Count(*)");
-    assert_eq!(rows, [[Value::Integer(4)]]);
+    assert_eq!(rows, [[Value::Number(4.into())]]);
 }
 
 /// `JOURNAL`, `BALANCES` and `PRINT` refuse an aggregate in their FROM filter

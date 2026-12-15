@@ -6,9 +6,9 @@
 //! Reference: spec/tla/Interpolation.tla
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
 use rustledger_booking::{calculate_residual, interpolate};
+use rustledger_core::Number;
+use rustledger_core::dec;
 use rustledger_core::{Amount, IncompleteAmount, NaiveDate, Posting, Transaction};
 
 // ============================================================================
@@ -28,7 +28,7 @@ fn amount_strategy(currency: &'static str) -> impl Strategy<Value = Amount> {
         "non-zero",
         move |n| {
             if n != 0 {
-                Some(Amount::new(Decimal::from(n), currency))
+                Some(Amount::new(Number::from(n), currency))
             } else {
                 None
             }
@@ -93,11 +93,11 @@ proptest! {
 
         if let Ok(interp_result) = result {
             // After interpolation, transaction should balance
-            let residuals = calculate_residual(&interp_result.transaction).expect("fixture fits in Decimal");
+            let residuals = calculate_residual(&interp_result.transaction);
 
             for (currency, residual) in &residuals {
                 prop_assert!(
-                    residual.abs() < dec!(0.01),
+                    residual.is_zero(),
                     "Transaction should balance after interpolation, but {} residual is {}",
                     currency, residual
                 );
@@ -163,13 +163,13 @@ proptest! {
 
             if let Some(IncompleteAmount::Complete(a)) = &p1.units {
                 prop_assert_eq!(
-                    a.number, amount1.number,
+                    a.number.clone(), amount1.number,
                     "First posting amount should be preserved"
                 );
             }
             if let Some(IncompleteAmount::Complete(a)) = &p2.units {
                 prop_assert_eq!(
-                    a.number, amount2.number,
+                    a.number.clone(), amount2.number,
                     "Second posting amount should be preserved"
                 );
             }
@@ -189,16 +189,10 @@ proptest! {
             txn = txn.with_synthesized_posting(Posting::new(format!("Account:{i}"), amount.clone()));
         }
 
-        let residual1 = calculate_residual(&txn).expect("fixture fits in Decimal");
-        let residual2 = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual1 = calculate_residual(&txn);
+        let residual2 = calculate_residual(&txn);
 
-        for (currency, value1) in &residual1 {
-            let value2 = residual2.get(currency).unwrap_or(&Decimal::ZERO);
-            prop_assert_eq!(
-                value1, value2,
-                "Residual calculation should be deterministic"
-            );
-        }
+        prop_assert_eq!(residual1, residual2, "Residual calculation should be deterministic");
     }
 
     /// Multi-currency interpolation correctly handles multiple currencies.
@@ -227,10 +221,10 @@ proptest! {
             );
 
             // All residuals should be near zero
-            let residuals = calculate_residual(&interp_result.transaction).expect("fixture fits in Decimal");
+            let residuals = calculate_residual(&interp_result.transaction);
             for (currency, residual) in &residuals {
                 prop_assert!(
-                    residual.abs() < dec!(0.01),
+                    residual.is_zero(),
                     "{} should balance, got residual {}",
                     currency, residual
                 );
@@ -253,8 +247,8 @@ proptest! {
         date in date_strategy(),
     ) {
         let txn = Transaction::new(date, "Test")
-            .with_synthesized_posting(Posting::new("Expenses:Food", Amount::new(Decimal::from(amount), "USD")))
-            .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(Decimal::from(-amount), "USD")));
+            .with_synthesized_posting(Posting::new("Expenses:Food", Amount::new(Number::from(amount), "USD")))
+            .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(Number::from(-amount), "USD")));
 
         let result = interpolate(&txn).unwrap();
 
@@ -265,9 +259,9 @@ proptest! {
         );
 
         // Transaction should balance
-        let residuals = calculate_residual(&result.transaction).expect("fixture fits in Decimal");
+        let residuals = calculate_residual(&result.transaction);
         prop_assert!(
-            residuals.get("USD").is_none_or(|r| r.abs() < dec!(0.01)),
+            residuals.get("USD").is_none_or(|r| r.is_zero()),
             "Should balance"
         );
     }
@@ -287,10 +281,10 @@ proptest! {
 
         if let Ok(interp_result) = result {
             // Should succeed even though filled amount is zero
-            let residuals = calculate_residual(&interp_result.transaction).expect("fixture fits in Decimal");
+            let residuals = calculate_residual(&interp_result.transaction);
             for (currency, residual) in &residuals {
                 prop_assert!(
-                    residual.abs() < dec!(0.01),
+                    residual.is_zero(),
                     "{} should balance",
                     currency
                 );

@@ -9,7 +9,7 @@
 //! own `BALANCES`, which realizes through `BookingEngine::replay_transaction`.
 
 use rustledger_booking::BookingEngine;
-use rustledger_core::{BookingMethod, Decimal, Directive};
+use rustledger_core::{BookingMethod, Directive, Number};
 use rustledger_query::{Executor, Value, parse};
 use std::str::FromStr;
 
@@ -37,7 +37,7 @@ fn booked(source: &str, default: BookingMethod) -> Vec<Directive> {
 
 /// The `X` lots of the single inventory cell in `bql`'s only row, as
 /// `(units, per-unit cost)`, sorted.
-fn lots(directives: &[Directive], default: BookingMethod, bql: &str) -> Vec<(Decimal, Decimal)> {
+fn lots(directives: &[Directive], default: BookingMethod, bql: &str) -> Vec<(Number, Number)> {
     let mut executor = Executor::new(directives);
     executor.set_booking_method(default);
     let result = executor
@@ -51,13 +51,13 @@ fn lots(directives: &[Directive], default: BookingMethod, bql: &str) -> Vec<(Dec
             _ => None,
         })
         .unwrap_or_else(|| panic!("an inventory cell: {:?}", result.rows[0]));
-    let mut lots: Vec<(Decimal, Decimal)> = inv
+    let mut lots: Vec<(Number, Number)> = inv
         .positions()
         .filter(|p| p.units.currency.as_str() == "X")
         .map(|p| {
             (
-                p.units.number,
-                p.cost.as_ref().expect("a lot at cost").number,
+                p.units.number.clone(),
+                p.cost.as_ref().expect("a lot at cost").number.clone(),
             )
         })
         .collect();
@@ -65,8 +65,8 @@ fn lots(directives: &[Directive], default: BookingMethod, bql: &str) -> Vec<(Dec
     lots
 }
 
-fn d(s: &str) -> Decimal {
-    Decimal::from_str(s).expect("literal")
+fn d(s: &str) -> Number {
+    Number::from_str(s).expect("literal")
 }
 
 const SUM: &str = "SELECT account, sum(position) WHERE account = 'Assets:Stock' GROUP BY account";
@@ -198,6 +198,173 @@ fn a_subset_booking_cannot_realize_keeps_the_plain_sum() {
          GROUP BY account",
     );
     // The sale was booked at the whole pool's 2360 / 22.
-    let booked_at = d("107.27272727272727272727272727");
+    let booked_at = d("2360") / d("22");
     assert_eq!(sum, vec![(d("-14"), booked_at), (d("2"), d("130"))]);
+}
+
+#[test]
+fn table_queries_replay_average_and_explicit_merges() {
+    for source in [
+        TWO_BUYS_ONE_SALE.to_string(),
+        TWO_BUYS_ONE_SALE
+            .replace("AVERAGE", "FIFO")
+            .replace("{}", "{*}"),
+    ] {
+        for (qty, cash, remaining) in [(14, 1680, 6), (20, 2400, 0)] {
+            let input = source
+                .replace("-14 X", &format!("-{qty} X"))
+                .replace("1680 USD", &format!("{cash} USD"));
+            let ledger = booked(&input, BookingMethod::Strict);
+            let expected = lots(&ledger, BookingMethod::Strict, SUM);
+            assert_eq!(expected.len(), usize::from(remaining != 0));
+            for sql in [
+                "SELECT sum(position) FROM #postings WHERE currency = 'X'",
+                "SELECT account, sum(position) FROM postings WHERE currency = 'X' GROUP BY account",
+                "SELECT sum(p) FROM (SELECT position AS p WHERE currency = 'X')",
+                "SELECT balance FROM postings WHERE currency = 'X' ORDER BY date DESC LIMIT 1",
+                "SELECT last(balance) FROM #postings WHERE currency = 'X'",
+            ] {
+                assert_eq!(lots(&ledger, BookingMethod::Strict, sql), expected, "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pooled_sums_replay_source_order_even_with_one_trading_date() {
+    for source in [
+        TWO_BUYS_ONE_SALE.to_owned(),
+        TWO_BUYS_ONE_SALE
+            .replace("AVERAGE", "FIFO")
+            .replace("{}", "{*}"),
+    ] {
+        let same_day = source
+            .replace("2020-02-01", "2020-01-01")
+            .replace("2021-01-05", "2020-01-01");
+        for input in [source, same_day] {
+            let ledger = booked(&input, BookingMethod::Strict);
+            for sql in [
+                "SELECT sum(p) FROM (SELECT date, position AS p WHERE currency = 'X' ORDER BY date DESC)",
+                "SELECT sum(p) FROM (SELECT number, position AS p FROM postings WHERE currency = 'X' ORDER BY number)",
+                "SELECT sum(p) FROM (SELECT p FROM (SELECT number, position AS p WHERE currency = 'X' ORDER BY number))",
+            ] {
+                assert_eq!(
+                    lots(&ledger, BookingMethod::Strict, sql),
+                    vec![(d("6"), d("105"))],
+                    "{sql}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unchanged_positions_keep_their_lot_context() {
+    let ledger = booked(TWO_BUYS_ONE_SALE, BookingMethod::Strict);
+    for sql in [
+        "SELECT sum(coalesce(position, position)) WHERE currency = 'X'",
+        "SELECT sum(coalesce(NULL, (position))) FROM postings WHERE currency = 'X'",
+        "SELECT sum(p) FROM (SELECT coalesce(position, position) AS p WHERE currency = 'X')",
+        "SELECT sum(coalesce(p, p)) FROM (SELECT position AS p WHERE currency = 'X')",
+        "SELECT sum(p) FROM (SELECT coalesce(position, position) AS p FROM postings WHERE currency = 'X')",
+    ] {
+        assert_eq!(
+            lots(&ledger, BookingMethod::Strict, sql),
+            vec![(d("6"), d("105"))],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn stored_position_rows_keep_the_source_pool_in_a_new_executor() {
+    let source = booked(TWO_BUYS_ONE_SALE, BookingMethod::Strict);
+    let mut maker = Executor::new(&source);
+    let expected = maker
+        .execute(&parse("SELECT sum(position) WHERE currency = 'X'").unwrap())
+        .unwrap();
+    maker
+        .execute(
+            &parse("CREATE TABLE holdings AS SELECT position, balance WHERE currency = 'X'")
+                .unwrap(),
+        )
+        .unwrap();
+    maker.execute(&parse("CREATE TABLE reversed AS SELECT position, date WHERE currency = 'X' ORDER BY date DESC").unwrap()).unwrap();
+    let mut reader = Executor::new(&[]);
+    reader.set_created_tables(maker.take_created_tables());
+    for sql in [
+        "SELECT sum(position) FROM holdings",
+        "SELECT sum(position) FROM reversed",
+        "SELECT last(balance) FROM holdings WHERE true",
+    ] {
+        let result = reader.execute(&parse(sql).unwrap()).unwrap();
+        assert_eq!(result.rows, expected.rows, "{sql}");
+    }
+}
+
+#[test]
+fn fifo_snapshots_share_unchanged_lots_and_preserve_pre_merge_rows() {
+    let source = TWO_BUYS_ONE_SALE
+        .replace("AVERAGE", "FIFO")
+        .replace("{}", "{*}");
+    let directives = booked(&source, BookingMethod::Strict);
+    let mut executor = Executor::new(&directives);
+    for from in ["", " FROM postings"] {
+        let sql = format!("SELECT balance{from} WHERE currency = 'X'");
+        let result = executor.execute(&parse(&sql).unwrap()).unwrap();
+        let snapshots: Vec<_> = result
+            .rows
+            .iter()
+            .map(|row| match &row[0] {
+                Value::Inventory(inv) => inv
+                    .positions()
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>(),
+                _ => panic!("missing balance"),
+            })
+            .collect();
+        assert_eq!(
+            snapshots.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1, 2, 1]
+        );
+        assert_eq!(snapshots[0][0].units.number, d("10"));
+        assert_eq!(snapshots[2][0].units.number, d("6"));
+        assert_eq!(snapshots[2][0].cost.as_ref().unwrap().number, d("105"));
+        assert!(
+            std::ptr::eq(snapshots[0][0], snapshots[1][0]),
+            "{sql} copied the first lot"
+        );
+    }
+}
+
+#[test]
+fn an_ordinary_sale_after_a_merge_reduces_the_undated_lot() {
+    let source = TWO_BUYS_ONE_SALE
+        .replace("AVERAGE", "FIFO")
+        .replace("{}", "{*}");
+    let directives = booked(
+        &format!(
+            r#"{source}
+2021-01-06 * "new purchase"
+  Assets:Stock  2 X {{115 USD}}
+  Assets:Cash
+2021-01-07 * "ordinary sale"
+  Assets:Stock  -1 X {{}}
+  Assets:Cash
+"#
+        ),
+        BookingMethod::Strict,
+    );
+    let expected = vec![(d("2"), d("115")), (d("5"), d("105"))];
+    for sql in [
+        "SELECT last(balance) WHERE currency = 'X'",
+        "SELECT last(balance) FROM postings WHERE currency = 'X'",
+        "SELECT sum(position) WHERE currency = 'X'",
+    ] {
+        assert_eq!(
+            lots(&directives, BookingMethod::Strict, sql),
+            expected,
+            "{sql}"
+        );
+    }
 }

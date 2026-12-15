@@ -17,7 +17,7 @@
 //!    inventory exactly as it was.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{
     Amount, BookingMethod, Cost, CostSpec, Inventory, NaiveDate, Position, naive_date,
 };
@@ -76,20 +76,25 @@ fn day_date(day: u32) -> NaiveDate {
 /// The identity of a lot: (cost number, cost currency, date, label). A
 /// reduction may shrink or remove a lot but must never mint a new identity
 /// (the #1666 phantom-lot signature).
-type LotKey = (Decimal, String, Option<NaiveDate>, Option<String>);
+type LotKey = (Number, String, Option<NaiveDate>, Option<String>);
 
 /// Sorted lot keys + units for the test currency — an order-independent
 /// snapshot of the lot-level state.
-fn lot_snapshot(inv: &Inventory) -> Vec<(LotKey, Decimal)> {
-    let mut lots: Vec<(LotKey, Decimal)> = inv
+fn lot_snapshot(inv: &Inventory) -> Vec<(LotKey, Number)> {
+    let mut lots: Vec<(LotKey, Number)> = inv
         .positions()
         .filter(|p| p.units.currency.as_ref() == CURRENCY)
         .map(|p| {
             let key = match &p.cost {
-                Some(c) => (c.number, c.currency.to_string(), c.date, c.label.clone()),
-                None => (Decimal::ZERO, String::new(), None, None),
+                Some(c) => (
+                    c.number.clone(),
+                    c.currency.to_string(),
+                    c.date,
+                    c.label.clone(),
+                ),
+                None => (Number::ZERO, String::new(), None, None),
             };
-            (key, p.units.number)
+            (key, p.units.number.clone())
         })
         .collect();
     lots.sort();
@@ -115,25 +120,25 @@ proptest! {
         ops in proptest::collection::vec(op_strategy(), 1..12),
     ) {
         let mut inv = Inventory::new();
-        let mut expected_total = Decimal::ZERO;
+        let mut expected_total = Number::ZERO;
 
         for op in &ops {
             match op {
                 Op::Buy { units, cost, label, day } => {
-                    let n = Decimal::from(*units);
-                    let mut c = Cost::new(Decimal::from(*cost), COST_CURRENCY)
+                    let n = Number::from(*units);
+                    let mut c = Cost::new(Number::from(*cost), COST_CURRENCY)
                         .with_date(day_date(*day));
                     c.label = label.map(|i| LABELS[i].to_string());
-                    inv.add(Position::with_cost(Amount::new(n, CURRENCY), c)).expect("fixture fits in Decimal");
+                    inv.add(Position::with_cost(Amount::new(n.clone(), CURRENCY), c));
                     expected_total += n;
                 }
                 Op::Sell { units, label } => {
-                    let n = Decimal::from(*units);
+                    let n = Number::from(*units);
                     let before = lot_snapshot(&inv);
                     let before_keys: Vec<&LotKey> = before.iter().map(|(k, _)| k).collect();
                     let spec = sell_spec(*label);
                     if inv
-                        .reduce(&Amount::new(-n, CURRENCY), Some(&spec), method)
+                        .reduce(&Amount::new(-n.clone(), CURRENCY), Some(&spec), method)
                         .is_ok()
                     {
                         expected_total -= n;
@@ -160,7 +165,7 @@ proptest! {
                         // lot may be driven negative by a reduction.
                         for (key, n) in &after {
                             prop_assert!(
-                                *n > Decimal::ZERO,
+                                *n > Number::ZERO,
                                 "lot {key:?} driven to {n} (phantom negative)",
                             );
                         }
@@ -177,8 +182,8 @@ proptest! {
 
             // Invariants 1 + 2 after every operation.
             let aggregate = inv.units(CURRENCY);
-            prop_assert_eq!(aggregate, expected_total, "conservation violated");
-            let lot_sum: Decimal = lot_snapshot(&inv).iter().map(|(_, n)| *n).sum();
+            prop_assert_eq!(aggregate.clone(), expected_total.clone(), "conservation violated");
+            let lot_sum: Number = lot_snapshot(&inv).iter().map(|(_, n)| n.clone()).sum();
             prop_assert_eq!(aggregate, lot_sum, "aggregate != sum of lots");
         }
     }
@@ -200,41 +205,41 @@ proptest! {
 
         // Distinct label + cost + date per lot so every match is unambiguous.
         for (i, units) in lot_units.iter().enumerate() {
-            let cost_number = Decimal::from(10 + i as u32);
+            let cost_number = Number::from(10 + i as u32);
             let mut cost = CostSpec::empty()
-                .with_number(CostNumber::PerUnit { value: cost_number })
+                .with_number(CostNumber::PerUnit { value: cost_number.clone() })
                 .with_currency(COST_CURRENCY);
             cost.label = Some(LABELS[i].to_string());
             cost.date = Some(day_date(i as u32));
             let buy = Transaction::new(day_date(i as u32), "buy")
                 .with_synthesized_posting(
-                    Posting::new("Assets:S", Amount::new(Decimal::from(*units), CURRENCY))
+                    Posting::new("Assets:S", Amount::new(Number::from(*units), CURRENCY))
                         .with_cost(cost),
                 )
                 .with_synthesized_posting(Posting::new(
                     "Assets:Cash",
-                    Amount::new(-Decimal::from(*units) * cost_number, COST_CURRENCY),
+                    Amount::new(-Number::from(*units) * cost_number, COST_CURRENCY),
                 ));
-            engine.apply(&buy).expect("fixture fits in Decimal");
+            engine.apply(&buy).expect("fixture fits in Number");
         }
 
         // Sell 1..=100% of the chosen lot, matched by its label.
         let held = lot_units[sell_lot];
         let sell_units = ((held * sell_fraction).div_ceil(100)).max(1);
-        let cost_number = Decimal::from(10 + sell_lot as u32);
+        let cost_number = Number::from(10 + sell_lot as u32);
         let mut spec = CostSpec::empty();
         spec.label = Some(LABELS[sell_lot].to_string());
         let sell = Transaction::new(day_date(28), "sell")
             .with_synthesized_posting(
                 Posting::new(
                     "Assets:S",
-                    Amount::new(-Decimal::from(sell_units), CURRENCY),
+                    Amount::new(-Number::from(sell_units), CURRENCY),
                 )
                 .with_cost(spec),
             )
             .with_synthesized_posting(Posting::new(
                 "Assets:Cash",
-                Amount::new(Decimal::from(sell_units) * cost_number, COST_CURRENCY),
+                Amount::new(Number::from(sell_units) * cost_number, COST_CURRENCY),
             ));
 
         let result = engine
@@ -252,7 +257,7 @@ proptest! {
             "reduction must carry the matched lot's label",
         );
 
-        engine.apply(&result.transaction).expect("fixture fits in Decimal");
+        engine.apply(&result.transaction).expect("fixture fits in Number");
         let inv = engine
             .inventory(&"Assets:S".into())
             .expect("account has inventory");
@@ -262,11 +267,11 @@ proptest! {
         let total: u32 = lot_units.iter().sum();
         prop_assert_eq!(
             inv.units(CURRENCY),
-            Decimal::from(total - sell_units),
+            Number::from(total - sell_units),
             "aggregate after labeled sell",
         );
         for (key, n) in lot_snapshot(inv) {
-            prop_assert!(n > Decimal::ZERO, "phantom negative lot {key:?} = {n}");
+            prop_assert!(n > Number::ZERO, "phantom negative lot {key:?} = {n}");
             let label = key.3.as_deref().expect("all lots were labeled");
             prop_assert!(
                 LABELS.contains(&label),
@@ -274,14 +279,14 @@ proptest! {
             );
         }
         // The sold-from lot shrank (or vanished on a full sale).
-        let remaining_in_lot: Decimal = lot_snapshot(inv)
+        let remaining_in_lot: Number = lot_snapshot(inv)
             .iter()
             .filter(|(k, _)| k.3.as_deref() == Some(LABELS[sell_lot]))
-            .map(|(_, n)| *n)
+            .map(|(_, n)| n.clone())
             .sum();
         prop_assert_eq!(
             remaining_in_lot,
-            Decimal::from(held - sell_units),
+            Number::from(held - sell_units),
             "sold-from lot must shrink by exactly the sold units",
         );
     }

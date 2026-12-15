@@ -1,7 +1,7 @@
 //! What is wrong with a budget report that its figures alone do not show.
 //!
 //! A typo'd account, a currency the account never posts, a budget still
-//! accruing after its account closed, a figure too large to represent: each
+//! accruing after its account closed: each
 //! renders as a plausible-looking row, so without these the report's most
 //! dangerous failure is the one that looks fine.
 //!
@@ -12,8 +12,8 @@
 //! catch. Anything that must be true of a budget report belongs where every
 //! consumer of the report can see it.
 
-use crate::{BudgetError, Budgets, Comparison, covers, passes_account_filter};
-use rustledger_core::{Account, AccountTypes, Currency, Directive, NaiveDate};
+use crate::{BudgetError, Budgets, covers, passes_account_filter};
+use rustledger_core::{Account, Currency, Directive, NaiveDate};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Budgets naming an account the ledger never opens.
@@ -269,8 +269,6 @@ pub fn mismatched_currency_errors(
 /// chosen independently — and because passing them positionally made this the
 /// kind of call where two arguments of the same type can be swapped silently.
 pub struct Scope<'a> {
-    /// Inclusive start of the reported window.
-    pub from: NaiveDate,
     /// Exclusive end.
     pub to: NaiveDate,
     /// Whether a budget covers its subaccounts.
@@ -282,13 +280,10 @@ pub struct Scope<'a> {
 pub fn collect(
     budgets: &Budgets,
     directives: &[Directive],
-    comparison: &Comparison,
-    types: &AccountTypes,
     scope: &Scope<'_>,
     posted: &BTreeMap<&Account, BTreeSet<&Currency>>,
 ) -> Vec<BudgetError> {
     let Scope {
-        from,
         to,
         children,
         account_filter,
@@ -315,62 +310,15 @@ pub fn collect(
                 .is_some_and(|a| passes_account_filter(a.as_str(), Some(prefix)))
         });
     }
-    errors.extend(unrepresentable_errors(comparison, types, from));
     errors.sort_by_key(|e| e.date);
     errors
-}
-
-/// Figures the comparison could not represent.
-///
-/// Reported in band as well as rendered absent: without this a consumer sees an
-/// absent number with an empty error list and cannot tell an overflow from a bug
-/// in its own parsing. A TOTAL can overflow even when every row it sums is
-/// individually representable, so covering only the rows left the commonest
-/// overflow silent.
-fn unrepresentable_errors(
-    comparison: &Comparison,
-    types: &AccountTypes,
-    on: NaiveDate,
-) -> Vec<BudgetError> {
-    let mut out = Vec::new();
-    for r in &comparison.rows {
-        if r.budgeted.is_none() || r.actual.is_none() {
-            out.push(BudgetError {
-                date: on,
-                account: Some(r.account.clone()),
-                reason: format!(
-                    "budget for {} in {} is too large to represent; the figure \
-                     is reported as absent rather than clamped",
-                    r.account, r.currency
-                ),
-            });
-        }
-    }
-    for t in &comparison.totals {
-        if t.budgeted.is_none() || t.actual.is_none() {
-            // A total whose component is unknown is itself unknown: summing only
-            // the representable rows would print an authoritative-looking figure
-            // that silently omits an account. It stays absent, and says why.
-            out.push(BudgetError {
-                date: on,
-                account: None,
-                reason: format!(
-                    "{} for {} is absent because at least one budget in it is \
-                     too large to represent; the rows show which",
-                    t.bucket.label(types),
-                    t.currency
-                ),
-            });
-        }
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Bucket, BudgetEntry, BudgetRow, BudgetTotal, Interval};
-    use rust_decimal::Decimal;
+    use crate::{BudgetEntry, Interval};
+    use rustledger_core::Number;
     use rustledger_core::{Close, Open, naive_date};
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -382,7 +330,7 @@ mod tests {
             from,
             account: Account::new(account),
             interval: Interval::Month,
-            amount: Decimal::from(100),
+            amount: Number::from(100),
             currency: Currency::new(currency),
         }
     }
@@ -649,86 +597,17 @@ mod tests {
         );
     }
 
-    /// `collect` is the one entry point, and it really does gather from every
-    /// source — the parse failures the index kept, the three report checks, and
-    /// the absent figures.
     #[test]
-    fn collect_gathers_from_every_source() {
-        let types = AccountTypes::default();
+    fn collect_reports_unknown_accounts() {
         let b = Budgets::new(vec![budget(d(2024, 1, 1), "Expenses:Fodo", "USD")]);
         let dirs = vec![open(d(2024, 1, 1), "Expenses:Food")];
-        let comparison = Comparison {
-            rows: vec![BudgetRow {
-                account: Account::new("Expenses:Fodo"),
-                currency: Currency::new("USD"),
-                budgeted: None,
-                actual: Some(Decimal::ONE),
-            }],
-            totals: Vec::new(),
-            errors: Vec::new(),
-            empty: None,
-        };
         let scope = Scope {
-            from: d(2024, 1, 1),
             to: d(2024, 3, 1),
             children: false,
             account_filter: None,
         };
-        let posted = BTreeMap::new();
-        let got = collect(&b, &dirs, &comparison, &types, &scope, &posted);
-        // The unopened-account warning AND the absent figure, in date order.
-        assert_eq!(got.len(), 2, "{:?}", reasons(&got));
-        assert!(got.iter().any(|e| e.reason.contains("no such account")));
-        assert!(
-            got.iter()
-                .any(|e| e.reason.contains("too large to represent"))
-        );
-    }
-
-    /// An absent figure is reported in band: without this a consumer sees a null
-    /// number with an empty error list and cannot tell an overflow from a bug in
-    /// its own parsing.
-    #[test]
-    fn an_absent_figure_is_explained() {
-        let types = AccountTypes::default();
-        let row = |budgeted: Option<i64>, actual: Option<i64>| BudgetRow {
-            account: Account::new("Expenses:Food"),
-            currency: Currency::new("USD"),
-            budgeted: budgeted.map(Decimal::from),
-            actual: actual.map(Decimal::from),
-        };
-        let cmp = |rows: Vec<BudgetRow>, totals: Vec<BudgetTotal>| Comparison {
-            rows,
-            totals,
-            errors: Vec::new(),
-            empty: None,
-        };
-
-        // EITHER half absent is enough — an overflowing budget beside ordinary
-        // spending is the common shape.
-        for r in [row(None, Some(1)), row(Some(1), None)] {
-            let c = cmp(vec![r], vec![]);
-            assert_eq!(unrepresentable_errors(&c, &types, d(2024, 1, 1)).len(), 1);
-        }
-        assert_eq!(
-            unrepresentable_errors(
-                &cmp(vec![row(Some(1), Some(2))], vec![]),
-                &types,
-                d(2024, 1, 1)
-            ),
-            [] as [BudgetError; 0]
-        );
-
-        // A TOTAL can overflow even when every row it sums is representable, and
-        // it is named with the label the table renders.
-        let total = BudgetTotal {
-            bucket: Bucket::Typed(rustledger_core::AccountTypeKind::Expenses),
-            currency: Currency::new("USD"),
-            budgeted: None,
-            actual: Some(Decimal::ONE),
-        };
-        let got = unrepresentable_errors(&cmp(vec![], vec![total]), &types, d(2024, 1, 1));
-        assert_eq!(got.len(), 1);
-        assert!(got[0].reason.starts_with("TOTAL for USD"), "{:?}", got[0]);
+        let got = collect(&b, &dirs, &scope, &BTreeMap::new());
+        assert_eq!(got.len(), 1, "{:?}", reasons(&got));
+        assert!(got[0].reason.contains("no such account"));
     }
 }

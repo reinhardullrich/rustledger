@@ -612,7 +612,7 @@ mod tests {
     use super::grammar::bracket_holds_a_comma;
     use super::*;
     use crate::ast::{BinaryOperator, Expr, Literal, SortDirection, UnaryOperator};
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     #[test]
     fn test_trailing_tokens_are_named_not_mislabeled_eof() {
@@ -916,9 +916,7 @@ mod tests {
                     Expr::BinaryOp(op) => {
                         assert_eq!(op.op, BinaryOperator::Eq);
                         assert!(matches!(op.left, Expr::Column(ref c) if c == "year"));
-                        // Right side can be Integer or Number (parser produces Number)
                         match op.right {
-                            Expr::Literal(Literal::Integer(n)) => assert_eq!(n, 2024),
                             Expr::Literal(Literal::Number(n)) => assert_eq!(n, dec!(2024)),
                             other => panic!("Expected numeric literal, got {other:?}"),
                         }
@@ -980,8 +978,8 @@ mod tests {
         match query {
             Query::Select(sel) => match sel.where_clause.unwrap() {
                 Expr::BinaryOp(op) => match op.right {
-                    Expr::Literal(Literal::Integer(n)) => {
-                        assert_eq!(n, 2024);
+                    Expr::Literal(Literal::Number(n)) => {
+                        assert_eq!(n, 2024.into());
                     }
                     _ => panic!("Expected integer literal"),
                 },
@@ -993,7 +991,7 @@ mod tests {
 
     #[test]
     fn test_integer_vs_decimal_literal() {
-        // Whole-number literal → Integer
+        // Whole-number literals use Number
         let q = parse("SELECT * WHERE x = 42").unwrap();
         let Query::Select(sel) = q else {
             panic!("expected SELECT");
@@ -1001,7 +999,7 @@ mod tests {
         let Expr::BinaryOp(op) = sel.where_clause.unwrap() else {
             panic!("expected binary op");
         };
-        assert!(matches!(op.right, Expr::Literal(Literal::Integer(42))));
+        assert!(matches!(op.right, Expr::Literal(Literal::Number(ref n)) if *n == 42.into()));
 
         // Literal with decimal point → Number, even when whole-valued
         let q = parse("SELECT * WHERE x = 42.0").unwrap();
@@ -1034,8 +1032,8 @@ mod tests {
     fn test_negative_integer_literal() {
         // Negative integer literals: the expression-level unary-minus rule
         // strips the `-` before the literal parser runs, so `-42` becomes
-        // `Unary(Neg, Integer(42))` rather than `Integer(-42)`. Both forms
-        // evaluate to `Value::Integer(-42)`.
+        // `Unary(Neg, Number(42))` rather than `Number(-42)`. Both forms
+        // evaluate to `Value::Number((-42).into())`.
         let q = parse("SELECT * WHERE x = -42").unwrap();
         let Query::Select(sel) = q else {
             panic!("expected SELECT");
@@ -1046,9 +1044,11 @@ mod tests {
         match op.right {
             Expr::UnaryOp(unary) => {
                 assert_eq!(unary.op, UnaryOperator::Neg);
-                assert!(matches!(unary.operand, Expr::Literal(Literal::Integer(42))));
+                assert!(
+                    matches!(unary.operand, Expr::Literal(Literal::Number(ref n)) if *n == 42.into())
+                );
             }
-            other => panic!("expected Unary(Neg, Integer(42)), got {other:?}"),
+            other => panic!("expected Unary(Neg, Number(42)), got {other:?}"),
         }
     }
 
@@ -1410,8 +1410,8 @@ mod tests {
             Query::Select(sel) => match sel.where_clause.unwrap() {
                 Expr::Between { value, low, high } => {
                     assert!(matches!(*value, Expr::Column(c) if c == "year"));
-                    assert!(matches!(*low, Expr::Literal(Literal::Integer(_))));
-                    assert!(matches!(*high, Expr::Literal(Literal::Integer(_))));
+                    assert!(matches!(*low, Expr::Literal(Literal::Number(_))));
+                    assert!(matches!(*high, Expr::Literal(Literal::Number(_))));
                 }
                 _ => panic!("Expected BETWEEN"),
             },
@@ -1923,7 +1923,7 @@ mod tests {
         match expr {
             Expr::Wildcard => "*".into(),
             Expr::Column(name) => name.clone(),
-            Expr::Literal(Literal::Integer(n)) => n.to_string(),
+            Expr::Literal(Literal::Number(n)) => n.to_string(),
             Expr::Literal(Literal::String(s)) => format!("'{}'", s.value()),
             Expr::Literal(other) => format!("{other:?}"),
             Expr::Function(f) => format!(

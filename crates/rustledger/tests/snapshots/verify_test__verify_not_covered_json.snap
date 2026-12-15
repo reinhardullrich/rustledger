@@ -74,7 +74,6 @@ expression: "account_json(\"Liabilities:Card:Foreign\", &[], 1)"
               "expected": "-130.00",
               "actual": "-130.00",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],

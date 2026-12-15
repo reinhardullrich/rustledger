@@ -379,33 +379,26 @@ fn hash_posting<H: Hasher>(posting: &PostingData, hasher: &mut H) {
 /// `5.00`).
 ///
 /// `None`, leaving the price as written, when there is nothing to rewrite
-/// (a per-unit or incomplete price, units without a number), and
-/// when the division is not exact: `3 X @@ 10 USD` is not `3 X @ 3.33…3 USD`
-/// for any number of 3s, whatever beancount's 28-digit quotient says, so
-/// postings whose totals differ never match.
+/// (a per-unit or incomplete price, or units without a number).
+/// A recurring quotient stays exact, so 10/3 differs from any finite 3.33… .
 fn per_unit_price(
     units: Option<&AmountData>,
     price: &PriceAnnotationData,
 ) -> Option<PriceAnnotationData> {
-    use rust_decimal::Decimal;
-    use rustledger_core::decimal::{checked_div_python_scale, checked_mul_exact};
+    use rustledger_core::Number;
     if !price.is_total {
         return None;
     }
     let total_amount = price.amount.as_ref()?;
-    let units = Decimal::from_str(&units?.number).ok()?.abs();
+    let units = Number::from_str(&units?.number).ok()?.abs();
     let per_unit = if units.is_zero() {
         // Zero units price at zero, as beancount's parser writes them
         // (`ZERO if units.number == ZERO else ...`): `0 X @@ 10 USD` is
         // `0 X @ 0 USD`, and its weight is zero in both tools.
-        Decimal::ZERO
+        Number::ZERO
     } else {
-        let total = Decimal::from_str(&total_amount.number).ok()?;
-        let per_unit = checked_div_python_scale(total, units)?;
-        if checked_mul_exact(per_unit, units)? != total {
-            return None;
-        }
-        per_unit
+        let total = Number::from_str(&total_amount.number).ok()?;
+        total / units
     };
     Some(PriceAnnotationData {
         is_total: false,
@@ -432,12 +425,12 @@ fn hash_amount<H: Hasher>(amount: &AmountData, hasher: &mut H) {
 /// exactly (`3 X {{10 USD}}`) still counts, so postings whose exact totals
 /// differ never match.
 fn total_is_implied(units: Option<&AmountData>, cost: &CostData) -> bool {
-    use rust_decimal::Decimal;
+    use rustledger_core::Number;
     use rustledger_plugin_types::CostNumberData;
     let Some(CostNumberData::PerUnitFromTotal { per_unit, total }) = &cost.number else {
         return false;
     };
-    let parse = |s: &str| Decimal::from_str(s).ok();
+    let parse = |s: &str| Number::from_str(s).ok();
     let (Some(units), Some(per_unit), Some(total)) = (
         units.and_then(|u| parse(&u.number)),
         parse(per_unit),
@@ -445,8 +438,7 @@ fn total_is_implied(units: Option<&AmountData>, cost: &CostData) -> bool {
     ) else {
         return false;
     };
-    // Exact: a product `Decimal` has to round is not the total.
-    rustledger_core::decimal::checked_mul_exact(per_unit, units.abs()) == Some(total)
+    per_unit * units.abs() == total
 }
 
 /// Hash a cost's structural fields. `total_implied`: hash a booked
@@ -552,7 +544,7 @@ impl Fingerprint {
         hasher.update(b"|");
         if let Some(amt) = amount {
             // Normalize amount so "50" and "50.00" produce the same fingerprint.
-            let normalized_amt = rust_decimal::Decimal::from_str(amt)
+            let normalized_amt = rustledger_core::Number::from_str(amt)
                 .map_or_else(|_| amt.to_string(), |d| d.normalize().to_string());
             hasher.update(normalized_amt.as_bytes());
         }
@@ -1131,7 +1123,8 @@ mod tests {
         assert_eq!(hash("2", (true, "10.00")), hash("2", (false, "5.00")));
         assert_eq!(hash("2.5", (true, "10")), hash("2.5", (false, "4")));
         assert_ne!(hash("2", (true, "10.00")), hash("2", (false, "5")));
-        // An inexact quotient is no per-unit price: the totals differ.
+        // Exact recurring prices match. Finite approximations do not.
+        assert_eq!(hash("3", (true, "10")), hash("3", (false, "(10 / 3)")));
         assert_ne!(
             hash("3", (true, "10")),
             hash("3", (false, "3.333333333333333333333333333"))

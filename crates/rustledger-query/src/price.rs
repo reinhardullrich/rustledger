@@ -3,8 +3,8 @@
 //! This module provides a price database that stores historical prices
 //! and allows looking up prices for currency conversions.
 
-use rust_decimal::Decimal;
 use rustc_hash::FxHashMap as HashMap;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Directive, NaiveDate, Price as PriceDirective};
 
 /// A price entry.
@@ -18,7 +18,7 @@ pub struct PriceEntry {
     /// Date of the price.
     pub date: NaiveDate,
     /// Price amount.
-    pub price: Decimal,
+    pub price: Number,
     /// Quote currency.
     pub currency: rustledger_core::Currency,
 }
@@ -50,7 +50,7 @@ pub struct PriceDatabase {
     /// by [`Self::sort_prices`].
     lookup: HashMap<
         rustledger_core::Currency,
-        HashMap<rustledger_core::Currency, Vec<(NaiveDate, Option<Decimal>)>>,
+        HashMap<rustledger_core::Currency, Vec<(NaiveDate, Option<Number>)>>,
     >,
 }
 
@@ -61,7 +61,7 @@ struct RawPrice {
     base: rustledger_core::Currency,
     quote: rustledger_core::Currency,
     date: NaiveDate,
-    rate: Decimal,
+    rate: Number,
 }
 
 /// The [`PriceDatabase`] → [`PriceOracle`](rustledger_returns::PriceOracle)
@@ -77,13 +77,6 @@ impl rustledger_returns::PriceOracle for PriceDbOracle<'_> {
     fn convert(&self, amount: &Amount, to_currency: &str, date: NaiveDate) -> Option<Amount> {
         self.0.convert(amount, to_currency, date)
     }
-}
-
-// A real zero price is observable. A nonzero value rounded to zero is
-// outside the usable range, just like a product above Decimal::MAX.
-fn price_product(a: Decimal, b: Decimal) -> Option<Decimal> {
-    a.checked_mul(b)
-        .filter(|value| !value.is_zero() || a.is_zero() || b.is_zero())
 }
 
 impl PriceDatabase {
@@ -143,9 +136,9 @@ impl PriceDatabase {
     fn rebuild_lookup(&mut self) {
         self.lookup.clear();
         for raw in &self.raw_seq {
-            let inverse = Decimal::ONE.checked_div(raw.rate).filter(|v| !v.is_zero());
+            let inverse = Number::ONE.checked_div(&raw.rate);
             for (base, quote, rate) in [
-                (&raw.base, &raw.quote, Some(raw.rate)),
+                (&raw.base, &raw.quote, Some(raw.rate.clone())),
                 (&raw.quote, &raw.base, inverse),
             ] {
                 self.lookup
@@ -165,7 +158,7 @@ impl PriceDatabase {
     pub fn add_price(&mut self, price: &PriceDirective) {
         let entry = PriceEntry {
             date: price.date,
-            price: price.amount.number,
+            price: price.amount.number.clone(),
             currency: price.amount.currency.clone(),
         };
 
@@ -173,7 +166,7 @@ impl PriceDatabase {
             base: price.currency.clone(),
             quote: price.amount.currency.clone(),
             date: price.date,
-            rate: price.amount.number,
+            rate: price.amount.number.clone(),
         });
         self.prices
             .entry(price.currency.clone())
@@ -189,10 +182,10 @@ impl PriceDatabase {
     /// direct one, with date recency deciding between them (#1759).
     /// Falls back to a chained lookup (A→B→C) when the pair has no
     /// rates at all.
-    pub fn get_price(&self, base: &str, quote: &str, date: NaiveDate) -> Option<Decimal> {
+    pub fn get_price(&self, base: &str, quote: &str, date: NaiveDate) -> Option<Number> {
         // Same currency = price of 1
         if base == quote {
-            return Some(Decimal::ONE);
+            return Some(Number::ONE);
         }
 
         if let Some((_, rate)) = self.observation_at(base, quote, date) {
@@ -206,10 +199,10 @@ impl PriceDatabase {
         base: &str,
         quote: &str,
         date: NaiveDate,
-    ) -> Option<(NaiveDate, Option<Decimal>)> {
+    ) -> Option<(NaiveDate, Option<Number>)> {
         let list = self.lookup.get(base)?.get(quote)?;
         let idx = list.partition_point(|entry| entry.0 <= date);
-        idx.checked_sub(1).map(|i| list[i])
+        idx.checked_sub(1).map(|i| list[i].clone())
     }
 
     /// Same lookup as [`Self::get_price`], returning the date too. The
@@ -220,14 +213,14 @@ impl PriceDatabase {
         base: &str,
         quote: &str,
         date: NaiveDate,
-    ) -> Option<(NaiveDate, Decimal)> {
+    ) -> Option<(NaiveDate, Number)> {
         let (day, rate) = self.observation_at(base, quote, date)?;
         Some((day, rate?))
     }
 
     /// Latest (date, rate) for the pair.
-    fn lookup_dated_latest(&self, base: &str, quote: &str) -> Option<(NaiveDate, Decimal)> {
-        let (day, rate) = self.lookup.get(base)?.get(quote)?.last().copied()?;
+    fn lookup_dated_latest(&self, base: &str, quote: &str) -> Option<(NaiveDate, Number)> {
+        let (day, rate) = self.lookup.get(base)?.get(quote)?.last().cloned()?;
         Some((day, rate?))
     }
 
@@ -241,7 +234,7 @@ impl PriceDatabase {
     ///
     /// Path selection and the stale-chain policy are described on
     /// [`Self::best_chain`], which both chained lookups share.
-    fn get_chained_price(&self, base: &str, quote: &str, date: NaiveDate) -> Option<Decimal> {
+    fn get_chained_price(&self, base: &str, quote: &str, date: NaiveDate) -> Option<Number> {
         self.best_chain(base, quote, |b, q| self.lookup_dated_at(b, q, date))
     }
 
@@ -269,15 +262,15 @@ impl PriceDatabase {
     /// stale DIRECT price is returned without complaint too, so refusing only
     /// the chained case would be an inconsistent rule rather than a stricter
     /// one. Staleness as such is #2152.
-    fn best_chain<F>(&self, base: &str, quote: &str, first_leg: F) -> Option<Decimal>
+    fn best_chain<F>(&self, base: &str, quote: &str, first_leg: F) -> Option<Number>
     where
-        F: Fn(&str, &str) -> Option<(NaiveDate, Decimal)>,
+        F: Fn(&str, &str) -> Option<(NaiveDate, Number)>,
     {
         let inner = self.lookup.get(base)?;
         let mut intermediates: Vec<&rustledger_core::Currency> = inner.keys().collect();
         intermediates.sort_unstable_by_key(|c| c.as_str());
 
-        let mut best: Option<(std::cmp::Reverse<NaiveDate>, i64, &str, Option<Decimal>)> = None;
+        let mut best: Option<(std::cmp::Reverse<NaiveDate>, i64, &str, Number)> = None;
         for intermediate in intermediates {
             if intermediate.as_str() == quote {
                 continue; // Already tried direct
@@ -295,7 +288,7 @@ impl PriceDatabase {
                 std::cmp::Reverse(effective),
                 gap,
                 intermediate.as_str(),
-                price_product(rate1, rate2),
+                rate1 * rate2,
             );
             let better = best.as_ref().is_none_or(|current| {
                 (candidate.0, candidate.1, candidate.2) < (current.0, current.1, current.2)
@@ -304,17 +297,17 @@ impl PriceDatabase {
                 best = Some(candidate);
             }
         }
-        best.and_then(|(_, _, _, rate)| rate)
+        best.map(|(_, _, _, rate)| rate)
     }
 
     /// Get the latest price of a currency (most recent date).
     ///
     /// Same direction-blind semantics as [`Self::get_price`], using
     /// each pair's most recent rate.
-    pub fn get_latest_price(&self, base: &str, quote: &str) -> Option<Decimal> {
+    pub fn get_latest_price(&self, base: &str, quote: &str) -> Option<Number> {
         // Same currency = price of 1
         if base == quote {
-            return Some(Decimal::ONE);
+            return Some(Number::ONE);
         }
 
         if let Some((_, rate)) = self
@@ -323,7 +316,7 @@ impl PriceDatabase {
             .and_then(|quotes| quotes.get(quote))
             .and_then(|series| series.last())
         {
-            return *rate;
+            return rate.clone();
         }
 
         // Try chained lookup (A→B→C where B is an intermediate currency)
@@ -331,25 +324,20 @@ impl PriceDatabase {
     }
 
     /// Latest-rate variant of [`Self::get_chained_price`].
-    fn get_chained_latest_price(&self, base: &str, quote: &str) -> Option<Decimal> {
+    fn get_chained_latest_price(&self, base: &str, quote: &str) -> Option<Number> {
         self.best_chain(base, quote, |b, q| self.lookup_dated_latest(b, q))
     }
 
     /// Convert an amount to a target currency.
     ///
-    /// Returns the converted amount, or `None` if no price is available — or
-    /// if the converted value would leave `rust_decimal`'s range (#1863).
-    /// Both callers already keep the raw units when this returns `None`, which
-    /// is the right answer for an unrepresentable conversion too: showing the
-    /// original amount is honest, showing a clamped one is not.
+    /// Returns `None` if no conversion rate is available.
     pub fn convert(&self, amount: &Amount, to_currency: &str, date: NaiveDate) -> Option<Amount> {
         if amount.currency == to_currency {
             return Some(amount.clone());
         }
 
         self.get_price(&amount.currency, to_currency, date)
-            .and_then(|price| price_product(amount.number, price))
-            .map(|n| Amount::new(n, to_currency))
+            .map(|price| Amount::new(&amount.number * price, to_currency))
     }
 
     /// Adapt this price index to the returns engine's
@@ -367,16 +355,14 @@ impl PriceDatabase {
 
     /// Convert an amount using the latest available price.
     ///
-    /// `None` on no price OR on an unrepresentable product — see
-    /// [`Self::convert`] for why those share a return value.
+    /// Returns `None` if no conversion rate is available.
     pub fn convert_latest(&self, amount: &Amount, to_currency: &str) -> Option<Amount> {
         if amount.currency == to_currency {
             return Some(amount.clone());
         }
 
         self.get_latest_price(&amount.currency, to_currency)
-            .and_then(|price| price_product(amount.number, price))
-            .map(|n| Amount::new(n, to_currency))
+            .map(|price| Amount::new(&amount.number * price, to_currency))
     }
 
     /// Get all currencies that have prices defined.
@@ -403,11 +389,11 @@ impl PriceDatabase {
     /// grouped by base currency in no particular order. Each entry is
     /// one `Price` directive (user-written or plugin-inserted); the
     /// `#prices` BQL table is built from these.
-    pub fn iter_entries(&self) -> impl Iterator<Item = (&str, NaiveDate, Decimal, &str)> {
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&str, NaiveDate, Number, &str)> {
         self.prices.iter().flat_map(|(base, entries)| {
             entries
                 .iter()
-                .map(move |e| (base.as_str(), e.date, e.price, e.currency.as_str()))
+                .map(move |e| (base.as_str(), e.date, e.price.clone(), e.currency.as_str()))
         })
     }
 }
@@ -415,7 +401,7 @@ impl PriceDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         rustledger_core::naive_date(y, m, d).unwrap()
@@ -895,7 +881,7 @@ mod tests {
     // direction, so an OLDER direct rate shadowed a NEWER inverse
     // one.
 
-    fn price(date_: NaiveDate, base: &str, number: Decimal, quote: &str) -> PriceDirective {
+    fn price(date_: NaiveDate, base: &str, number: Number, quote: &str) -> PriceDirective {
         PriceDirective {
             date: date_,
             currency: base.into(),
@@ -916,11 +902,11 @@ mod tests {
         // Latest USD→GBP is the 13th's inverted GBP→USD rate.
         assert_eq!(
             db.get_latest_price("USD", "GBP"),
-            Some(Decimal::ONE / dec!(1.2655))
+            Some(Number::ONE / dec!(1.2655))
         );
         assert_eq!(
             db.get_price("USD", "GBP", date(2026, 7, 13)),
-            Some(Decimal::ONE / dec!(1.2655))
+            Some(Number::ONE / dec!(1.2655))
         );
         // On the 12th the direct rate is still the most recent.
         assert_eq!(
@@ -931,7 +917,7 @@ mod tests {
         assert_eq!(db.get_latest_price("GBP", "USD"), Some(dec!(1.2655)));
         assert_eq!(
             db.get_price("GBP", "USD", date(2026, 7, 12)),
-            Some(Decimal::ONE / dec!(0.7472))
+            Some(Number::ONE / dec!(0.7472))
         );
     }
 
@@ -951,13 +937,13 @@ mod tests {
         let mut db = PriceDatabase::new();
         let cutoff = date(2023, 1, 2);
         db.add_price(&price(date(2023, 1, 1), "ABC", dec!(10), "EUR"));
-        db.add_price(&price(cutoff, "ABC", Decimal::ZERO, "EUR"));
+        db.add_price(&price(cutoff, "ABC", Number::ZERO, "EUR"));
         db.sort_prices();
         assert_eq!(db.get_latest_price("EUR", "ABC"), None);
         for day in 1..=3 {
             db.add_price(&price(date(2024, 1, day), "EUR", dec!(0.1), "ABC"));
             db.sort_prices();
-            assert_eq!(db.get_price("ABC", "EUR", cutoff), Some(Decimal::ZERO));
+            assert_eq!(db.get_price("ABC", "EUR", cutoff), Some(Number::ZERO));
             assert_eq!(db.get_price("EUR", "ABC", cutoff), None);
         }
     }
@@ -966,17 +952,21 @@ mod tests {
     fn price_products_distinguish_zero_from_underflow_and_overflow() {
         let day = date(2023, 1, 1);
         for (a, b, expected) in [
-            (Decimal::new(1, 18), Decimal::new(1, 11), None),
-            (Decimal::MAX, dec!(2), None),
-            (dec!(1), Decimal::ZERO, Some(Decimal::ZERO)),
             (
-                Decimal::new(1, 18),
-                Decimal::new(1, 10),
-                Some(Decimal::new(1, 28)),
+                Number::new(1, 18),
+                Number::new(1, 11),
+                Some(Number::new(1, 29)),
+            ),
+            (Number::MAX, dec!(2), Some(Number::MAX * 2)),
+            (dec!(1), Number::ZERO, Some(Number::ZERO)),
+            (
+                Number::new(1, 18),
+                Number::new(1, 10),
+                Some(Number::new(1, 28)),
             ),
         ] {
             let mut db = PriceDatabase::new();
-            db.add_price(&price(day, "TOK", a, "USD"));
+            db.add_price(&price(day, "TOK", a.clone(), "USD"));
             db.add_price(&price(day, "USD", b, "EUR"));
             db.sort_prices();
             let amount = Amount::new(a, "USD");
@@ -1009,7 +999,7 @@ mod tests {
         );
         assert_eq!(
             db.get_latest_price("USD", "GBP"),
-            Some(Decimal::ONE / dec!(1.2655))
+            Some(Number::ONE / dec!(1.2655))
         );
     }
 
@@ -1035,12 +1025,12 @@ mod tests {
     #[test]
     fn test_zero_rate_not_inverted() {
         let mut db = PriceDatabase::new();
-        db.add_price(&price(date(2026, 7, 12), "OPT", Decimal::ZERO, "USD"));
+        db.add_price(&price(date(2026, 7, 12), "OPT", Number::ZERO, "USD"));
         db.sort_prices();
 
         assert_eq!(
             db.get_price("OPT", "USD", date(2026, 7, 12)),
-            Some(Decimal::ZERO)
+            Some(Number::ZERO)
         );
         assert_eq!(db.get_price("USD", "OPT", date(2026, 7, 12)), None);
     }
@@ -1091,7 +1081,7 @@ mod tests {
         // AAPL→EUR = 150 × (1/1.10), not 150 × 0.92.
         assert_eq!(
             db.get_latest_price("AAPL", "EUR"),
-            Some(dec!(150.00) * (Decimal::ONE / dec!(1.10)))
+            Some(dec!(150.00) * (Number::ONE / dec!(1.10)))
         );
     }
 }

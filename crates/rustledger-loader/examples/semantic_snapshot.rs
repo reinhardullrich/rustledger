@@ -33,14 +33,12 @@
 //!   is listed as written and left out of the pads and the balances, as
 //!   beancount leaves a refused entry out;
 //! - a posting's cost: [`rustledger_core::CostSpec::resolve`];
-//! - a transaction's tolerances: [`rustledger_booking::transaction_tolerances`]
-//!   over the transaction as written (the pre-booking stream), as booking and
 //!   the balance check infer them;
 //! - balances: [`rustledger_booking::account_balances`], the realization the
 //!   reports print;
 //! - display precision: the ledger's [`rustledger_core::DisplayContext`].
 //!
-//! Numbers are written as `Decimal` prints them and nothing is sorted: the
+//! Numbers are written as `Number` prints them and nothing is sorted: the
 //! harness canonicalizes both sides in one place. Paths are relative to the
 //! temporary directory.
 //!
@@ -51,7 +49,7 @@
 //! [`parse_errors_to_ledger_errors`]: rustledger_loader::parse_errors_to_ledger_errors
 //! [`option_warnings_to_errors`]: rustledger_loader::option_warnings_to_errors
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -119,7 +117,7 @@ fn cost(posting: &Posting, txn_date: NaiveDate) -> Value {
         return Value::Null;
     };
     if let Some(IncompleteAmount::Complete(units)) = &posting.units
-        && let Some(c) = spec.resolve(units.number, txn_date)
+        && let Some(c) = spec.resolve(units.number.clone(), txn_date)
     {
         return json!({
             "number": c.number.to_string(),
@@ -133,7 +131,7 @@ fn cost(posting: &Posting, txn_date: NaiveDate) -> Value {
 
 fn cost_spec(spec: &CostSpec) -> Value {
     use rustledger_core::CostNumber;
-    let (per, total) = match spec.number {
+    let (per, total) = match spec.number.clone() {
         None => (None, None),
         Some(CostNumber::PerUnit { value }) => (Some(value), None),
         Some(CostNumber::Total { value }) => (None, Some(value)),
@@ -161,7 +159,6 @@ fn sorted_strings<T: ToString>(items: impl IntoIterator<Item = T>) -> Vec<String
 struct Ctx<'a> {
     paths: &'a Paths,
     source_map: &'a SourceMap,
-    tolerances: HashMap<(u16, usize), Value>,
 }
 
 impl Ctx<'_> {
@@ -234,11 +231,6 @@ impl Ctx<'_> {
                     })
                     .collect();
                 put("postings", Value::Array(postings));
-                if let Some(tol) = self.tolerances.get(&(s.file_id, s.span.start()))
-                    && !rustledger_booking::is_synthesized_pad(t)
-                {
-                    put("tolerances", tol.clone());
-                }
             }
             Directive::Open(o) => {
                 put("type", json!("open"));
@@ -342,32 +334,10 @@ fn snapshot(root: &Path, main: &Path) -> Result<Value, String> {
     let ledger = rustledger_loader::process(raw, &options).map_err(|e| format!("process: {e}"))?;
     let option_errors = rustledger_loader::option_warnings_to_errors(&ledger.options.warnings);
 
-    let tolerance_options = rustledger_booking::ToleranceOptions {
-        multiplier: ledger.options.inferred_tolerance_multiplier,
-        infer_from_cost: ledger.options.infer_tolerance_from_cost,
-        defaults: &ledger.options.inferred_tolerance_default,
-    };
-    let mut ctx = Ctx {
+    let ctx = Ctx {
         paths: &paths,
         source_map: &ledger.source_map,
-        tolerances: HashMap::new(),
     };
-    for s in &ledger.pre_booking_directives {
-        if let Directive::Transaction(t) = &s.value {
-            let mut tol: Vec<(String, String)> =
-                rustledger_booking::transaction_tolerances(t, &tolerance_options)
-                    .into_iter()
-                    .map(|(c, n)| (c.to_string(), n.to_string()))
-                    .collect();
-            tol.sort();
-            let map: serde_json::Map<String, Value> = tol
-                .into_iter()
-                .map(|(c, n)| (c, Value::String(n)))
-                .collect();
-            ctx.tolerances
-                .insert((s.file_id, s.span.start()), Value::Object(map));
-        }
-    }
 
     let refused: HashSet<usize> = ledger.booking_refused.iter().copied().collect();
     let kept: Vec<Spanned<Directive>> = ledger
@@ -433,11 +403,6 @@ fn snapshot(root: &Path, main: &Path) -> Result<Value, String> {
         })
         .collect();
     let o = &ledger.options;
-    let tolerance_default: serde_json::Map<String, Value> = o
-        .inferred_tolerance_default
-        .iter()
-        .map(|(c, n)| (c.clone(), Value::String(n.to_string())))
-        .collect();
 
     Ok(json!({
         "errors": errors,
@@ -446,9 +411,6 @@ fn snapshot(root: &Path, main: &Path) -> Result<Value, String> {
         "options": {
             "operating_currency": o.operating_currency,
             "booking_method": ledger.booking_method.to_string(),
-            "inferred_tolerance_default": tolerance_default,
-            "tolerance_multiplier": o.inferred_tolerance_multiplier.to_string(),
-            "infer_tolerance_from_cost": o.infer_tolerance_from_cost,
             "display_precision": display_precision,
         },
     }))

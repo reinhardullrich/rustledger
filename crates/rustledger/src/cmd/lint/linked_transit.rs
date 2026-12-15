@@ -164,7 +164,7 @@ fn mismatch_reason(a: (&str, &Amount), b: (&str, &Amount)) -> Option<String> {
         Some(format!("zero transit amount: {amount_a} vs {amount_b}"))
     } else if amount_a.number.is_sign_negative() == amount_b.number.is_sign_negative() {
         Some(format!("direction: {amount_a} vs {amount_b} (same sign)"))
-    } else if amount_a.number != -amount_b.number {
+    } else if amount_a.number != -amount_b.number.clone() {
         Some(format!("amount: {amount_a} vs {amount_b}"))
     } else {
         None

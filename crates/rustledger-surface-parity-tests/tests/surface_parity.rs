@@ -663,7 +663,7 @@ fn core_fingerprint(d: &rustledger_core::Directive) -> String {
                     let cost = p.cost.as_deref().map(|c| {
                         format!(
                             "{:?} {:?} {:?} {:?}",
-                            c.number.map(cost_number),
+                            c.number.clone().map(cost_number),
                             c.currency.as_ref().map(ToString::to_string),
                             c.date.map(|d| d.to_string()),
                             c.label

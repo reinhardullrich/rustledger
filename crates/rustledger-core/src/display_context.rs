@@ -18,7 +18,7 @@
 //!
 //! ```
 //! use rustledger_core::DisplayContext;
-//! use rust_decimal_macros::dec;
+//! use rustledger_core::dec;
 //!
 //! let mut ctx = DisplayContext::new();
 //!
@@ -39,7 +39,7 @@
 //! ```
 
 use crate::Directive;
-use rust_decimal::{Decimal, MathematicalOps};
+use rustledger_core::Number;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -64,7 +64,7 @@ impl AmountNumberFormat {
     /// [`DisplayContext::quantize`] quantizes it for the format's currency:
     /// the two share one implementation.
     #[must_use]
-    pub fn quantize(&self, number: Decimal) -> Decimal {
+    pub fn quantize(&self, number: Number) -> Number {
         quantize_at(self.precision, number)
     }
 
@@ -80,26 +80,21 @@ impl AmountNumberFormat {
     /// number the fast path does not take (see `push_fast`) goes
     /// through the general path. The two are pinned bit for bit against each
     /// other by a proptest (`push_fast_matches_push_general`).
-    pub fn push_to(&self, number: Decimal, out: &mut String) {
-        if !self.push_fast(number, out) {
+    pub fn push_to(&self, number: Number, out: &mut String) {
+        if !self.push_fast(number.clone(), out) {
             self.push_general(number, out);
         }
     }
 
     /// The general path of [`Self::push_to`]: `round_dp_python` (or
-    /// `normalize` for a currency with no precision), then `Decimal`'s
+    /// `normalize` for a currency with no precision), then `Number`'s
     /// `Display`, then thousands separators. Slow (two or three temporary
     /// `String`s and `core::fmt` per number), but obviously right; it is the
     /// reference the fast path is tested against.
-    fn push_general(self, number: Decimal, out: &mut String) {
+    fn push_general(self, number: Number, out: &mut String) {
         let raw = match self.precision {
-            // Same rounding as [`DisplayContext::quantize`], via the shared
-            // `round_dp_python` — this used to be an inline copy of the
-            // round_dp+rescale pair, and the copy is what made the sign fix
-            // for `-0.00495 -> -0.00` land on `quantize` while every rendered
-            // Amount kept going through this one unchanged.
             Some(dp) => crate::decimal::round_dp_python(number, dp),
-            None => number.normalize(),
+            None => display_scalar(number).normalize(),
         };
         if self.commas {
             out.push_str(&DisplayContext::add_commas(&raw.to_string()));
@@ -113,12 +108,9 @@ impl AmountNumberFormat {
     /// formatter"): the same rounding and rendering as [`Self::push_general`],
     /// done on the mantissa as a `u64` and written straight into `out`.
     ///
-    /// Takes a non-zero number whose mantissa fits in 64 bits (every amount a
-    /// real ledger holds: up to 19 digits), shown at a precision of at most
-    /// `Decimal::MAX_SCALE` places, when padding it to the precision still
-    /// fits in 64 bits and rounding it drops at most 19 digits. Returns
-    /// `false`, having written nothing, for anything else (a zero, whose
-    /// sign `round_dp_python` and `normalize` treat specially, included):
+    /// Use the fast path only if the coefficient and any padding fit in
+    /// 64 bits and a required power of ten is available. For other values
+    /// (including signed zeros) leave the output untouched and return false,
     /// the general path then shows it.
     ///
     /// - Padding (`scale <= dp`): the mantissa times `10^(dp - scale)`, as
@@ -127,16 +119,17 @@ impl AmountNumberFormat {
     ///   `round_dp` rounds; a negative that rounds to zero keeps its sign
     ///   (`-0.00`), as `round_dp_python` keeps it.
     /// - No precision: trailing zeros stripped, as `normalize` strips them.
-    fn push_fast(self, number: Decimal, out: &mut String) -> bool {
-        let unpacked = number.unpack();
-        if unpacked.hi != 0 {
+    fn push_fast(self, number: Number, out: &mut String) -> bool {
+        let Some(mut mantissa) = number
+            .coefficient()
+            .and_then(|m| u64::try_from(m.unsigned_abs()).ok())
+        else {
             return false;
-        }
-        let mut mantissa = (u64::from(unpacked.mid) << 32) | u64::from(unpacked.lo);
+        };
         if mantissa == 0 {
             return false;
         }
-        let mut scale = unpacked.scale;
+        let mut scale = number.scale();
         match self.precision {
             None => {
                 while scale > 0 && mantissa % 10 == 0 {
@@ -144,7 +137,6 @@ impl AmountNumberFormat {
                     scale -= 1;
                 }
             }
-            Some(dp) if dp > Decimal::MAX_SCALE => return false,
             Some(dp) if scale <= dp => {
                 let Some(padded) = POW10_U64
                     .get((dp - scale) as usize)
@@ -170,7 +162,7 @@ impl AmountNumberFormat {
                 scale = dp;
             }
         }
-        push_digits(unpacked.negative, mantissa, scale, self.commas, out);
+        push_digits(number.is_sign_negative(), mantissa, scale, self.commas, out);
         true
     }
 }
@@ -187,9 +179,8 @@ impl AmountNumberFormat {
 /// of 25.5 as `26` (#3359); this shows `25.5`, and shows `25` and `100.00 USD`
 /// exactly as the display precision does.
 ///
-/// For rledger's own reports (`holdings`, `balances`, ...) only: BQL renders
-/// positions at the display precision, as bean-query does, and must not
-/// change.
+/// Used by reports and by BQL for nonzero inventory quantities that
+/// would otherwise display as zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnitsNumberFormat {
     /// The currency's display format, which a number not needing more places
@@ -212,7 +203,7 @@ impl UnitsNumberFormat {
     /// currency's maximum precision) when it has more than the display
     /// precision.
     #[must_use]
-    pub fn format_for(&self, number: Decimal) -> AmountNumberFormat {
+    pub fn format_for(&self, number: Number) -> AmountNumberFormat {
         let (Some(dp), Some(max)) = (self.base.precision, self.max) else {
             return self.base;
         };
@@ -231,13 +222,13 @@ impl UnitsNumberFormat {
 
     /// Append `number` to `out` as [`DisplayContext::format_units_number`]
     /// shows it: [`AmountNumberFormat::push_to`] in [`Self::format_for`].
-    pub fn push_to(&self, number: Decimal, out: &mut String) {
-        self.format_for(number).push_to(number, out);
+    pub fn push_to(&self, number: Number, out: &mut String) {
+        self.format_for(number.clone()).push_to(number, out);
     }
 }
 
 /// [`DisplayContext::quantize`] at a resolved precision.
-fn quantize_at(precision: Option<u32>, number: Decimal) -> Decimal {
+fn quantize_at(precision: Option<u32>, number: Number) -> Number {
     if let Some(dp) = precision {
         // `round_dp_python` pads to exactly `dp` (round_dp only ever
         // reduces the scale) AND keeps the sign when a small negative
@@ -246,6 +237,16 @@ fn quantize_at(precision: Option<u32>, number: Decimal) -> Decimal {
         // That sign is the only thing left telling the reader the balance
         // is negative rather than flat.
         crate::decimal::round_dp_python(number, dp)
+    } else {
+        display_scalar(number)
+    }
+}
+
+/// Decimal fallback for presentation when no currency precision is known.
+/// Ledger writers and serialization use Number's exact Display instead.
+pub fn display_scalar(number: Number) -> Number {
+    if number.is_recurring() {
+        number.round_dp(28)
     } else {
         number
     }
@@ -272,18 +273,25 @@ const POW10_U64: [u64; 20] = {
 /// writes with, for a mantissa that fits in 64 bits; any other number through
 /// `Display` itself. Pinned to `Display` bit for bit by a proptest
 /// (`push_decimal_matches_display`).
-pub fn push_decimal(number: Decimal, out: &mut String) {
-    let unpacked = number.unpack();
-    if unpacked.hi == 0 {
-        let mantissa = (u64::from(unpacked.mid) << 32) | u64::from(unpacked.lo);
-        push_digits(unpacked.negative, mantissa, unpacked.scale, false, out);
+pub fn push_decimal(number: Number, out: &mut String) {
+    if let Some(mantissa) = number
+        .coefficient()
+        .and_then(|m| u64::try_from(m.unsigned_abs()).ok())
+    {
+        push_digits(
+            number.is_sign_negative(),
+            mantissa,
+            number.scale(),
+            false,
+            out,
+        );
         return;
     }
     // Writing to a `String` cannot fail.
     let _ = write!(out, "{number}");
 }
 
-/// Append `-`(when `negative`) `mantissa × 10^-scale` as `Decimal`'s
+/// Append `-`(when `negative`) `mantissa × 10^-scale` as `Number`'s
 /// `Display` writes it (every digit, at least one integer digit, `scale`
 /// fractional digits), with `,` between groups of three integer digits when
 /// `commas` is set, as [`DisplayContext::add_commas`] places them.
@@ -476,7 +484,7 @@ pub enum Precision {
 ///
 /// - **machine interchange** (CSV, JSON) does not. A separator forces the
 ///   field to be quoted and is then rejected by ordinary decimal parsers —
-///   `Decimal(field)` breaks (issue #1892). Suppressed unconditionally, and
+///   `Number(field)` breaks (issue #1892). Suppressed unconditionally, and
 ///   that suppression outranks any ledger or per-commodity declaration.
 /// - **ledger text** (`format`, `query --format beancount`) does. Grouped
 ///   numerals are part of Beancount syntax, so every conforming reader must
@@ -573,7 +581,12 @@ impl DisplayContext {
     /// point) of `number` against `currency`'s histogram, so subsequent
     /// `get_precision` calls reflect the new sample under the active
     /// [`Precision`] policy.
-    pub fn update(&mut self, number: Decimal, currency: &str) {
+    pub fn update(&mut self, number: Number, currency: &str) {
+        // A fraction has no decimal scale. Counting it as a whole number
+        // would force other amounts of the same currency to zero places.
+        if number.is_recurring() {
+            return;
+        }
         let dp = Self::decimal_precision(number);
         self.distributions.entry(currency).update(dp);
     }
@@ -871,7 +884,8 @@ impl DisplayContext {
                         // it, as beancount's parser samples them, and no
                         // other (`written_cost_numbers`).
                         if let Some(ref cost) = posting.cost
-                            && let (Some(number), Some(currency)) = (cost.number, &cost.currency)
+                            && let (Some(number), Some(currency)) =
+                                (cost.number.clone(), &cost.currency)
                         {
                             for written in written_cost_numbers(number) {
                                 ctx.update(written, currency.as_str());
@@ -889,7 +903,7 @@ impl DisplayContext {
                         if let Some(ref price) = posting.price
                             && let Some(amount) = price.amount()
                         {
-                            ctx.update(amount.number, amount.currency.as_str());
+                            ctx.update(amount.number.clone(), amount.currency.as_str());
                         }
                     }
                 }
@@ -898,14 +912,14 @@ impl DisplayContext {
                 // one 2 dp sample), so a tolerance written finer than the
                 // amounts must not move the currency's precision.
                 Directive::Balance(bal) => {
-                    ctx.update(bal.amount.number, bal.amount.currency.as_str());
+                    ctx.update(bal.amount.number.clone(), bal.amount.currency.as_str());
                 }
                 Directive::Price(p) => {
                     // Same rationale as posting price annotations above —
                     // included now that MostCommon is the default. The single
                     // 28dp computed-rate price won't shift the mode for a
                     // currency with hundreds of mainstream postings.
-                    ctx.update(p.amount.number, p.amount.currency.as_str());
+                    ctx.update(p.amount.number.clone(), p.amount.currency.as_str());
                 }
                 // A `custom` directive can carry amounts (Fava's
                 // `custom "budget" Expenses:Food "monthly" 400.00 USD`), but they
@@ -991,7 +1005,7 @@ impl DisplayContext {
         }
     }
 
-    /// Get the default precision used when formatting a Decimal that has no
+    /// Get the default precision used when formatting a Number that has no
     /// associated currency (e.g. the result of `SUM(number)` in BQL).
     ///
     /// Resolution order (matches the BQL renderer's expectations after
@@ -1016,7 +1030,7 @@ impl DisplayContext {
     #[must_use]
     pub fn default_precision(&self) -> u32 {
         // Prefer the `__default__` bucket if it has samples — this is what
-        // BQL renderers populate for naked-Decimal columns (`Value::Number`
+        // BQL renderers populate for naked-Number columns (`Value::Number`
         // results from `SUM(number)`, `cost_number`, etc.). Matches Python
         // `bean-query`'s `DecimalRenderer`, which tracks per-column dp
         // independently of the per-currency dctx.
@@ -1064,7 +1078,7 @@ impl DisplayContext {
     /// 2dp, the column dctx saw dp=2, and the output rendered 2dp instead
     /// of bean-query's 4dp.
     #[must_use]
-    pub fn quantize(&self, number: Decimal, currency: &str) -> Decimal {
+    pub fn quantize(&self, number: Number, currency: &str) -> Number {
         quantize_at(self.get_precision(currency), number)
     }
 
@@ -1088,20 +1102,14 @@ impl DisplayContext {
     /// padding but wrong for over-scale truncation — it lost
     /// arithmetic precision that bean-query preserved (closes #1103).
     #[must_use]
-    pub fn format(&self, number: Decimal, currency: &str) -> String {
+    pub fn format(&self, number: Number, currency: &str) -> String {
+        if number.is_recurring() {
+            return number.to_string();
+        }
         let precision = self.get_precision(currency);
 
         if let Some(dp) = precision {
-            // Render at max(value_scale, tracked_dp). When value_scale
-            // already meets or exceeds dp, `round_dp` is a no-op (it only
-            // rounds when scale > target). When value_scale is shorter,
-            // `ensure_decimal_places` pads to dp. So this branch covers
-            // both "preserve high precision" and "pad short precision"
-            // without losing either.
-            let effective_dp = number.scale().max(dp);
-            let rounded = number.round_dp(effective_dp);
-            let formatted = format!("{rounded}");
-            let formatted = Self::ensure_decimal_places(&formatted, effective_dp);
+            let formatted = Self::ensure_decimal_places(&number.to_string(), dp);
             if self.render_commas_for(currency) {
                 Self::add_commas(&formatted)
             } else {
@@ -1122,19 +1130,16 @@ impl DisplayContext {
     /// currency's value to the tracked precision (never rounding an
     /// over-precise value away), and returns an UNTRACKED currency's
     /// value at its own scale, byte-faithful — no `normalize()`
-    /// trailing-zero stripping, which would silently widen a balance
-    /// assertion's implicit tolerance. Never emits thousands
+    /// trailing-zero stripping, to preserve the source scale. Never emits thousands
     /// separators regardless of `render_commas`: canonical ledger text
     /// carries none (separators stay a report/query display concern).
     #[must_use]
-    pub fn format_plain(&self, number: Decimal, currency: &str) -> String {
+    pub fn format_plain(&self, number: Number, currency: &str) -> String {
+        if number.is_recurring() {
+            return number.to_string();
+        }
         match self.get_precision(currency) {
-            Some(dp) => {
-                let effective_dp = number.scale().max(dp);
-                let rounded = number.round_dp(effective_dp);
-                let formatted = format!("{rounded}");
-                Self::ensure_decimal_places(&formatted, effective_dp)
-            }
+            Some(dp) => Self::ensure_decimal_places(&number.to_string(), dp),
             None => number.to_string(),
         }
     }
@@ -1163,7 +1168,7 @@ impl DisplayContext {
     /// render with raw arithmetic scale instead of the currency's display
     /// dp. See #1112 for the regression analysis.
     #[must_use]
-    pub fn format_amount(&self, number: Decimal, currency: &str) -> String {
+    pub fn format_amount(&self, number: Number, currency: &str) -> String {
         format!("{} {}", self.format_quantized(number, currency), currency)
     }
 
@@ -1174,7 +1179,7 @@ impl DisplayContext {
     /// currency from positions/inventories — same semantics as
     /// [`Self::format_amount`] but without the trailing ` <CURRENCY>`.
     #[must_use]
-    pub fn format_amount_number(&self, number: Decimal, currency: &str) -> String {
+    pub fn format_amount_number(&self, number: Number, currency: &str) -> String {
         self.format_quantized(number, currency)
     }
 
@@ -1210,10 +1215,9 @@ impl DisplayContext {
     /// the ledger wrote for the currency. `25.5` of a commodity otherwise
     /// written in whole units is `25.5`, not `26` (#3359).
     ///
-    /// For rledger's own reports; BQL output stays at bean-query's display
-    /// precision. See [`UnitsNumberFormat`].
+    /// See [`UnitsNumberFormat`].
     #[must_use]
-    pub fn format_units_number(&self, number: Decimal, currency: &str) -> String {
+    pub fn format_units_number(&self, number: Number, currency: &str) -> String {
         let mut out = String::new();
         self.units_number_format(currency).push_to(number, &mut out);
         out
@@ -1222,61 +1226,17 @@ impl DisplayContext {
     /// Internal: quantize `number` to `currency`'s tracked dp (rounding
     /// and padding) and stringify. Falls back to natural representation
     /// when the currency is untracked.
-    fn format_quantized(&self, number: Decimal, currency: &str) -> String {
+    fn format_quantized(&self, number: Number, currency: &str) -> String {
         let mut out = String::new();
         self.amount_number_format(currency)
             .push_to(number, &mut out);
         out
     }
 
-    /// Format a Decimal that has no associated currency.
-    ///
-    /// Used by the BQL query renderer for `Value::Number` results —
-    /// bare Decimals produced by aggregates like `SUM(number)` or
-    /// columns like `cost_number`.
-    ///
-    /// Matches Python `bean-query`'s `DecimalRenderer.format`, which
-    /// uses the value's *natural* string representation (preserving the
-    /// scale baked into the Decimal) without imposing uniform precision
-    /// across rows. So `Value::Number(Decimal('0.00'))` renders `0.00`
-    /// (scale survives — covers issue #954) while `Value::Number(0)`
-    /// renders `0` (no artificial padding).
-    ///
-    /// When the value has scale 0 (no fractional part) but the context
-    /// has a `__default__`-bucket precision, we DO pad up to that
-    /// precision — this is the issue #954 path: an aggregate that
-    /// collapsed to literal zero (scale lost) still gets rendered with
-    /// the column's expected dp.
+    /// Keep every finite digit for a scalar without a currency.
     #[must_use]
-    pub fn format_default(&self, number: Decimal) -> String {
-        // Match Python `bean-query`'s `DecimalRenderer.format`: render
-        // each value at its intrinsic scale. No padding to a "column
-        // default precision" — that branch was added as a fix for
-        // #954 ("`SUM(0.00 + -0.00)` rendered as `0` instead of
-        // `0.00`"), but the real bug there was `n.normalize()` stripping
-        // the SUM result's scale to 0 *before* rendering. Once that
-        // normalize was removed, scale-2 SUMs naturally render as
-        // `0.00` via `to_string()` without any padding step. The padding
-        // overfit covered up the symptom but caused two new shapes of
-        // divergence:
-        //
-        // 1. Mixed-scale columns where a scale-0 cell renders next to
-        //    a scale-25 cell get the scale-0 value padded to 25dp
-        //    (`1000` → `1000.0000000000000000000000000`). Bean-query
-        //    renders the scale-0 cell as `1000`.
-        // 2. Literal `Decimal(0)` values rendered as `0.00` instead of
-        //    `0` even when no SUM aggregator was involved. Bean-query
-        //    renders `Decimal(0)` as `0`.
-        //
-        // Cap total significant digits at 28 to match Python's default
-        // `Decimal` context precision (`getcontext().prec`). rust_decimal's
-        // 96-bit mantissa can land at 29 sig figs from some divisions
-        // (e.g. `300 / 1.763 = 170.16449…` with 26 fractional + 3 integer
-        // = 29 digits, where Python clamps the same division at 25
-        // fractional digits = 28 total).
-        const PYTHON_DECIMAL_PRECISION: u32 = 28;
-        let capped = Self::cap_significant_digits(number, PYTHON_DECIMAL_PRECISION);
-        let formatted = Self::to_scientific_string(capped);
+    pub fn format_default(&self, number: Number) -> String {
+        let formatted = Self::to_scientific_string(display_scalar(number));
         // No thousands separators on the exponential form. `add_commas`
         // groups from the right of the integer part, and an exponent has no
         // decimal point to shield it — `0E-14` came back `0E,-14` and `1E-7`
@@ -1290,7 +1250,7 @@ impl DisplayContext {
         }
     }
 
-    /// Render a `Decimal` the way Python's `Decimal.__str__` does.
+    /// Render a `Number` the way Python's `Decimal.__str__` does.
     ///
     /// The spec's `to-scientific-string` switches to exponential notation
     /// when the ADJUSTED exponent is below -6, and uses plain notation
@@ -1302,7 +1262,7 @@ impl DisplayContext {
     ///   0E-14      adj -14  ->  0E-14
     /// ```
     ///
-    /// `rust_decimal`'s `Display` is always plain, so a naked Decimal column
+    /// Finite numbers normally print in plain notation. A scalar column
     /// diverged from bean-query on anything that far below zero: a zero at
     /// scale 14 rendered `0.00000000000000` against bean-query's `0E-14`.
     ///
@@ -1310,11 +1270,14 @@ impl DisplayContext {
     /// zero coefficient as one digit — which is why a plain `0` (scale 0)
     /// stays `0` while `0E-14` goes exponential.
     ///
-    /// Only the naked-Decimal path uses this. Amount cells keep their
+    /// Only the naked-Number path uses this. Amount cells keep their
     /// per-currency rendering, which bean-query also prints plainly.
-    fn to_scientific_string(number: Decimal) -> String {
+    fn to_scientific_string(number: Number) -> String {
         let scale = i64::from(number.scale());
-        let mantissa = number.mantissa().unsigned_abs();
+        let Some(small) = number.coefficient() else {
+            return number.to_string();
+        };
+        let mantissa = small.unsigned_abs();
         let digits = if mantissa == 0 {
             1
         } else {
@@ -1347,63 +1310,8 @@ impl DisplayContext {
         format!("{sign}{coefficient}E{exp_sign}{}", exponent.abs())
     }
 
-    /// Round `number` to at most `max_sig` significant digits, matching
-    /// Python's `Decimal` context-precision-clamped arithmetic. No-op
-    /// when the value already fits; otherwise rounds half-even (Python's
-    /// `Decimal` default rounding mode).
-    ///
-    /// Handles both fractional and integer-only excess:
-    ///
-    /// - Fractional case (`new_scale > 0`): rounds via
-    ///   [`Decimal::round_dp_with_strategy`] which truncates trailing
-    ///   fractional digits.
-    /// - Integer-only case (`number.scale() < digits - max_sig`):
-    ///   `round_dp_with_strategy(0, …)` would leave the over-precise
-    ///   integer unchanged, since it can't go to negative scales. We
-    ///   scale by a power of ten, round to nearest integer, then
-    ///   restore the magnitude — same as Python's clamp on a 29-digit
-    ///   integer, which puts it in scientific form with a 28-digit
-    ///   mantissa. Caught by Copilot review on PR #1064.
-    fn cap_significant_digits(number: Decimal, max_sig: u32) -> Decimal {
-        // mantissa() returns the integer mantissa; its decimal length is
-        // the number of significant digits regardless of scale. Zero has
-        // zero significant digits by this convention — `ilog10` returns
-        // `None` and we fall through to the early-return below.
-        let mantissa_abs = number.mantissa().unsigned_abs();
-        let digits = mantissa_abs.checked_ilog10().map_or(0, |x| x + 1);
-        if digits <= max_sig {
-            return number;
-        }
-        let excess = digits - max_sig;
-        if excess <= number.scale() {
-            // Trimming only affects fractional digits — use the standard
-            // dp-based rounding directly.
-            return number.round_dp_with_strategy(
-                number.scale() - excess,
-                rust_decimal::RoundingStrategy::MidpointNearestEven,
-            );
-        }
-        // Excess exceeds the available fractional digits: we have to
-        // round integer-portion digits, which `round_dp_with_strategy`
-        // can't express (it doesn't support negative dp). Lift by a
-        // power of 10, round to nearest integer, drop back.
-        // `integer_excess` is always >= 1 here.
-        let integer_excess = excess - number.scale();
-        let Some(factor) = Decimal::TEN.checked_powu(u64::from(integer_excess)) else {
-            // `10^integer_excess` overflows when `integer_excess` is
-            // implausibly large (>28). The input must have been an
-            // already-overflowed Decimal; bail out with the original
-            // value rather than panicking.
-            return number;
-        };
-        let lifted = number / factor;
-        let rounded =
-            lifted.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointNearestEven);
-        rounded * factor
-    }
-
     /// Get the decimal precision (number of digits after decimal point) of a number.
-    const fn decimal_precision(number: Decimal) -> u32 {
+    fn decimal_precision(number: Number) -> u32 {
         // scale() returns the number of decimal digits
         number.scale()
     }
@@ -1412,8 +1320,7 @@ impl DisplayContext {
     /// Adds trailing zeros if needed, or adds ".00..." if no decimal point.
     fn ensure_decimal_places(s: &str, dp: u32) -> String {
         if dp == 0 {
-            // No decimal places needed - remove any decimal point
-            return s.split('.').next().unwrap_or(s).to_string();
+            return s.to_string();
         }
 
         let dp = dp as usize;
@@ -1478,15 +1385,15 @@ impl DisplayContext {
 ///   was written, so `{143.3998 # 4.61 USD}` counted as one integer.
 /// - `PerUnitFromTotal` (booked, not as written; a caller that samples a
 ///   booked stream gets it): the written total.
-fn written_cost_numbers(number: crate::CostNumber) -> impl Iterator<Item = Decimal> {
+fn written_cost_numbers(number: crate::CostNumber) -> impl Iterator<Item = Number> {
     use crate::CostNumber;
-    let written = |d: Decimal| !(d.is_zero() && d.scale() == 0);
+    let written = |d: Number| !(d.is_zero() && d.scale() == 0);
     let (first, second) = match number {
         CostNumber::PerUnit { value } | CostNumber::Total { value } => (Some(value), None),
         CostNumber::PerUnitFromTotal(booked) => (Some(booked.total), None),
         CostNumber::Compound { per_unit, total } => (
-            Some(per_unit).filter(|d| written(*d)),
-            Some(total).filter(|d| written(*d)),
+            Some(per_unit).filter(|d| written(d.clone())),
+            Some(total).filter(|d| written(d.clone())),
         ),
     };
     first.into_iter().chain(second)
@@ -1496,7 +1403,7 @@ fn written_cost_numbers(number: crate::CostNumber) -> impl Iterator<Item = Decim
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     /// A resolved [`AmountNumberFormat`] shows a number exactly as
     /// `format_amount_number` does: rounding half-even, padding, the sign of
@@ -1519,7 +1426,7 @@ mod tests {
                 dec!(0),
             ] {
                 let mut out = String::from("x");
-                format.push_to(number, &mut out);
+                format.push_to(number.clone(), &mut out);
                 assert_eq!(out[1..], ctx.format_amount_number(number, currency));
             }
         }
@@ -1540,9 +1447,9 @@ mod tests {
     /// Show `number` through the fast path and through the general path of
     /// `format`, each after a prefix (so an append that clobbers shows up).
     /// `None` for the fast path when it declined, having written nothing.
-    fn fast_and_general(format: AmountNumberFormat, number: Decimal) -> (Option<String>, String) {
+    fn fast_and_general(format: AmountNumberFormat, number: Number) -> (Option<String>, String) {
         let mut fast = String::from("x");
-        let taken = format.push_fast(number, &mut fast);
+        let taken = format.push_fast(number.clone(), &mut fast);
         if !taken {
             assert_eq!(fast, "x", "a declined fast path wrote {fast:?}");
         }
@@ -1559,12 +1466,17 @@ mod tests {
     #[test]
     fn test_amount_number_format_push_fast_edges() {
         let at = |precision, commas| AmountNumberFormat { precision, commas };
-        let cases: &[(AmountNumberFormat, Decimal, &str)] = &[
+        let cases: &[(AmountNumberFormat, Number, &str)] = &[
             (at(Some(2), false), dec!(1234.56), "1234.56"),
             (at(Some(2), true), dec!(-1234567.5), "-1,234,567.50"),
             (at(Some(2), true), dec!(123), "123.00"),
             (at(Some(2), true), dec!(123456), "123,456.00"),
             (at(Some(0), true), dec!(999999.5), "1,000,000"),
+            (
+                at(Some(29), false),
+                Number::new(1, 28),
+                "0.00000000000000000000000000010",
+            ),
             (at(Some(2), false), dec!(0.125), "0.12"),
             (at(Some(2), false), dec!(0.135), "0.14"),
             (at(Some(2), false), dec!(-0.125), "-0.12"),
@@ -1579,8 +1491,8 @@ mod tests {
             (at(None, true), dec!(-12345.000), "-12,345"),
             (at(None, false), dec!(0.0010), "0.001"),
         ];
-        for &(format, number, want) in cases {
-            let (fast, general) = fast_and_general(format, number);
+        for (format, number, want) in cases.iter().cloned() {
+            let (fast, general) = fast_and_general(format, number.clone());
             assert_eq!(
                 fast.as_deref(),
                 Some(&*format!("x{want}")),
@@ -1590,17 +1502,17 @@ mod tests {
         }
 
         // Left to the general path: zeros (signed or not), a mantissa past
-        // 64 bits, more places than a `Decimal` holds, padding past 64 bits.
-        let negative_zero = Decimal::from_parts(0, 0, 0, true, 2);
+        // 64 bits, or padding past 64 bits.
+        let negative_zero = Number::from_parts(0, 0, 0, true, 2);
         for (format, number) in [
-            (at(Some(2), false), Decimal::ZERO),
-            (at(Some(2), false), negative_zero),
+            (at(Some(2), false), Number::ZERO),
+            (at(Some(2), false), negative_zero.clone()),
             (at(None, false), negative_zero),
-            (at(Some(2), false), Decimal::MAX),
+            (at(Some(2), false), Number::MAX),
             (at(Some(29), false), dec!(1.5)),
             (at(Some(20), false), dec!(12345)),
         ] {
-            let (fast, general) = fast_and_general(format, number);
+            let (fast, general) = fast_and_general(format, number.clone());
             assert_eq!(fast, None, "{number} {format:?} took the fast path");
             let mut via_push_to = String::from("x");
             format.push_to(number, &mut via_push_to);
@@ -1608,29 +1520,23 @@ mod tests {
         }
     }
 
-    /// A `Decimal` from its parts, its high word mostly zero so most draws
-    /// fit the fast path's 64-bit mantissa.
-    fn any_decimal() -> impl Strategy<Value = Decimal> {
+    /// Exercise both compact and wide coefficients and scales.
+    fn any_decimal() -> impl Strategy<Value = Number> {
         (
-            any::<u32>(),
-            any::<u32>(),
-            prop_oneof![8 => Just(0u32), 1 => any::<u32>()],
-            any::<bool>(),
-            0u32..=Decimal::MAX_SCALE,
+            prop_oneof![8 => any::<i64>().prop_map(i128::from), 1 => any::<i128>()],
+            0u32..=40,
         )
-            .prop_map(|(lo, mid, hi, negative, scale)| {
-                Decimal::from_parts(lo, mid, hi, negative, scale)
-            })
+            .prop_map(|(m, scale)| Number::from_i128_with_scale(m, scale))
     }
 
     /// Small numbers, zeros (signed) included, the shapes amounts have.
-    fn small_decimal() -> impl Strategy<Value = Decimal> {
+    fn small_decimal() -> impl Strategy<Value = Number> {
         (-1_000_000_000i64..=1_000_000_000, 0u32..=10, any::<bool>()).prop_map(
             |(m, scale, negative_zero)| {
                 if m == 0 && negative_zero {
-                    Decimal::from_parts(0, 0, 0, true, scale)
+                    Number::from_parts(0, 0, 0, true, scale)
                 } else {
-                    Decimal::new(m, scale)
+                    Number::new(m, scale)
                 }
             },
         )
@@ -1639,7 +1545,7 @@ mod tests {
     /// A number exactly half way between two at `dp` places (a tie, which
     /// rounds to the even neighbor), or one unit of the last place either
     /// side of it, with `dp`.
-    fn near_tie() -> impl Strategy<Value = (Decimal, u32)> {
+    fn near_tie() -> impl Strategy<Value = (Number, u32)> {
         (
             0u64..1_000_000_000_000,
             1u32..=19,
@@ -1647,13 +1553,11 @@ mod tests {
             -1i128..=1,
             any::<bool>(),
         )
-            .prop_filter_map("past a Decimal", |(q, k, dp, nudge, negative)| {
+            .prop_map(|(q, k, dp, nudge, negative)| {
                 let unit = 10i128.pow(k);
                 let m = i128::from(q) * unit + unit / 2 + nudge;
                 let m = if negative { -m } else { m };
-                Decimal::try_from_i128_with_scale(m, dp + k)
-                    .ok()
-                    .map(|n| (n, dp))
+                (Number::from_i128_with_scale(m, dp + k), dp)
             })
     }
 
@@ -1682,7 +1586,7 @@ mod tests {
             number in prop_oneof![any_decimal(), small_decimal()],
         ) {
             let mut out = String::from("x");
-            push_decimal(number, &mut out);
+            push_decimal(number.clone(), &mut out);
             prop_assert_eq!(out, format!("x{number}"));
         }
 
@@ -1692,11 +1596,11 @@ mod tests {
             commas in any::<bool>(),
         ) {
             let (fast, general) =
-                fast_and_general(AmountNumberFormat { precision: Some(dp), commas }, number);
+                fast_and_general(AmountNumberFormat { precision: Some(dp), commas }, number.clone());
             // Every tie drawn here fits 64 bits at `dp + k <= 28` places,
             // so the fast path must take it: this property is about its
             // rounding, not about declining.
-            if number.mantissa().unsigned_abs() <= u128::from(u64::MAX) {
+            if number.coefficient().is_some_and(|n| n.unsigned_abs() <= u128::from(u64::MAX)) {
                 prop_assert_eq!(fast, Some(general));
             }
         }
@@ -1720,7 +1624,7 @@ mod tests {
             (dec!(9.00), "USD"),
         ];
         let mut ctx = DisplayContext::new();
-        for (number, currency) in samples {
+        for (number, currency) in samples.clone() {
             ctx.update(number, currency);
         }
         assert_eq!(ctx.histogram("USD"), [(2, 4), (3, 1)]);
@@ -1793,7 +1697,7 @@ mod tests {
 
     #[test]
     fn test_default_precision_prefers_default_bucket_over_max_of_modes() {
-        // When BQL renders a naked-Decimal column, it observes the column's
+        // When BQL renders a naked-Number column, it observes the column's
         // actual values into the `__default__` bucket (matching Python
         // bean-query's per-column DecimalRenderer). default_precision must
         // prefer that bucket over the max-of-modes across other currencies
@@ -1951,7 +1855,7 @@ mod tests {
 
     #[test]
     fn test_quantize_pads_scale_upward() {
-        // Pinned because `Decimal::round_dp(dp)` only rounds *down* — it
+        // Pinned because `Number::round_dp(dp)` only rounds *down* — it
         // doesn't pad scale upward. Pre-fix, quantize(150.67, "USD") with
         // USD precision=4 returned 150.67 (scale 2), which broke the
         // bean-query parity for column-level dist tracking.
@@ -1994,6 +1898,11 @@ mod tests {
     /// longer one.
     #[test]
     fn test_format_preserves_value_scale_above_tracked_precision() {
+        let mut whole = DisplayContext::new();
+        whole.update(Number::ONE, "EUR");
+        assert_eq!(whole.format_plain(dec!(1.125), "EUR"), "1.125");
+        assert_eq!(whole.format(dec!(1.125), "EUR"), "1.125");
+
         let mut ctx = DisplayContext::new();
         // USD tracked at 2dp (mode of two 2dp observations).
         ctx.update(dec!(100.00), "USD");
@@ -2013,7 +1922,7 @@ mod tests {
     /// Pins the post-#1112 fix: `format` and `format_amount` must NOT share
     /// rounding behavior.
     ///
-    /// `format` (used for scalar `Value::Number`) preserves the Decimal's
+    /// `format` (used for scalar `Value::Number`) preserves the Number's
     /// arithmetic scale — matches Python `DecimalRenderer`. `format_amount`
     /// (used for Amounts/Positions/Inventory) quantizes to the currency's
     /// tracked dp — matches Python `AmountRenderer`. Conflating them is
@@ -2366,7 +2275,7 @@ mod tests {
         // Python `bean-query`'s `DecimalRenderer.format` calls
         // `str(value)` — no padding step. A `Decimal(0)` (scale 0)
         // renders as `"0"` regardless of what other cells in the
-        // column look like; a `Decimal(0.0000)` renders as `"0.0000"`.
+        // column look like; a `Number(0.0000)` renders as `"0.0000"`.
         //
         // We used to pad scale-0 values to the column's default
         // precision as an over-fit for #954, but that broke mixed-scale
@@ -2417,103 +2326,35 @@ mod tests {
         assert_eq!(ctx.format_default(dec!(1234567.89)), "1,234,567.89");
     }
 
-    /// Issue #1051 example 4: `rust_decimal`'s 96-bit mantissa can land
-    /// at 29 sig figs from divisions like `300 / 1.763`, where Python's
-    /// default `Decimal` context (`getcontext().prec = 28`) clamps the
-    /// same operation at 28. Without the cap in `format_default`, BQL's
-    /// `cost_number` rendering would show 29 digits where bean-query
-    /// shows 28, surfacing as a `cost-basis-fields` mismatch on every
-    /// fixture with computed (`{{total}}`-form) cost specs.
+    /// A finite scalar has no currency display precision.
     #[test]
-    fn test_format_default_caps_significant_digits_at_28() {
+    fn finite_scalars_keep_all_digits() {
         let ctx = DisplayContext::new();
-        // 300 / 1.763 in rust_decimal lands at 29 sig figs:
-        // 170.16449234259784458309699376 (3 integer + 26 fractional).
-        let v = Decimal::from_str_exact("170.16449234259784458309699376").unwrap();
-        assert_eq!(v.scale(), 26, "test setup: input has scale 26");
-        // After capping to 28 sig figs total, the fractional scale drops
-        // by 1 to 25 — matching Python's `Decimal('300') / Decimal('1.763')
-        // = Decimal('170.1644923425978445830969938')`.
-        assert_eq!(
-            ctx.format_default(v),
-            "170.1644923425978445830969938",
-            "should cap at 28 sig figs (3 integer + 25 fractional)"
-        );
-    }
-
-    #[test]
-    fn test_format_default_28_digit_or_fewer_passes_through_unchanged() {
-        let ctx = DisplayContext::new();
-        // Fits within 28 — no rounding. Don't accidentally re-quantize
-        // values that are already at the right precision.
-        assert_eq!(ctx.format_default(dec!(170.16449)), "170.16449");
-        // Edge case: exactly 28 digits.
-        let v = Decimal::from_str_exact("1.234567890123456789012345678").unwrap();
-        assert_eq!(v.scale(), 27);
-        assert_eq!(
-            ctx.format_default(v),
+        for n in [
+            "170.16449234259784458309699376",
+            "-1234.5678901234567890123456789",
+            "12345678901234567890123456789",
+            "79228162514264337593543950335",
+            "12345678901234567890123456789.01",
             "1.234567890123456789012345678",
-            "value at exactly 28 sig figs must pass through unchanged"
-        );
+        ] {
+            assert_eq!(ctx.format_default(n.parse().unwrap()), n);
+        }
     }
 
-    #[test]
-    fn test_format_default_cap_preserves_sign_and_integer_part() {
-        let ctx = DisplayContext::new();
-        // Negative value > 28 sig figs: sign and integer part survive
-        // the rescale; only fractional digits get truncated.
-        let v = Decimal::from_str_exact("-1234.5678901234567890123456789").unwrap();
-        // mantissa has 29 digits; capping to 28 drops the last fractional digit.
-        assert_eq!(
-            ctx.format_default(v),
-            "-1234.567890123456789012345679",
-            "negative + integer part preserved; fractional rounded half-even"
-        );
-    }
-
-    /// Integer-only excess: a 29-digit scale-0 Decimal must actually
-    /// round (to nearest 10), not pass through unchanged. Pre-fix
-    /// `cap_significant_digits` did `saturating_sub` on the scale
-    /// which clamped to 0, and `round_dp_with_strategy(0, …)` left
-    /// the integer alone — contradicting the doc comment. Caught by
-    /// Copilot review on PR #1064.
-    #[test]
-    fn test_format_default_caps_integer_only_excess() {
-        let ctx = DisplayContext::new();
-        // 29 digits, scale 0. Cap to 28 → round to nearest 10.
-        // 12345678901234567890123456789 / 10 = 1234567890123456789012345678.9
-        // rounded half-even at 0dp = 1234567890123456789012345679
-        // × 10 = 12345678901234567890123456790
-        let v = Decimal::from_str_exact("12345678901234567890123456789").unwrap();
-        assert_eq!(v.scale(), 0);
-        assert_eq!(
-            ctx.format_default(v),
-            "12345678901234567890123456790",
-            "29-digit integer must round to nearest 10 (28 sig figs), \
-             trailing 0 marks the rounded position"
-        );
-    }
-
-    /// Zero values render at their intrinsic scale and skip the
-    /// significant-digit cap (since `mantissa()` is 0). Guards against
-    /// `checked_ilog10(0) → None` regressing into an off-by-one or
-    /// accidental cap. Together with
-    /// `test_format_default_does_not_pad_scale_zero_to_column_precision`
-    /// this locks in bean-query parity for both `Decimal(0)` and
-    /// `Decimal(0.00)` shapes.
     #[test]
     fn test_format_default_zero_preserves_intrinsic_scale() {
         let ctx = DisplayContext::new();
-        assert_eq!(ctx.format_default(dec!(0)), "0", "Decimal(0) → \"0\"");
+        assert_eq!(ctx.format_default(dec!(0)), "0", "Number(0) → \"0\"");
         assert_eq!(
             ctx.format_default(dec!(0.00)),
             "0.00",
-            "Decimal(0.00) → \"0.00\" — the SUM-of-scale-2-zeros case from #954"
+            "Number(0.00) → \"0.00\" — the SUM-of-scale-2-zeros case from #954"
         );
         assert_eq!(
             ctx.format_default(dec!(-0.0000)),
             "0.0000",
-            "Decimal(-0.0000) — rust_decimal canonicalizes negative zero"
+            "Number(-0.0000) — the literal canonicalizes negative zero"
         );
     }
 
@@ -2528,7 +2369,7 @@ mod tests {
         let mut usd_commodity = Commodity::new(d, "USD");
         usd_commodity
             .meta
-            .insert("precision".to_string(), MetaValue::Int(4));
+            .insert("precision".to_string(), MetaValue::Number((4).into()));
         let dirs = [
             // USD: 2dp twice, 0dp once -> inferred mode 2.
             Directive::Balance(Balance::new(d, "Assets:A", Amount::new(dec!(1.50), "USD"))),
@@ -2622,7 +2463,7 @@ mod tests {
 mod custom_directive_precision_tests {
     use super::*;
     use crate::{Amount, Custom, Directive, MetaValue, Posting, Transaction, naive_date};
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     fn custom_with_amount(day: u32, amount: Amount) -> Directive {
         Directive::Custom(
@@ -2677,7 +2518,7 @@ mod custom_directive_precision_tests {
         )
     }
 
-    fn balance(amount: Amount, tolerance: Option<Decimal>) -> Directive {
+    fn balance(amount: Amount, tolerance: Option<Number>) -> Directive {
         let mut b = crate::Balance::new(naive_date(2024, 1, 3).unwrap(), "Assets:Cash", amount);
         b.set_tolerance(tolerance);
         Directive::Balance(b)
@@ -2719,14 +2560,14 @@ mod custom_directive_precision_tests {
     fn an_omitted_compound_component_is_not_sampled() {
         let total_only = crate::CostSpec::empty().with_currency("USD").with_number(
             crate::CostNumber::Compound {
-                per_unit: Decimal::ZERO,
+                per_unit: Number::ZERO,
                 total: dec!(5.6),
             },
         );
         let per_unit_only = crate::CostSpec::empty().with_currency("USD").with_number(
             crate::CostNumber::Compound {
                 per_unit: dec!(1.234),
-                total: Decimal::ZERO,
+                total: Number::ZERO,
             },
         );
         let ctx = DisplayContext::from_directives(
@@ -2790,23 +2631,23 @@ mod custom_directive_precision_tests {
         ctx.set_render_commas_for("USD", false);
 
         assert_eq!(
-            ctx.format(Decimal::from_str_exact("1234567.89").unwrap(), "USD"),
+            ctx.format(Number::from_str_exact("1234567.89").unwrap(), "USD"),
             "1234567.89",
             "USD declared render_commas: FALSE — a report must honor it"
         );
         assert_eq!(
-            ctx.format(Decimal::from_str_exact("1234567.89").unwrap(), "IQD"),
+            ctx.format(Number::from_str_exact("1234567.89").unwrap(), "IQD"),
             "1,234,567.89",
             "IQD declared nothing and takes the ledger-wide default"
         );
         // The ledger-text path (`query --format beancount`) resolves per
         // currency too, so the two surfaces cannot disagree.
         assert_eq!(
-            ctx.format_quantized(Decimal::from_str_exact("1234567.89").unwrap(), "USD"),
+            ctx.format_quantized(Number::from_str_exact("1234567.89").unwrap(), "USD"),
             "1234567.89"
         );
         assert_eq!(
-            ctx.format_quantized(Decimal::from_str_exact("1234567.89").unwrap(), "IQD"),
+            ctx.format_quantized(Number::from_str_exact("1234567.89").unwrap(), "IQD"),
             "1,234,567.89"
         );
 
@@ -2815,7 +2656,7 @@ mod custom_directive_precision_tests {
         opted_in.set_fixed_precision("IQD", 2);
         opted_in.set_render_commas_for("IQD", true);
         assert_eq!(
-            opted_in.format(Decimal::from_str_exact("1234567.89").unwrap(), "IQD"),
+            opted_in.format(Number::from_str_exact("1234567.89").unwrap(), "IQD"),
             "1,234,567.89"
         );
     }
@@ -2826,7 +2667,7 @@ mod custom_directive_precision_tests {
     /// The borrow fast path used to test `render_commas` alone. A ledger whose
     /// global flag is off but which has one commodity declaring
     /// `render_commas: TRUE` would take that path and hand the CSV writer a
-    /// context that still groups that commodity — `Decimal(field)` breaks on
+    /// context that still groups that commodity — `Number(field)` breaks on
     /// the result.
     #[test]
     fn machine_surfaces_suppress_per_commodity_opt_ins() {
@@ -2849,7 +2690,7 @@ mod custom_directive_precision_tests {
         );
         assert!(!machine.render_commas_for("IQD"));
         assert_eq!(
-            machine.format(Decimal::from_str_exact("1234567.89").unwrap(), "IQD"),
+            machine.format(Number::from_str_exact("1234567.89").unwrap(), "IQD"),
             "1234567.89",
             "a CSV/JSON consumer has no grammar for separators"
         );
@@ -2858,7 +2699,7 @@ mod custom_directive_precision_tests {
         let human = ctx.for_surface(OutputSurface::Human);
         assert!(matches!(human, Cow::Borrowed(_)));
         assert_eq!(
-            human.format(Decimal::from_str_exact("1234567.89").unwrap(), "IQD"),
+            human.format(Number::from_str_exact("1234567.89").unwrap(), "IQD"),
             "1,234,567.89"
         );
     }
@@ -2906,9 +2747,9 @@ mod custom_directive_precision_tests {
         assert!(human.render_commas());
         assert!(!machine.render_commas());
         assert_eq!(
-            machine.format_amount_number(rust_decimal_macros::dec!(1234.5), "USD"),
+            machine.format_amount_number(rustledger_core::dec!(1234.5), "USD"),
             human
-                .format_amount_number(rust_decimal_macros::dec!(1234.5), "USD")
+                .format_amount_number(rustledger_core::dec!(1234.5), "USD")
                 .replace(',', ""),
             "the two differ ONLY by separators, never by precision"
         );
@@ -2939,13 +2780,13 @@ mod custom_directive_precision_tests {
             ("-1E-7", "-1E-7"),
             ("1234E-10", "1.234E-7"),
         ] {
-            let value = Decimal::from_str(input).expect("parses");
+            let value = Number::from_str(input).expect("parses");
             assert_eq!(ctx.format_default(value), want, "input {input}");
         }
 
         // And commas still apply to the plain form.
         assert_eq!(
-            ctx.format_default(Decimal::from_str("1234567.89").unwrap()),
+            ctx.format_default(Number::from_str("1234567.89").unwrap()),
             "1,234,567.89",
         );
     }
@@ -2954,9 +2795,8 @@ mod custom_directive_precision_tests {
     ///
     /// Expectations produced by running each case through `CPython`'s
     /// `decimal` (3.13) rather than derived — the switch point is easy to
-    /// state and easy to get off by one. `1E+2` is excluded from the round
-    /// trip because `rust_decimal` cannot hold a positive exponent; every
-    /// other case is a value it can represent.
+    /// state and easy to get off by one. A positive exponent such as
+    /// `1E+2` is printed as the integer `100`.
     #[test]
     fn format_default_matches_python_decimal_str() {
         use std::str::FromStr;
@@ -2979,7 +2819,7 @@ mod custom_directive_precision_tests {
             ("0.1", "0.1"),
             ("123.456", "123.456"),
         ] {
-            let value = Decimal::from_str(input).expect("parses");
+            let value = Number::from_str(input).expect("parses");
             assert_eq!(ctx.format_default(value), want, "input {input}");
         }
     }
@@ -2993,12 +2833,12 @@ mod custom_directive_precision_tests {
         let ctx = DisplayContext::new();
         // scale 7 but adjusted -1: plain.
         assert_eq!(
-            ctx.format_default(Decimal::from_str("0.1234567").unwrap()),
+            ctx.format_default(Number::from_str("0.1234567").unwrap()),
             "0.1234567"
         );
         // scale 7, adjusted -7: exponential.
         assert_eq!(
-            ctx.format_default(Decimal::from_str("0.0000001").unwrap()),
+            ctx.format_default(Number::from_str("0.0000001").unwrap()),
             "1E-7"
         );
     }

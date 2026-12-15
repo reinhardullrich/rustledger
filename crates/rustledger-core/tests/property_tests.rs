@@ -5,21 +5,21 @@
 //! Run with: cargo test -p beancount-core --test `property_tests`
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use rustledger_core::{Amount, BookingMethod, Cost, CostSpec, Inventory, Position};
 
 // ============================================================================
 // Arbitrary generators
 // ============================================================================
 
-fn arb_decimal() -> impl Strategy<Value = Decimal> {
+fn arb_decimal() -> impl Strategy<Value = Number> {
     // Generate reasonable decimals for testing
-    (-1_000_000i64..1_000_000i64).prop_map(|n| Decimal::new(n, 2))
+    (-1_000_000i64..1_000_000i64).prop_map(|n| Number::new(n, 2))
 }
 
-fn arb_positive_decimal() -> impl Strategy<Value = Decimal> {
-    (1i64..1_000_000i64).prop_map(|n| Decimal::new(n, 2))
+fn arb_positive_decimal() -> impl Strategy<Value = Number> {
+    (1i64..1_000_000i64).prop_map(|n| Number::new(n, 2))
 }
 
 fn arb_currency() -> impl Strategy<Value = String> {
@@ -74,14 +74,14 @@ fn arb_inventory() -> impl Strategy<Value = Inventory> {
     prop::collection::vec(arb_position(), 0..10).prop_map(|positions| {
         let mut inv = Inventory::new();
         for pos in positions {
-            inv.add(pos).expect("fixture fits in Decimal");
+            inv.add(pos);
         }
         inv
     })
 }
 
 // ============================================================================
-// Decimal Properties
+// Number Properties
 // ============================================================================
 
 proptest! {
@@ -90,7 +90,7 @@ proptest! {
     /// P5: Addition is commutative
     #[test]
     fn prop_decimal_addition_commutative(a in arb_decimal(), b in arb_decimal()) {
-        prop_assert_eq!(a + b, b + a);
+        prop_assert_eq!(a.clone() + b.clone(), b + a);
     }
 
     /// P5: Addition is associative
@@ -101,7 +101,7 @@ proptest! {
         c in arb_decimal()
     ) {
         // Use a tolerance for floating-point-like edge cases
-        let left = (a + b) + c;
+        let left = (a.clone() + b.clone()) + c.clone();
         let right = a + (b + c);
         prop_assert_eq!(left, right);
     }
@@ -113,22 +113,22 @@ proptest! {
         b in arb_decimal(),
         c in arb_decimal()
     ) {
-        let left = a * (b + c);
-        let right = a * b + a * c;
+        let left = a.clone() * (b.clone() + c.clone());
+        let right = a.clone() * b + a * c;
         prop_assert_eq!(left, right);
     }
 
     /// Zero is additive identity
     #[test]
     fn prop_decimal_zero_identity(a in arb_decimal()) {
-        prop_assert_eq!(a + Decimal::ZERO, a);
-        prop_assert_eq!(Decimal::ZERO + a, a);
+        prop_assert_eq!(a.clone() + Number::ZERO, a.clone());
+        prop_assert_eq!(Number::ZERO + a.clone(), a);
     }
 
     /// Negation is its own inverse
     #[test]
     fn prop_decimal_negation_inverse(a in arb_decimal()) {
-        prop_assert_eq!(-(-a), a);
+        prop_assert_eq!(-(-a.clone()), a);
     }
 }
 
@@ -154,8 +154,8 @@ proptest! {
         n2 in arb_decimal(),
         currency in arb_currency()
     ) {
-        let a1 = Amount::new(n1, &currency);
-        let a2 = Amount::new(n2, &currency);
+        let a1 = Amount::new(n1.clone(), &currency);
+        let a2 = Amount::new(n2.clone(), &currency);
         let sum = a1 + a2;
         prop_assert_eq!(sum.currency, currency);
         prop_assert_eq!(sum.number, n1 + n2);
@@ -178,7 +178,7 @@ proptest! {
         let currency = pos.units.currency.clone();
         let before = inv.units(&currency);
         let mut after_inv = inv;
-        after_inv.add(pos.clone()).expect("fixture fits in Decimal");
+        after_inv.add(pos.clone());
         let after = after_inv.units(&currency);
 
         prop_assert_eq!(after, before + pos.units.number);
@@ -191,7 +191,7 @@ proptest! {
         inv2 in arb_inventory()
     ) {
         let mut merged = inv1.clone();
-        merged.merge(&inv2).expect("fixture fits in Decimal");
+        merged.merge(&inv2);
 
         // Check that units match for common currencies
         for currency in ["USD", "EUR", "GBP", "AAPL", "BTC"] {
@@ -205,18 +205,18 @@ proptest! {
     #[test]
     fn prop_empty_inventory_zero_units(currency in arb_currency()) {
         let inv = Inventory::new();
-        prop_assert_eq!(inv.units(&currency), Decimal::ZERO);
+        prop_assert_eq!(inv.units(&currency), Number::ZERO);
     }
 
     /// Inventory units is always consistent after operations
     #[test]
     fn prop_inventory_units_consistency(positions in prop::collection::vec(arb_position(), 1..5)) {
         let mut inv = Inventory::new();
-        let mut expected_units: std::collections::HashMap<rustledger_core::Currency, Decimal> = std::collections::HashMap::new();
+        let mut expected_units: std::collections::HashMap<rustledger_core::Currency, Number> = std::collections::HashMap::new();
 
         for pos in &positions {
-            inv.add(pos.clone()).expect("fixture fits in Decimal");
-            *expected_units.entry(pos.units.currency.clone()).or_default() += pos.units.number;
+            inv.add(pos.clone());
+            *expected_units.entry(pos.units.currency.clone()).or_default() += pos.units.number.clone();
         }
 
         for (currency, expected) in expected_units {
@@ -238,12 +238,12 @@ proptest! {
         let mut inv = Inventory::new();
 
         for pos in positions {
-            inv.add(pos).expect("fixture fits in Decimal");
+            inv.add(pos);
         }
 
         // All positions should have non-negative units
         for pos in inv.positions() {
-            prop_assert!(pos.units.number >= Decimal::ZERO,
+            prop_assert!(pos.units.number >= Number::ZERO,
                 "Found negative position: {:?}", pos);
         }
     }
@@ -255,19 +255,19 @@ proptest! {
     ) {
         let mut inv = Inventory::new();
         for pos in &positions {
-            inv.add(pos.clone()).expect("fixture fits in Decimal");
+            inv.add(pos.clone());
         }
 
         // Pick a currency and try to reduce more than available
         if let Some(pos) = positions.first() {
             let currency = &pos.units.currency;
             let available = inv.units(currency);
-            let over_reduction = Amount::new(-(available + Decimal::ONE), currency);
+            let over_reduction = Amount::new(-(available + Number::ONE), currency);
 
             let result = inv.reduce(&over_reduction, None, BookingMethod::Strict);
 
             // STRICT should fail or result in insufficient units
-            prop_assert!(result.is_err() || inv.units(currency) >= Decimal::ZERO);
+            prop_assert!(result.is_err() || inv.units(currency) >= Number::ZERO);
         }
     }
 }
@@ -283,7 +283,7 @@ proptest! {
     #[test]
     fn prop_cost_spec_matches_self(cost in arb_cost()) {
         let spec = CostSpec::empty()
-            .with_number(rustledger_core::CostNumber::PerUnit { value: cost.number })
+            .with_number(rustledger_core::CostNumber::PerUnit { value: cost.number.clone() })
             .with_currency(&cost.currency);
 
         prop_assert!(spec.matches(&cost));
@@ -330,7 +330,7 @@ proptest! {
         let parts: Vec<&str> = display.split_whitespace().collect();
         prop_assert_eq!(parts.len(), 2);
 
-        let parsed_number: Decimal = parts[0].parse().unwrap();
+        let parsed_number: Number = parts[0].parse().unwrap();
         let parsed_currency = parts[1];
 
         prop_assert_eq!(parsed_number, amount.number);

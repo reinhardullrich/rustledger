@@ -483,11 +483,11 @@ mod tests {
                 Transaction::new(date, "lunch")
                     .with_synthesized_posting(Posting::new(
                         "Expenses:Food",
-                        Amount::new(rust_decimal::Decimal::TEN, "USD"),
+                        Amount::new(rustledger_core::Number::TEN, "USD"),
                     ))
                     .with_synthesized_posting(Posting::new(
                         "Assets:Cash",
-                        Amount::new(-rust_decimal::Decimal::TEN, "USD"),
+                        Amount::new(-rustledger_core::Number::TEN, "USD"),
                     )),
             ),
         ]
@@ -528,18 +528,18 @@ mod tests {
         assert_eq!(
             describe_table(&executor, "foo").as_deref(),
             Ok(
-                "table foo:\n  account (str)\n  number (decimal)\n  position (position)\n  date (date)\n"
+                "table foo:\n  account (str)\n  number (number)\n  position (position)\n  date (date)\n"
             )
         );
         // Declared types, and `object` for an undeclared column with no value.
         assert_eq!(
             describe_table(&executor, "BAR").as_deref(),
-            Ok("table BAR:\n  x (int)\n  y (object)\n")
+            Ok("table BAR:\n  x (number)\n  y (object)\n")
         );
         run(&mut executor, "INSERT INTO bar VALUES (1, 'a')");
         assert_eq!(
             describe_table(&executor, "bar").as_deref(),
-            Ok("table bar:\n  x (int)\n  y (str)\n")
+            Ok("table bar:\n  x (number)\n  y (str)\n")
         );
 
         // A created table shadows a built-in one, as in a query's FROM.
@@ -596,7 +596,7 @@ mod tests {
         // `entries.id` is an integer here, a hash string there, as on
         // `postings`. `#accounts`' `open` and `close` are the directives,
         // typed as bean-query types them.
-        let divergent = [("entries", "id", "int")];
+        let divergent = [("entries", "id", "number")];
         let bean_query: &[(&str, &[(&str, &str)])] = &[
             (
                 "entries",
@@ -604,11 +604,11 @@ mod tests {
                     ("id", "str"),
                     ("type", "str"),
                     ("filename", "str"),
-                    ("lineno", "int"),
+                    ("lineno", "number"),
                     ("date", "date"),
-                    ("year", "int"),
-                    ("month", "int"),
-                    ("day", "int"),
+                    ("year", "number"),
+                    ("month", "number"),
+                    ("day", "number"),
                     ("flag", "str"),
                     ("payee", "str"),
                     ("narration", "str"),
@@ -639,7 +639,7 @@ mod tests {
                     ("date", "date"),
                     ("account", "str"),
                     ("amount", "amount"),
-                    ("tolerance", "decimal"),
+                    ("tolerance", "number"),
                     ("discrepancy", "amount"),
                 ],
             ),

@@ -9,18 +9,18 @@
 //! cost was never checked against the pool (#2645). Booking now solves the
 //! units first and books the sale as if they had been written.
 
-use rust_decimal_macros::dec;
 use rustledger_booking::{BookingEngine, BookingError, CapitalGain};
+use rustledger_core::dec;
 use rustledger_core::{
-    Amount, BookingError as CoreError, BookingMethod, CostNumber, CostSpec, Decimal,
-    IncompleteAmount, Posting, PriceAnnotation, Transaction,
+    Amount, BookingError as CoreError, BookingMethod, CostNumber, CostSpec, IncompleteAmount,
+    Number, Posting, PriceAnnotation, Transaction,
 };
 
 fn date(d: u32) -> rustledger_core::NaiveDate {
     rustledger_core::naive_date(2024, 1, d).expect("valid date")
 }
 
-fn per_unit(cost: Decimal) -> CostSpec {
+fn per_unit(cost: Number) -> CostSpec {
     CostSpec::empty()
         .with_number(CostNumber::PerUnit { value: cost })
         .with_currency("USD")
@@ -48,15 +48,18 @@ fn engine(method: BookingMethod) -> BookingEngine {
 /// Sell `units` X at `cost` (the spec) for `price` each, with the cash and
 /// the gain written. `units: None` elides them.
 fn sale(
-    units: Option<Decimal>,
-    sold: Decimal,
-    cost: Decimal,
-    price: Decimal,
-    gain: Decimal,
+    units: Option<Number>,
+    sold: Number,
+    cost: Number,
+    price: Number,
+    gain: Number,
 ) -> Transaction {
-    let mut posting = Posting::new("Assets:B", Amount::new(units.unwrap_or_default(), "X"))
-        .with_cost(per_unit(cost))
-        .with_price(PriceAnnotation::unit(Amount::new(price, "USD")));
+    let mut posting = Posting::new(
+        "Assets:B",
+        Amount::new(units.clone().unwrap_or_default(), "X"),
+    )
+    .with_cost(per_unit(cost))
+    .with_price(PriceAnnotation::unit(Amount::new(price.clone(), "USD")));
     if units.is_none() {
         posting.units = Some(IncompleteAmount::CurrencyOnly("X".into()));
     }
@@ -71,19 +74,17 @@ fn sale(
 #[derive(Debug, PartialEq)]
 struct Booked {
     postings: Vec<String>,
-    gains: Vec<String>,
+    gains: Vec<(Amount, Amount, Amount, Option<rustledger_core::NaiveDate>)>,
     lots: Vec<String>,
 }
 
 fn book(method: BookingMethod, txn: &Transaction) -> Result<Booked, CoreError> {
-    let show_gain = |g: &CapitalGain| {
-        format!(
-            "{} {} basis {} proceeds {} acquired {:?}",
-            g.units,
-            g.currency,
-            g.cost_basis.number.normalize(),
-            g.proceeds.number.normalize(),
-            g.acquired_date
+    let gain_values = |g: &CapitalGain| {
+        (
+            Amount::new(g.units.clone(), &g.currency),
+            g.cost_basis.clone(),
+            g.proceeds.clone(),
+            g.acquired_date,
         )
     };
     let unwrap = |e: BookingError| match e {
@@ -105,11 +106,12 @@ fn book(method: BookingMethod, txn: &Transaction) -> Result<Booked, CoreError> {
     match (first, second) {
         (Ok((t1, g1)), Ok(g2)) => {
             assert_eq!(t1, applied, "the two entry points book differently");
-            let (s1, s2): (Vec<String>, Vec<String>) = (
-                g1.iter().map(show_gain).collect(),
-                g2.iter().map(show_gain).collect(),
+            let gains: Vec<_> = g2.iter().map(gain_values).collect();
+            assert_eq!(
+                g1.iter().map(gain_values).collect::<Vec<_>>(),
+                gains,
+                "the two entry points record different gains"
             );
-            assert_eq!(s1, s2, "the two entry points record different gains");
             let postings = applied
                 .postings
                 .iter()
@@ -134,7 +136,7 @@ fn book(method: BookingMethod, txn: &Transaction) -> Result<Booked, CoreError> {
             lots.sort();
             Ok(Booked {
                 postings,
-                gains: g2.iter().map(show_gain).collect(),
+                gains,
                 lots,
             })
         }
@@ -166,10 +168,19 @@ fn an_elided_units_sale_books_as_the_written_one() {
                 continue;
             }
             let price = dec!(15.00);
-            let gain = sold * (price - cost);
-            let written = book(method, &sale(Some(-sold), sold, cost, price, gain))
-                .unwrap_or_else(|e| panic!("{method:?} {sold}: written sale fails: {e}"));
-            let elided = book(method, &sale(None, sold, cost, price, gain))
+            let gain = sold.clone() * (price.clone() - cost.clone());
+            let written = book(
+                method,
+                &sale(
+                    Some(-sold.clone()),
+                    sold.clone(),
+                    cost.clone(),
+                    price.clone(),
+                    gain.clone(),
+                ),
+            )
+            .unwrap_or_else(|e| panic!("{method:?} {sold}: written sale fails: {e}"));
+            let elided = book(method, &sale(None, sold.clone(), cost.clone(), price, gain))
                 .unwrap_or_else(|e| panic!("{method:?} {sold}: elided sale fails: {e}"));
             assert!(
                 !written.gains.is_empty(),
@@ -180,21 +191,35 @@ fn an_elided_units_sale_books_as_the_written_one() {
     }
 }
 
-/// An AVERAGE pool of 10 at 10.00, 5 at 12.50 and 4 at 10.00 is 202.50 / 19
-/// = 10.657… per unit. A sale of the whole pool, written as the correct
-/// rounding 10.66, books the pool's exact total 202.50, not 19 × 10.66 =
-/// 202.54, written or elided alike.
+/// The exact average is 202.50 / 19. Selling all 19 at 10.66 gives 202.54
+/// in proceeds and a gain of 0.04, with or without a written quantity.
 #[test]
 fn an_elided_units_average_sale_carries_the_pools_exact_cost() {
     let sold = dec!(19);
     let price = dec!(10.66);
-    let tx = |units| sale(units, sold, dec!(10.66), price, dec!(0));
-    let written = book(BookingMethod::Average, &tx(Some(-sold))).map(|b| b.gains);
+    let tx = |units| {
+        sale(
+            units,
+            sold.clone(),
+            dec!(405) / dec!(38),
+            price.clone(),
+            dec!(0.04),
+        )
+    };
+    let written = book(BookingMethod::Average, &tx(Some(-&sold))).map(|b| b.gains);
     let elided = book(BookingMethod::Average, &tx(None)).map(|b| b.gains);
     assert_eq!(written, elided);
     let gains = elided.expect("books");
-    assert_eq!(gains.len(), 1);
-    assert!(gains[0].contains("basis 202.5 "), "{gains:?}");
+    assert_eq!(
+        gains,
+        vec![(
+            Amount::new(dec!(19), "X"),
+            Amount::new(dec!(202.50), "USD"),
+            Amount::new(dec!(202.54), "USD"),
+            None
+        )]
+    );
+    assert_eq!(&gains[0].2.number - &gains[0].1.number, dec!(0.04));
 }
 
 /// The cost an elided-units AVERAGE sale states is checked against the pool
@@ -215,9 +240,12 @@ fn an_elided_units_average_sale_stating_a_wrong_cost_is_refused() {
 /// buy: the lot it adds, dated by the transaction.
 #[test]
 fn an_elided_units_buy_books_as_the_written_one() {
-    let buy = |units: Option<Decimal>| {
-        let mut posting = Posting::new("Assets:B", Amount::new(units.unwrap_or_default(), "X"))
-            .with_cost(per_unit(dec!(20.00)));
+    let buy = |units: Option<Number>| {
+        let mut posting = Posting::new(
+            "Assets:B",
+            Amount::new(units.clone().unwrap_or_default(), "X"),
+        )
+        .with_cost(per_unit(dec!(20.00)));
         if units.is_none() {
             posting.units = Some(IncompleteAmount::CurrencyOnly("X".into()));
         }

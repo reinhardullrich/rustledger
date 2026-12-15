@@ -12,8 +12,8 @@
 //! time.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
 use rustledger_booking::{calculate_residual, interpolate};
+use rustledger_core::Number;
 use rustledger_core::{Amount, IncompleteAmount, NaiveDate, Posting, Transaction};
 
 fn date_strategy() -> impl Strategy<Value = NaiveDate> {
@@ -28,7 +28,7 @@ fn date_strategy() -> impl Strategy<Value = NaiveDate> {
 fn amount_strategy(currency: &'static str) -> impl Strategy<Value = Amount> {
     (-1_000_000i64..1_000_000, 0u32..4)
         .prop_filter("non-zero units", |(n, _)| *n != 0)
-        .prop_map(move |(n, scale)| Amount::new(Decimal::new(n, scale), currency))
+        .prop_map(move |(n, scale)| Amount::new(Number::new(n, scale), currency))
 }
 
 proptest! {
@@ -109,11 +109,11 @@ proptest! {
 
         let filled = interpolate(&txn).expect("interpolation succeeds");
         for (currency, residual) in
-            calculate_residual(&filled.transaction).expect("fixture fits in Decimal")
+            calculate_residual(&filled.transaction)
         {
             prop_assert_eq!(
                 residual,
-                Decimal::ZERO,
+                Number::ZERO,
                 "non-zero residual {} after interpolation",
                 currency
             );

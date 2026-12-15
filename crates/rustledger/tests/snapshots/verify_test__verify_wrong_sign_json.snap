@@ -82,7 +82,6 @@ expression: "account_json(\"Liabilities:Card:Inverted\", &[], 1)"
               "expected": "-124.80",
               "actual": "-374.40",
               "difference": "-249.60",
-              "tolerance": "0.010",
               "holds": false
             }
           ],

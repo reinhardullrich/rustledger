@@ -5,7 +5,7 @@
 use super::{PricePair, PriceSource, http_get_json};
 use crate::cmd::price::PriceResponse;
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -175,7 +175,7 @@ impl PriceSource for CoinCapSource {
             .and_then(serde_json::Value::as_str)
             .with_context(|| "Missing 'priceUsd' field in response")?;
 
-        let price = Decimal::from_str(price_str)
+        let price = Number::from_str(price_str)
             .with_context(|| format!("Failed to parse price: {price_str}"))?;
 
         // CoinCap only provides USD prices

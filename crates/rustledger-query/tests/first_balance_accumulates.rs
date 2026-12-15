@@ -24,7 +24,7 @@
 //! forced; unforced it says 20, which is March's first posting plus May's first
 //! posting — the four rows it never evaluated.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 
@@ -64,7 +64,7 @@ fn run(query_str: &str) -> Vec<Vec<Value>> {
 }
 
 /// The single EUR amount held in a row's inventory cell.
-fn eur(rows: &[Vec<Value>], row: usize, col: usize) -> rustledger_core::Decimal {
+fn eur(rows: &[Vec<Value>], row: usize, col: usize) -> rustledger_core::Number {
     let inv = match &rows[row][col] {
         Value::Inventory(inv) => inv,
         other => panic!("expected an Inventory at row {row} col {col}, got {other:?}"),
@@ -76,7 +76,7 @@ fn eur(rows: &[Vec<Value>], row: usize, col: usize) -> rustledger_core::Decimal 
         "expected exactly one position, got {positions:?}"
     );
     assert_eq!(positions[0].units.currency.as_str(), "EUR");
-    positions[0].units.number
+    positions[0].units.number.clone()
 }
 
 #[test]

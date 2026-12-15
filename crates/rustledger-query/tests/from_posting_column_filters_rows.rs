@@ -63,7 +63,6 @@ fn cell(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
-        Value::Integer(i) => i.to_string(),
         Value::Date(d) => d.to_string(),
         Value::Amount(a) => a.to_string(),
         Value::Position(p) => p.to_string(),

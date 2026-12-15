@@ -55,8 +55,8 @@ fn directive_payloads_stay_compact() {
 fn variant_payloads_stay_compact() {
     // Directive is 80 only because `Transaction` (80, the widest) has a
     // niche for the tag and every other variant fits in 72 beside it: one
-    // more 80-byte variant and Directive is 88 again. Balance boxes its rare
-    // `~ tolerance` and Open interns its booking method to stay at 72;
+    // more 80-byte variant and Directive is 88 again. Balance boxes its
+    // amount and Open interns its booking method to stay at 72;
     // Note/Document sit at 72 too (tags + links + comment). None of them may
     // carry an inline map or list.
     assert!(

@@ -738,10 +738,10 @@ include "accounts.beancount"
             .expect("total cost {{}} should be booked into a CostNumber that exposes per_unit()");
 
         // 150.00 / 273.2200 ≈ 0.5490
-        let expected = rustledger_core::Decimal::from_str("0.5490").unwrap();
-        let diff = (per_unit - expected).abs();
+        let expected = rustledger_core::Number::from_str("0.5490").unwrap();
+        let diff = (&per_unit - expected).abs();
         assert!(
-            diff < rustledger_core::Decimal::from_str("0.001").unwrap(),
+            diff < rustledger_core::Number::from_str("0.001").unwrap(),
             "per-unit cost should be ~0.5490, got {per_unit}"
         );
     }
@@ -1291,7 +1291,7 @@ include "accounts.beancount"
     /// reports the pad unused, and nothing without the pad. A default set of
     /// options pads it, and fails the balance without the pad.
     #[test]
-    fn test_wasm_validation_reads_the_tolerance_multiplier_as_check_does() {
+    fn wasm_validation_always_compares_exactly() {
         use rustledger_loader::{LoadOptions, Loader, VirtualFileSystem, process};
         use std::path::Path;
 
@@ -1302,8 +1302,11 @@ include "accounts.beancount"
         let padded = format!("{held}2024-01-03 pad Assets:A Equity:O\n{balance}");
         let unpadded = format!("{held}{balance}");
         for (source, expected) in [
-            (padded.as_str(), vec!["Unused Pad entry".to_string()]),
-            (unpadded.as_str(), Vec::new()),
+            (padded.as_str(), Vec::new()),
+            (
+                unpadded.as_str(),
+                vec!["Balance failed for Assets:A: expected 100.00 USD, got 99.97 USD".to_string()],
+            ),
         ] {
             let mut vfs = VirtualFileSystem::new();
             vfs.add_file("test.beancount", source);
@@ -1388,9 +1391,7 @@ include "accounts.beancount"
     /// Parity: total cost `{{ }}` produces identical per-unit costs.
     #[test]
     fn test_parity_total_cost() {
-        fn get_cost_per_unit(
-            directives: &[rustledger_core::Directive],
-        ) -> rustledger_core::Decimal {
+        fn get_cost_per_unit(directives: &[rustledger_core::Directive]) -> rustledger_core::Number {
             directives
                 .iter()
                 .find_map(|d| match d {
@@ -1427,7 +1428,7 @@ include "accounts.beancount"
     /// Parity: interpolation fills in missing amounts identically.
     #[test]
     fn test_parity_interpolation() {
-        fn get_bank_amount(directives: &[rustledger_core::Directive]) -> rustledger_core::Decimal {
+        fn get_bank_amount(directives: &[rustledger_core::Directive]) -> rustledger_core::Number {
             directives
                 .iter()
                 .find_map(|d| match d {
@@ -1614,7 +1615,6 @@ option "operating_currency" "EUR"
             options: processed.options.clone(),
             account_type_names: Vec::new(),
             booking_method: "STRICT".to_string(),
-            tolerance_multiplier: "0.5".to_string(),
             pads: true,
             directive_lines: Vec::new(),
             directive_file_ranks: Vec::new(),

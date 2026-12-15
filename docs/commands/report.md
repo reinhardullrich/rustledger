@@ -16,6 +16,13 @@ rledger report [OPTIONS] [FILE] [COMMAND]
 
 A report subcommand (e.g. `balances`, `journal`) is required — running `rledger report FILE` with no subcommand errors. `FILE` may come after the subcommand (`rledger report balances ledger.beancount`) or before it (`rledger report ledger.beancount balances`).
 
+A failed balance assertion stops the report before it writes output.
+Any nonzero difference fails the assertion. Use `rledger check`
+to locate the error or query `#balances` to see the differences.
+
+The ledger keeps exact quantities even when the displayed value rounds to zero.
+Use machine-readable holdings or a journal export to inspect the full amount.
+
 ## Subcommands
 
 | Command | Alias | Description |
@@ -56,8 +63,14 @@ and failed balance assertions (`E2001`) before it emits a report.
 Run [`rledger check`](check.md) to review all diagnostics.
 
 Holdings with different basis currencies have separate rows. A blank basis
-means the posting supplied no cost. CSV and JSON retain the raw decimal
-amounts for holdings and investment returns. Text uses display precision.
+means the posting supplied no cost. CSV rounds each amount and cost to the display
+precision of its currency, using half-even rounding. For example, with
+two places for EUR, three rows of a third of a euro each display as
+`0.33`, and their total displays as `1.00`. Small amounts can display
+as zero. Set the precision explicitly for assets whose inferred precision
+is too low. JSON preserves exact amounts as strings, including recurring
+fractions. Report percentages are display figures. Keep the journal for
+re-import.
 
 ## Date Windows
 
@@ -625,20 +638,17 @@ Totals are per currency (summing across currencies would be meaningless), and ea
 budget and each posting is counted once — under `--children` a parent row and a child
 row overlap by design, so the TOTAL is *not* the sum of the rows. `--format csv` and
 `--format json` carry the same TOTAL rows, and JSON adds an `errors` array naming any
-directive that could not be read. A figure too large to represent is reported as absent
-rather than clamped: `n/a` in text, an empty cell in CSV, `null` in JSON (and named in
-`errors`).
+directive that could not be read.
 
-Each row is rounded for display independently, and the TOTAL is computed from the
-unrounded figures, so on a pro-rated window the printed rows may not add up to the
-printed TOTAL by a cent. The TOTAL is the accurate number; it is also *not* the sum of
-the rows under `--children`, where a parent row and a child row overlap by design.
+Rustledger computes the remaining amount, usage percentage and totals from exact
+values. For example, one day of a January budget of €1 gives €1/31. Spending
+€0.01 uses 31.0% of that budget even when the displayed allowance is €0.03.
+A zero budget has no usage percentage.
 
-A currency the ledger never posts in — a budget added before any spending is recorded —
-has no display convention to infer, so a pro-rated figure for it is rounded to 8 decimal
-places rather than to the scale of the declared amount. That scale describes the
-declaration, not the pro-rated result: rounding `0.5 BTC` accrued over half a month to
-one decimal would report `0.2` for a true `0.22580645`.
+The report rounds each cell independently for display, so printed rows can differ
+from the printed total by a cent. For a currency with no display convention, the
+report shows up to eight decimal places. If a nonzero amount would display as zero,
+the report shows its exact value, including fractions such as `(1 / 300)`.
 
 | Option | Description |
 |--------|-------------|
@@ -710,10 +720,8 @@ unspent amounts between periods, and no allocation of income into envelopes.
 
 **Warnings.** A budget renders as a perfectly ordinary row even when it can never
 match any spending, so the report says what the figures cannot: an account that is
-never opened or already closed, a currency the account never posts in, a figure too
-large to represent, and a budget smaller than its currency's display precision (which
-would otherwise render as `0.00` with `used` `n/a` — indistinguishable from having no
-budget). Warnings are written to stderr in every format, and JSON additionally
+never opened or already closed, a currency the account never posts in, and a budget smaller than
+its currency's display precision. Warnings are written to stderr in every format, and JSON additionally
 carries them in-band in its `errors` array, so a consumer parsing only stdout
 still sees them. `ag-rledger` puts them in its envelope as structured
 `warnings` records, since it discards the process's stderr.

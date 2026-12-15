@@ -707,7 +707,7 @@ pub enum EntryType {
     BalanceAssertion {
         account: String,
         date: NaiveDate,
-        amount: Decimal,
+        amount: Number,
         verified_against: Vec<Hash>,  // Statement hashes
     },
     UserCorrection {
@@ -1498,8 +1498,8 @@ pub struct ImportedTransaction {
     // Core fields
     pub date: NaiveDate,
     pub description: String,
-    pub amount: Decimal,
-    pub balance: Option<Decimal>,  // Running balance if available
+    pub amount: Number,
+    pub balance: Option<Number>,  // Running balance if available
 
     // Source tracking
     pub source: DataSource,

@@ -5,13 +5,13 @@
 //! on every sale written without `@`, which a `FIFO` sale never gets (found
 //! by the random-ledger Python differential, scripts/random-ledger-diff.py).
 
-use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
 use rustledger_core::Directive;
+use rustledger_core::Number;
+use rustledger_core::dec;
 use rustledger_loader::{LoadOptions, load};
 
 /// `(date, commodity, number)` of every price the loaded ledger holds.
-fn prices(source: &str) -> Vec<(String, String, Decimal)> {
+fn prices(source: &str) -> Vec<(String, String, Number)> {
     let dir = tempfile::TempDir::new().expect("create tempdir");
     let path = dir.path().join("ledger.beancount");
     std::fs::write(&path, source).expect("write fixture");
@@ -22,9 +22,11 @@ fn prices(source: &str) -> Vec<(String, String, Decimal)> {
         .directives
         .iter()
         .filter_map(|d| match &d.value {
-            Directive::Price(p) => {
-                Some((p.date.to_string(), p.currency.to_string(), p.amount.number))
-            }
+            Directive::Price(p) => Some((
+                p.date.to_string(),
+                p.currency.to_string(),
+                p.amount.number.clone(),
+            )),
             _ => None,
         })
         .collect()
@@ -55,7 +57,7 @@ plugin "beancount.plugins.implicit_prices"
     )
 }
 
-fn purchases() -> Vec<(String, String, Decimal)> {
+fn purchases() -> Vec<(String, String, Number)> {
     vec![
         ("2020-01-02".into(), "X".into(), dec!(100)),
         ("2020-01-03".into(), "X".into(), dec!(110)),

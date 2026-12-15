@@ -4,17 +4,12 @@
 //! An AVERAGE reduction sells at the pool's average cost. Under every other
 //! method a written cost is a filter that a lot must pass, but here it was
 //! ignored: `-1 X {99.00 EUR}` from a pool held at 11.00 EUR booked at 11.00.
-//! The claim now holds when it is a correct rounding of the pool's EXACT
-//! average at the precision written (half a unit in its last place,
-//! inclusive), the rule a `{*}` claim follows (#2398), whatever the
-//! transaction's other postings say. Beancount has no
-//! AVERAGE booking, so there is no oracle; this is rledger's definition,
-//! documented under E4001 in `docs/reference/errors.md` and in ADR 0007.
+//! A stated cost must equal the exact pool cost, including recurring fractions.
 
-use rust_decimal_macros::dec;
 use rustledger_booking::{BookingEngine, BookingError};
+use rustledger_core::dec;
 use rustledger_core::{
-    Amount, BookingError as CoreError, BookingMethod, CostNumber, CostSpec, Decimal, Posting,
+    Amount, BookingError as CoreError, BookingMethod, CostNumber, CostSpec, Number, Posting,
     Transaction,
 };
 
@@ -28,27 +23,28 @@ fn txn(day: u32, postings: Vec<Posting>) -> Transaction {
     )
 }
 
-fn per_unit(value: Decimal, currency: &str) -> CostSpec {
+fn per_unit(value: Number, currency: &str) -> CostSpec {
     CostSpec::empty()
         .with_number(CostNumber::PerUnit { value })
         .with_currency(currency)
 }
 
-fn total(value: Decimal, currency: &str) -> CostSpec {
+fn total(value: Number, currency: &str) -> CostSpec {
     CostSpec::empty()
         .with_number(CostNumber::Total { value })
         .with_currency(currency)
 }
 
 /// Buy `n` X at `cost` into the stock account, one transaction per lot.
-fn buys(lots: &[(Decimal, Decimal)], currency: &str) -> Vec<Transaction> {
+fn buys(lots: &[(Number, Number)], currency: &str) -> Vec<Transaction> {
     (1u32..)
-        .zip(lots)
-        .map(|(day, &(n, cost))| {
+        .zip(lots.iter().cloned())
+        .map(|(day, (n, cost))| {
             txn(
                 day,
                 vec![
-                    Posting::new(STOCK, Amount::new(n, "X")).with_cost(per_unit(cost, currency)),
+                    Posting::new(STOCK, Amount::new(n.clone(), "X"))
+                        .with_cost(per_unit(cost.clone(), currency)),
                     Posting::new("Equity:Opening", Amount::new(-(n * cost), currency)),
                 ],
             )
@@ -69,7 +65,7 @@ fn thirds_pool() -> Vec<Transaction> {
 
 /// Sell `n` X with `spec`, with a cash posting of `cash` and an elided gains
 /// posting, or with the cash posting elided (and no gains posting) for `None`.
-fn sale(n: Decimal, spec: CostSpec, cash: Option<Amount>) -> Transaction {
+fn sale(n: Number, spec: CostSpec, cash: Option<Amount>) -> Transaction {
     let mut postings = vec![Posting::new(STOCK, Amount::new(n, "X")).with_cost(spec)];
     match cash {
         Some(amount) => {
@@ -84,7 +80,7 @@ fn sale(n: Decimal, spec: CostSpec, cash: Option<Amount>) -> Transaction {
 /// Book `history` on an AVERAGE account, then `last`, through all three
 /// public entry points, which must agree. Returns the booked cost of the
 /// sale's first posting, or the error.
-fn book(history: Vec<Transaction>, last: &Transaction) -> Result<Decimal, BookingError> {
+fn book(history: Vec<Transaction>, last: &Transaction) -> Result<Number, BookingError> {
     let mut engine = BookingEngine::with_method(BookingMethod::Fifo);
     engine.set_account_method(STOCK.into(), BookingMethod::Average);
     for mut t in history {
@@ -105,13 +101,13 @@ fn book(history: Vec<Transaction>, last: &Transaction) -> Result<Decimal, Bookin
     Ok(applied.postings[0]
         .cost
         .as_deref()
-        .and_then(|c| c.number)
+        .and_then(|c| c.number.clone())
         .and_then(|n| n.per_unit())
         .expect("a booked cost"))
 }
 
 /// The mismatch booking reported, as `(stated, pool, total)`.
-fn mismatch(result: Result<Decimal, BookingError>) -> (Amount, Amount, bool) {
+fn mismatch(result: Result<Number, BookingError>) -> (Amount, Amount, bool) {
     match result {
         Err(BookingError::Inventory(e)) => match e.error {
             CoreError::AverageSpecMismatch {
@@ -131,7 +127,7 @@ fn mismatch(result: Result<Decimal, BookingError>) -> (Amount, Amount, bool) {
     }
 }
 
-fn amount(n: Decimal, currency: &str) -> Amount {
+fn amount(n: Number, currency: &str) -> Amount {
     Amount::new(n, currency)
 }
 
@@ -152,7 +148,7 @@ fn a_cost_the_pool_is_not_is_refused_naming_the_pool() {
     assert!(!total);
     let message = result.unwrap_err().to_string();
     assert!(
-        message.contains("AVERAGE pool of X costs 11.00 EUR per unit, not the 99.00 EUR"),
+        message.contains("AVERAGE pool of X costs 11 EUR per unit, not the 99.00 EUR"),
         "{message}"
     );
 }
@@ -176,47 +172,39 @@ fn sixteen_hundred_pool() -> Vec<Transaction> {
     buys(&[(dec!(10), dec!(100)), (dec!(5), dec!(120))], "USD")
 }
 
-/// The decided rule (#2603): a claim holds when it is a correct rounding of
-/// the pool's exact average at the precision written, half a unit in its last
-/// place, inclusive. `{106.67}` and `{107}` round 106.666… correctly;
-/// `{160.67}` does not.
 #[test]
-fn a_claim_holds_when_it_is_a_correct_rounding_of_the_average() {
-    let cash = Some(amount(dec!(106.67), "USD"));
-    for ok in [dec!(106.67), dec!(106.7), dec!(107), dec!(106.666667)] {
-        assert!(
-            book(
-                sixteen_hundred_pool(),
-                &sale(dec!(-1), per_unit(ok, "USD"), cash.clone())
-            )
-            .is_ok(),
-            "{ok} rounds 106.666… correctly"
-        );
-    }
-    for (bad, shown) in [
-        (dec!(160.67), dec!(106.67)),
-        (dec!(106.66), dec!(106.67)),
-        (dec!(106), dec!(107)),
-        (dec!(106.6), dec!(106.7)),
+fn recurring_averages_require_the_exact_price() {
+    let exact = dec!(320) / dec!(3);
+    let cash = Some(amount(exact.clone(), "USD"));
+    assert_eq!(
+        book(
+            sixteen_hundred_pool(),
+            &sale(dec!(-1), per_unit(exact.clone(), "USD"), cash.clone())
+        )
+        .unwrap(),
+        exact
+    );
+    for bad in [
+        dec!(106.67),
+        dec!(106.7),
+        dec!(107),
+        dec!(106.666667),
+        dec!(160.67),
+        dec!(106.66),
+        dec!(106),
+        dec!(106.6),
     ] {
         let (stated, pool, total) = mismatch(book(
             sixteen_hundred_pool(),
-            &sale(dec!(-1), per_unit(bad, "USD"), cash.clone()),
+            &sale(dec!(-1), per_unit(bad.clone(), "USD"), cash.clone()),
         ));
         assert_eq!(stated, amount(bad, "USD"));
-        assert_eq!(
-            pool,
-            amount(shown, "USD"),
-            "{bad}: the pool to the places written"
-        );
+        assert_eq!(pool, amount(exact.clone(), "USD"));
         assert!(!total);
     }
 }
 
-/// The rule reads only the claim and the pool, never the transaction's other
-/// postings: `{106.67 USD}` beside cash written to the tenth of a cent holds
-/// (the transaction-tolerance rule this replaces refused it), as it does
-/// beside cash to the cent, beside whole dollars, and with the cash elided.
+/// The price claim is independent of the cash precision.
 #[test]
 fn the_verdict_does_not_depend_on_the_other_postings() {
     for cash in [
@@ -225,16 +213,15 @@ fn the_verdict_does_not_depend_on_the_other_postings() {
         Some(amount(dec!(107), "USD")),
         None,
     ] {
-        for ok in [dec!(106.67), dec!(107)] {
-            assert!(
-                book(
-                    sixteen_hundred_pool(),
-                    &sale(dec!(-1), per_unit(ok, "USD"), cash.clone())
-                )
-                .is_ok(),
-                "{ok} beside {cash:?}"
-            );
-        }
+        let ok = dec!(320) / dec!(3);
+        assert!(
+            book(
+                sixteen_hundred_pool(),
+                &sale(dec!(-1), per_unit(ok.clone(), "USD"), cash.clone())
+            )
+            .is_ok(),
+            "{ok} beside {cash:?}"
+        );
         let _ = mismatch(book(
             sixteen_hundred_pool(),
             &sale(dec!(-1), per_unit(dec!(106.66), "USD"), cash),
@@ -242,19 +229,23 @@ fn the_verdict_does_not_depend_on_the_other_postings() {
     }
 }
 
-/// Exactly half a unit away holds: a pool of 100.5 is 100 or 101 to whole
-/// units, whichever way the author rounded the tie. To tenths it is 100.5,
-/// and 100.4 or 100.6 (0.1 away, more than 0.05) is refused.
 #[test]
-fn exactly_half_a_unit_away_holds() {
+fn halfway_averages_require_an_exact_claim() {
     let pool = || buys(&[(dec!(10), dec!(100)), (dec!(10), dec!(101))], "USD");
-    for ok in [dec!(100), dec!(101), dec!(100.5), dec!(100.500)] {
+    for ok in [dec!(100.5), dec!(100.500)] {
         assert!(
-            book(pool(), &sale(dec!(-1), per_unit(ok, "USD"), None)).is_ok(),
+            book(pool(), &sale(dec!(-1), per_unit(ok.clone(), "USD"), None)).is_ok(),
             "{ok}"
         );
     }
-    for bad in [dec!(100.4), dec!(100.6), dec!(100.499), dec!(99)] {
+    for bad in [
+        dec!(100),
+        dec!(101),
+        dec!(100.4),
+        dec!(100.6),
+        dec!(100.499),
+        dec!(99),
+    ] {
         let _ = mismatch(book(pool(), &sale(dec!(-1), per_unit(bad, "USD"), None)));
     }
 }
@@ -284,7 +275,11 @@ fn a_total_cost_is_compared_as_a_total() {
     assert!(
         book(
             thirds_pool(),
-            &sale(dec!(-1), total(dec!(166.67), "USD"), cash(dec!(166.67)))
+            &sale(
+                dec!(-1),
+                total(dec!(500) / dec!(3), "USD"),
+                cash(dec!(500) / dec!(3))
+            )
         )
         .is_ok()
     );
@@ -302,11 +297,15 @@ fn a_total_cost_is_compared_as_a_total() {
         &sale(dec!(-3), total(dec!(510.00), "USD"), cash(dec!(510.00))),
     ));
     assert_eq!(pool, amount(dec!(500.00), "USD"));
-    // Two units of 500/3 cost 333.333…: 333.33 holds, 333.34 does not.
+    // Two units of 500/3 cost exactly 1000/3.
     assert!(
         book(
             thirds_pool(),
-            &sale(dec!(-2), total(dec!(333.33), "USD"), cash(dec!(333.33)))
+            &sale(
+                dec!(-2),
+                total(dec!(1000) / dec!(3), "USD"),
+                cash(dec!(1000) / dec!(3))
+            )
         )
         .is_ok()
     );
@@ -314,14 +313,12 @@ fn a_total_cost_is_compared_as_a_total() {
         thirds_pool(),
         &sale(dec!(-2), total(dec!(333.34), "USD"), cash(dec!(333.34))),
     ));
-    assert_eq!(pool, amount(dec!(333.33), "USD"));
+    assert_eq!(pool, amount(dec!(1000) / dec!(3), "USD"));
 }
 
-/// A compound `{a # b}` states the total `a × units + b`, its two parts each
-/// rounded to the places written, so it holds within `units × w(a) + w(b)`
-/// of what the units cost at the average (the reading `{*, a # b}` uses).
+/// A compound claim must reproduce the exact total.
 #[test]
-fn a_compound_cost_is_held_to_both_parts_precision() {
+fn a_compound_cost_must_match_exactly() {
     let spec = |a, b| {
         CostSpec::empty()
             .with_number(CostNumber::Compound {
@@ -330,17 +327,25 @@ fn a_compound_cost_is_held_to_both_parts_precision() {
             })
             .with_currency("USD")
     };
-    let cash = Some(amount(dec!(333.33), "USD"));
-    // 2 units of 500/3 cost 333.333…: 166 × 2 + 1.33 = 333.33 is within
-    // 2 × 0.5 + 0.005 of it; 167 × 2 + 0 = 334 within 2 × 0.5 + 0.5 (0.67 ≤
-    // 1.5); 166.67 × 2 + 0.00 = 333.34 within 2 × 0.005 + 0.005.
+    let cash = Some(amount(dec!(1000) / dec!(3), "USD"));
+    assert!(
+        book(
+            thirds_pool(),
+            &sale(dec!(-2), spec(dec!(166), dec!(4) / dec!(3)), cash.clone())
+        )
+        .is_ok()
+    );
     for (a, b) in [
         (dec!(166), dec!(1.33)),
         (dec!(167), dec!(0)),
         (dec!(166.67), dec!(0.00)),
     ] {
         assert!(
-            book(thirds_pool(), &sale(dec!(-2), spec(a, b), cash.clone())).is_ok(),
+            book(
+                thirds_pool(),
+                &sale(dec!(-2), spec(a.clone(), b.clone()), cash.clone())
+            )
+            .is_err(),
             "{{{a} # {b}}}"
         );
     }
@@ -351,7 +356,7 @@ fn a_compound_cost_is_held_to_both_parts_precision() {
     ));
     assert!(is_total);
     assert_eq!(stated, amount(dec!(330), "USD"));
-    assert_eq!(pool, amount(dec!(333), "USD"));
+    assert_eq!(pool, amount(dec!(1000) / dec!(3), "USD"));
     // 166.65 × 2 + 0.00 = 333.30 is 0.033 away, more than 2 × 0.005 + 0.005.
     let _ = mismatch(book(
         thirds_pool(),
@@ -476,15 +481,15 @@ fn a_later_claim_is_held_to_the_remainders_exact_total() {
     history.push(sale(
         dec!(-1),
         CostSpec::empty(),
-        Some(amount(dec!(166.67), "USD")),
+        Some(amount(dec!(500) / dec!(3), "USD")),
     ));
     // 2 X left of the pool's 500, at whatever the first sale took.
     let cost = book(
         history.clone(),
         &sale(
             dec!(-2),
-            total(dec!(333.33), "USD"),
-            Some(amount(dec!(333.33), "USD")),
+            total(dec!(1000) / dec!(3), "USD"),
+            Some(amount(dec!(1000) / dec!(3), "USD")),
         ),
     );
     assert!(cost.is_ok(), "{cost:?}");
@@ -496,5 +501,5 @@ fn a_later_claim_is_held_to_the_remainders_exact_total() {
             Some(amount(dec!(340.00), "USD")),
         ),
     ));
-    assert_eq!(pool, amount(dec!(333.33), "USD"));
+    assert_eq!(pool, amount(dec!(1000) / dec!(3), "USD"));
 }

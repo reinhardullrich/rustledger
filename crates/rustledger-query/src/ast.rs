@@ -3,8 +3,8 @@
 //! This module defines the AST for Beancount Query Language (BQL),
 //! a SQL-like query language for financial data analysis.
 
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use std::fmt;
 
 /// A complete BQL query.
@@ -313,9 +313,7 @@ pub enum Literal {
     /// String literal.
     String(QuotedString),
     /// Numeric literal.
-    Number(Decimal),
-    /// Integer literal.
-    Integer(i64),
+    Number(Number),
     /// Date literal.
     Date(NaiveDate),
     /// Boolean literal.
@@ -618,13 +616,8 @@ impl Expr {
     }
 
     /// Create a number literal.
-    pub const fn number(n: Decimal) -> Self {
+    pub const fn number(n: Number) -> Self {
         Self::Literal(Literal::Number(n))
-    }
-
-    /// Create an integer literal.
-    pub const fn integer(n: i64) -> Self {
-        Self::Literal(Literal::Integer(n))
     }
 
     /// Create a date literal.
@@ -857,7 +850,6 @@ impl fmt::Display for Literal {
                 write!(f, "{q}{}{q}", s.value())
             }
             Self::Number(n) => write!(f, "{n}"),
-            Self::Integer(n) => write!(f, "{n}"),
             Self::Date(d) => write!(f, "{d}"),
             Self::Boolean(b) => write!(f, "{b}"),
             Self::Null => write!(f, "NULL"),
@@ -905,7 +897,7 @@ impl fmt::Display for UnaryOperator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     #[test]
     fn test_expr_display_wildcard() {
@@ -920,7 +912,7 @@ mod tests {
     #[test]
     fn test_expr_display_literals() {
         assert_eq!(Expr::string("hello").to_string(), "\"hello\"");
-        assert_eq!(Expr::integer(42).to_string(), "42");
+        assert_eq!(Expr::number(42.into()).to_string(), "42");
         assert_eq!(Expr::number(dec!(3.14)).to_string(), "3.14");
         assert_eq!(Expr::boolean(true).to_string(), "true");
         assert_eq!(Expr::null().to_string(), "NULL");
@@ -948,7 +940,7 @@ mod tests {
     fn test_expr_display_function_multiple_args() {
         let func = Expr::function(
             "coalesce",
-            vec![Expr::column("a"), Expr::column("b"), Expr::integer(0)],
+            vec![Expr::column("a"), Expr::column("b"), Expr::number(0.into())],
         );
         assert_eq!(func.to_string(), "coalesce(a, b, 0)");
     }
@@ -975,7 +967,11 @@ mod tests {
 
     #[test]
     fn test_expr_display_binary_op() {
-        let expr = Expr::binary(Expr::column("a"), BinaryOperator::Add, Expr::integer(1));
+        let expr = Expr::binary(
+            Expr::column("a"),
+            BinaryOperator::Add,
+            Expr::number(1.into()),
+        );
         assert_eq!(expr.to_string(), "(a + 1)");
     }
 
@@ -1012,7 +1008,11 @@ mod tests {
 
     #[test]
     fn test_expr_display_between() {
-        let expr = Expr::between(Expr::column("x"), Expr::integer(1), Expr::integer(10));
+        let expr = Expr::between(
+            Expr::column("x"),
+            Expr::number(1.into()),
+            Expr::number(10.into()),
+        );
         assert_eq!(expr.to_string(), "x BETWEEN 1 AND 10");
     }
 
@@ -1031,7 +1031,7 @@ mod tests {
         assert_eq!(multi.to_string(), r#"("EUR", "USD", "GBP")"#);
 
         // Mixed types (integers)
-        let numeric = Expr::Set(vec![Expr::integer(2023), Expr::integer(2024)]);
+        let numeric = Expr::Set(vec![Expr::number(2023.into()), Expr::number(2024.into())]);
         assert_eq!(numeric.to_string(), "(2023, 2024)");
     }
 
@@ -1105,7 +1105,7 @@ mod tests {
             "a literal with no source style falls back to double quotes"
         );
         assert_eq!(Literal::Number(dec!(1.5)).to_string(), "1.5");
-        assert_eq!(Literal::Integer(42).to_string(), "42");
+        assert_eq!(Literal::Number(42.into()).to_string(), "42");
         assert_eq!(Literal::Boolean(false).to_string(), "false");
         assert_eq!(Literal::Null.to_string(), "NULL");
     }

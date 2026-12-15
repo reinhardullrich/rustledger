@@ -7,7 +7,7 @@
 //! 102.67 and reported a loss of 8 with an unknown holding period, and left
 //! the account as `4 X {102.67}`, the short gone.
 
-use rustledger_core::Decimal;
+use rustledger_core::Number;
 use rustledger_loader::{LoadOptions, load};
 use std::io::Write;
 
@@ -46,11 +46,11 @@ fn covering_a_short_beside_a_long_realizes_the_shorts_gain() {
     assert_eq!(gains.len(), 1, "one disposal: {gains:?}");
     let g = &gains[0];
     assert!(g.short_sale, "covering a short is a short-sale disposal");
-    assert_eq!(g.units, Decimal::from(1));
-    assert_eq!(g.cost_basis.number, Decimal::from(95), "paid 95 to cover");
+    assert_eq!(g.units, Number::from(1));
+    assert_eq!(g.cost_basis.number, Number::from(95), "paid 95 to cover");
     assert_eq!(
         g.proceeds.number,
-        Decimal::from(101),
+        Number::from(101),
         "received 101 opening the short"
     );
 }
@@ -95,8 +95,8 @@ fn a_sale_beside_a_short_realizes_the_long_pools_gain() {
     assert!(!g.short_sale);
     assert_eq!(
         g.cost_basis.number,
-        Decimal::from(204),
+        Number::from(204),
         "2 at the long pool's 102"
     );
-    assert_eq!(g.proceeds.number, Decimal::from(220));
+    assert_eq!(g.proceeds.number, Number::from(220));
 }

@@ -85,15 +85,12 @@ pub struct LedgerOptions {
     pub commodities: Vec<String>,
     pub booking_method: String,
     pub display_precision: HashMap<String, u32>,
+    /// Only explicit journal scales, excluding inferred presentation defaults.
+    pub declared_precision: HashMap<String, u32>,
+    /// Built-in plugin names for raw processing, absent for standard processing.
+    pub raw_plugins: Option<Vec<String>>,
     /// Whether to render commas in numbers.
     pub render_commas: bool,
-    /// Default tolerances per currency (e.g., {"USD": "0.005", "*": "0.01"}).
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    pub inferred_tolerance_default: HashMap<String, String>,
-    /// Tolerance multiplier (default 0.5).
-    pub inferred_tolerance_multiplier: String,
-    /// Whether to infer tolerance from cost.
-    pub infer_tolerance_from_cost: bool,
     /// Account for rounding errors.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_rounding: Option<String>,
@@ -138,10 +135,9 @@ impl Default for LedgerOptions {
             commodities: Vec::new(),
             booking_method: "STRICT".to_string(),
             display_precision: HashMap::new(),
+            declared_precision: HashMap::new(),
+            raw_plugins: None,
             render_commas: false,
-            inferred_tolerance_default: HashMap::new(),
-            inferred_tolerance_multiplier: "0.5".to_string(),
-            infer_tolerance_from_cost: false,
             account_rounding: None,
             // beancount's defaults: leaves under `name_equity` (#2408).
             account_previous_balances: "Opening-Balances".to_string(),

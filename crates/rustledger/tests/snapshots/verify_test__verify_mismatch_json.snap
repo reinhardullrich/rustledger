@@ -152,7 +152,6 @@ expression: "account_json(\"Liabilities:Card:Travel\", &[], 1)"
               "expected": "-1054.67",
               "actual": "-942.27",
               "difference": "112.40",
-              "tolerance": "0.010",
               "holds": false
             }
           ],

@@ -165,7 +165,7 @@ pub fn handle_code_lens(
                 // Consult the validator's cached verdict; never re-derive.
                 // See module rustdoc.
                 let title = balance_lens_title(
-                    bal.amount.number,
+                    bal.amount.number.clone(),
                     bal.amount.currency.as_ref(),
                     line,
                     verdict_diagnostics,
@@ -220,18 +220,8 @@ pub fn handle_code_lens(
 ///   new string, so the runtime match against the validator's
 ///   emitted code stays in sync without any manual update.
 ///
-/// Hardcoding `&["E2001", "E2002"]` would have given the
-/// opposite property: renaming would have compiled silently, and only
-/// renumbering at the validator side (without a corresponding lens
-/// update) would have produced runtime drift. The const-fn bridge
-/// trades the cheaper failure mode for the more expensive one.
-///
-/// The codes themselves:
-///
 /// - `E2001` ([`ErrorCode::BalanceAssertionFailed`]): asserted amount
 ///   != actual.
-/// - `E2002` ([`ErrorCode::BalanceToleranceExceeded`]): difference is
-///   beyond the explicit `~` tolerance.
 ///
 /// (`E2004`, two pads before one balance, was in this list until it was
 /// removed in 0.25.0: the superseded pad is an `E2003` on the pad.)
@@ -246,10 +236,7 @@ pub fn handle_code_lens(
 ///
 /// `E2003 PadWithoutBalance` anchors on the pad directive, not the
 /// balance directive, so it's not relevant to this list.
-const BALANCE_ERROR_CODES: &[&str] = &[
-    ErrorCode::BalanceAssertionFailed.code(),
-    ErrorCode::BalanceToleranceExceeded.code(),
-];
+const BALANCE_ERROR_CODES: &[&str] = &[ErrorCode::BalanceAssertionFailed.code()];
 
 /// Render the balance lens title for a balance directive on `line`.
 ///
@@ -275,7 +262,7 @@ const BALANCE_ERROR_CODES: &[&str] = &[
 /// - `Some(diags)` with no relevant diagnostic at `line`: the
 ///   validator says the assertion holds. Render `✓ Balance: X USD`.
 fn balance_lens_title(
-    amount: rustledger_core::Decimal,
+    amount: rustledger_core::Number,
     currency: &str,
     line: u32,
     cached_diagnostics: Option<&[Diagnostic]>,

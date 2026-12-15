@@ -91,7 +91,6 @@ expression: "account_json(\"Assets:Bank:Checking\", &[], 0)"
               "expected": "4000.00",
               "actual": "4000.00",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],
@@ -195,7 +194,6 @@ expression: "account_json(\"Assets:Bank:Checking\", &[], 0)"
               "expected": "7028.86",
               "actual": "7028.86",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],

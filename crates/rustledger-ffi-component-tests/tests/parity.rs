@@ -1519,16 +1519,13 @@ option \"operating_currency\" \"USD\"
             assert_eq!(got.currency, want.currency.as_str());
             assert_eq!(
                 got.budgeted,
-                want.budgeted.map(|d| d.to_string()),
+                want.budgeted.to_string(),
                 "budgeted for {} (children={children})",
                 got.account
             );
-            assert_eq!(got.actual, want.actual.map(|d| d.to_string()));
-            assert_eq!(got.remaining, want.remaining().map(|d| d.to_string()));
-            match (got.used, want.used_fraction()) {
-                (Some(a), Some(b)) => assert!((a - b).abs() < 1e-12, "{a} vs {b}"),
-                (a, b) => assert_eq!(a.is_none(), b.is_none(), "{a:?} vs {b:?}"),
-            }
+            assert_eq!(got.actual, want.actual.to_string());
+            assert_eq!(got.remaining, want.remaining().to_string());
+            assert_eq!(got.used, want.used_fraction().map(|n| n.to_string()));
         }
 
         // Totals carry the account TYPE, lowercased, not the ledger's root name,
@@ -1537,6 +1534,9 @@ option \"operating_currency\" \"USD\"
         // total leads); a host owns its own presentation, so the boundary hands
         // over the canonical sequence rather than the CLI's.
         assert_eq!(via.totals.len(), want.totals.len());
+        for (got, want) in via.totals.iter().zip(&want.totals) {
+            assert_eq!(got.used, want.used_fraction().map(|n| n.to_string()));
+        }
         let kinds: Vec<&str> = via.totals.iter().map(|t| t.kind.as_str()).collect();
         assert_eq!(kinds, vec!["income", "expenses"], "children={children}");
         // `kind` is a closed vocabulary; `root` carries the ledger's spelling.

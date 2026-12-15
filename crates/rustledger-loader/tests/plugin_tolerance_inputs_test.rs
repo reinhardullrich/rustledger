@@ -1,6 +1,4 @@
-//! Plugins get the ledger's tolerance options and booking's interpolation
-//! marks, and the marks are gone from the ledger once they have run
-//! (#2653). Each `sellgains` case was checked against beancount 3.2's
+//! Plugin checks are exact even when old input options are present.
 //! bean-check; the comment on each gives what it reports.
 
 use rustledger_core::Directive;
@@ -40,7 +38,7 @@ const OPEN: &str = "2024-01-01 open Assets:Cash\n2024-01-01 open Assets:Stock\n\
 /// written allows 0.1 and passes. Plugins saw no mark before #2653, so
 /// rledger passed both.
 #[test]
-fn sellgains_reads_the_interpolation_mark() {
+fn sellgains_checks_written_and_interpolated_amounts_equally() {
     let ledger = load_source(&format!(
         "plugin \"beancount.plugins.sellgains\"\n{OPEN}\
          2024-01-02 * \"buy\"\n  Assets:Stock  10 AAA {{10.0 USD}}\n  Assets:Cash  -100.0 USD\n\
@@ -51,18 +49,16 @@ fn sellgains_reads_the_interpolation_mark() {
     ));
     assert_eq!(
         messages(&ledger),
-        ["Invalid price vs. proceeds/gains: (39.99 USD) vs. (40.0 USD); difference: (-0.01 USD)"]
+        ["Invalid price vs. proceeds/gains: (39.99 USD) vs. (40.0 USD); difference: (-0.01 USD)";
+            2]
     );
     assert_eq!(ledger.errors[0].location.as_ref().map(|l| l.line), Some(8));
     // The marks went with the plugins.
     assert!(marked(&ledger).is_empty(), "{:?}", marked(&ledger));
 }
 
-/// beancount: a `tolerance_multiplier` of 5 lets proceeds 4 cents off pass
-/// and fails 11 cents off; plugins got the default 0.5 before #2653, which
-/// failed both.
 #[test]
-fn sellgains_reads_the_ledgers_tolerance_options() {
+fn sellgains_rejects_all_unexplained_differences() {
     let ledger = load_source(&format!(
         "option \"tolerance_multiplier\" \"5\"\nplugin \"beancount.plugins.sellgains\"\n{OPEN}\
          2024-01-02 * \"buy\"\n  Assets:Stock  10 AAA {{100 USD}}\n  Assets:Cash  -1000 USD\n\
@@ -73,14 +69,15 @@ fn sellgains_reads_the_ledgers_tolerance_options() {
     ));
     assert_eq!(
         messages(&ledger),
-        ["Invalid price vs. proceeds/gains: (300 USD) vs. (300.11 USD); difference: (-0.11 USD)"]
+        [
+            "Invalid price vs. proceeds/gains: (300 USD) vs. (300.04 USD); difference: (-0.04 USD)",
+            "Invalid price vs. proceeds/gains: (300 USD) vs. (300.11 USD); difference: (-0.11 USD)"
+        ]
     );
 }
 
-/// `Options::plugin_options` carries every tolerance option, the defaults
-/// sorted by currency, so a plugin sees the same input on every run.
 #[test]
-fn plugin_options_carry_the_tolerance_options() {
+fn plugins_only_receive_exact_comparison_settings() {
     let ledger = load_source(
         "option \"inferred_tolerance_default\" \"USD:0.003\"\n\
          option \"inferred_tolerance_default\" \"*:0.5\"\n\
@@ -89,24 +86,12 @@ fn plugin_options_carry_the_tolerance_options() {
          option \"infer_tolerance_from_cost\" \"TRUE\"\n",
     );
     let options = ledger.options.plugin_options();
+    let encoded = serde_json::to_value(options).unwrap();
     assert_eq!(
-        options.inferred_tolerance_default,
-        [
-            ("*".to_string(), "0.5".to_string()),
-            ("EUR".to_string(), "0.01".to_string()),
-            ("USD".to_string(), "0.003".to_string()),
-        ]
+        encoded,
+        serde_json::to_value(load_source("").options.plugin_options()).unwrap()
     );
-    assert_eq!(options.tolerance_multiplier, "0.6");
-    assert!(options.infer_tolerance_from_cost);
-
-    let defaults = load_source("").options.plugin_options();
-    assert_eq!(
-        defaults.inferred_tolerance_default,
-        [] as [(std::string::String, std::string::String); 0]
-    );
-    assert_eq!(defaults.tolerance_multiplier, "0.5");
-    assert!(!defaults.infer_tolerance_from_cost);
+    assert!(!encoded.to_string().contains("tolerance"));
 }
 
 /// A plugin that sets the mark itself loses it too: `split_expenses` marks

@@ -39,8 +39,8 @@ fn discrepancy() -> BalanceDiscrepancy {
     BalanceDiscrepancy {
         date: rustledger_core::naive_date(2024, 1, 5).expect("date"),
         account: "Assets:Bank".into(),
-        amount: rustledger_core::Amount::new(rust_decimal_macros::dec!(-989.00), "USD"),
-        asserted: rust_decimal_macros::dec!(999.00),
+        amount: rustledger_core::Amount::new(rustledger_core::dec!(-989.00), "USD"),
+        asserted: rustledger_core::dec!(999.00),
     }
 }
 
@@ -49,6 +49,7 @@ fn context(balance_discrepancies: BalanceDiscrepancies<'_>) -> LedgerContext<'_>
         account_types: rustledger_core::AccountTypes::default(),
         booking_method: rustledger_core::BookingMethod::Strict,
         summary_accounts: SummaryAccounts::default(),
+        journal: Default::default(),
         balance_discrepancies,
     }
 }
@@ -77,7 +78,7 @@ fn test_for_ledger_resolves_source_columns_like_bean_query() {
         rows[0],
         vec![
             Value::String("<string>".into()),
-            Value::Integer(4),
+            Value::Number(4.into()),
             Value::String("<string>:4:".into()),
         ]
     );
@@ -87,7 +88,7 @@ fn test_for_ledger_resolves_source_columns_like_bean_query() {
     );
     assert_eq!(
         rows[0],
-        vec![Value::Integer(4), Value::String("<string>".into())]
+        vec![Value::Number(4.into()), Value::String("<string>".into())]
     );
 }
 
@@ -206,7 +207,10 @@ fn test_for_ledger_locates_a_pad_transaction_like_bean_query() {
     );
     assert_eq!(
         rows,
-        vec![vec![Value::String("transaction".into()), Value::Integer(4)]]
+        vec![vec![
+            Value::String("transaction".into()),
+            Value::Number(4.into())
+        ]]
     );
 
     let rows = run(
@@ -217,12 +221,12 @@ fn test_for_ledger_locates_a_pad_transaction_like_bean_query() {
         rows,
         vec![
             vec![
-                Value::Integer(8),
+                Value::Number(8.into()),
                 Value::String("<string>:8:".into()),
                 Value::String("Assets:Bank".into()),
             ],
             vec![
-                Value::Integer(8),
+                Value::Number(8.into()),
                 Value::String("<string>:8:".into()),
                 Value::String("Equity:Opening".into()),
             ],

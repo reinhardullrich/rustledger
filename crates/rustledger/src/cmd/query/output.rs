@@ -35,6 +35,7 @@ pub(super) fn session_executor<'a>(
             account_types: settings.account_types.clone(),
             booking_method: settings.booking_method,
             summary_accounts: settings.summary_accounts.clone(),
+            journal: settings.journal.clone(),
             balance_discrepancies: BalanceDiscrepancies::Known(
                 settings.balance_discrepancies.clone(),
             ),
@@ -113,7 +114,7 @@ fn write_csv<W: Write>(
     // each cell's own `String` and joining them, without the per-cell and
     // per-row allocations. A running `balance` renders every lot held on
     // every row, so this is the query's output loop.
-    let mut renderer = CellRenderer::new(ctx, numberify);
+    let mut renderer = CellRenderer::for_mode(ctx, numberify, CellMode::Csv);
     let mut cell = String::new();
     let mut line = String::new();
     for row in &result.rows {
@@ -247,21 +248,12 @@ impl serde::Serialize for JsonInventoryPositions<'_> {
     }
 }
 
-/// One position as `{"cost": .., "units": ..}`: the units as an amount, and
-/// the cost as an amount (its per-unit number and currency) or `null` for a
-/// position held without one. The keys are sorted, as the `serde_json::Map`
-/// this replaced kept them.
-///
-/// The cost carries what text and CSV print of it, `{ 100.00 USD}`, and not
-/// its acquisition date or label, which bean-query does not print either.
-/// Two lots differing only in date or label are separate positions, as they
-/// are separate entries in the text output.
-///
+/// A costed position includes the acquisition date and label when known.
 /// `number` units of `lot`'s currency at `lot`'s cost: a position cell passes
 /// its own units number, an inventory its netted one
 /// ([`rustledger_query::OutputPosition`]), so neither clones the lot.
 struct JsonPosition<'a> {
-    number: &'a rust_decimal::Decimal,
+    number: &'a rustledger_core::Number,
     lot: &'a rustledger_core::Position,
 }
 
@@ -269,14 +261,7 @@ impl serde::Serialize for JsonPosition<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry(
-            "cost",
-            &self
-                .lot
-                .cost
-                .as_ref()
-                .map(|c| JsonAmount(&c.number, c.currency.as_str())),
-        )?;
+        map.serialize_entry("cost", &self.lot.cost.as_ref().map(JsonCost))?;
         map.serialize_entry(
             "units",
             &JsonAmount(self.number, self.lot.units.currency.as_str()),
@@ -285,32 +270,52 @@ impl serde::Serialize for JsonPosition<'_> {
     }
 }
 
+/// Preserve lot identity in both individual positions and inventories.
+struct JsonCost<'a>(&'a rustledger_core::Cost);
+
+impl serde::Serialize for JsonCost<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let cost = self.0;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("currency", cost.currency.as_str())?;
+        if let Some(date) = cost.date {
+            map.serialize_entry("date", &date.to_string())?;
+        }
+        if let Some(label) = &cost.label {
+            map.serialize_entry("label", label)?;
+        }
+        map.serialize_entry("number", &NumberText(cost.number.clone()))?;
+        map.end()
+    }
+}
+
 /// One amount as `{"currency": .., "number": ..}`, the number as its
-/// `Display` string ([`DecimalStr`]).
-struct JsonAmount<'a>(&'a rust_decimal::Decimal, &'a str);
+/// `Display` string ([`NumberText`]).
+struct JsonAmount<'a>(&'a rustledger_core::Number, &'a str);
 
 impl serde::Serialize for JsonAmount<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(2))?;
         map.serialize_entry("currency", self.1)?;
-        map.serialize_entry("number", &DecimalStr(*self.0))?;
+        map.serialize_entry("number", &NumberText(self.0.clone()))?;
         map.end()
     }
 }
 
-/// A `Decimal` as a JSON string of exactly its `Display` form.
+/// A `Number` as a JSON string of exactly its `Display` form.
 ///
 /// Written by `push_decimal`, the digit writer behind the display-precision
 /// formatter (#3259), which a proptest pins to `Display` bit for bit; through
 /// `Display` and `core::fmt` it was a sixth of a lot-heavy running balance's
 /// JSON. Every lot of every row writes two of these.
-struct DecimalStr(rust_decimal::Decimal);
+struct NumberText(rustledger_core::Number);
 
-impl serde::Serialize for DecimalStr {
+impl serde::Serialize for NumberText {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut digits = String::with_capacity(32);
-        rustledger_core::push_decimal(self.0, &mut digits);
+        rustledger_core::push_decimal(self.0.clone(), &mut digits);
         serializer.serialize_str(&digits)
     }
 }
@@ -320,7 +325,7 @@ fn write_beancount<W: Write>(
     writer: &mut W,
     ctx: &DisplayContext,
 ) -> Result<()> {
-    let mut renderer = CellRenderer::new(ctx, false);
+    let mut renderer = CellRenderer::for_mode(ctx, false, CellMode::Ledger);
     let mut line = String::new();
     for row in &result.rows {
         for value in row {
@@ -342,6 +347,13 @@ fn format_value(value: &Value, numberify: bool, ctx: &DisplayContext) -> String 
     out
 }
 
+#[derive(Clone, Copy)]
+enum CellMode {
+    Text,
+    Csv,
+    Ledger,
+}
+
 /// Renders query cells for text, CSV and beancount output.
 ///
 /// The writers render every cell of a result through one renderer per
@@ -353,16 +365,59 @@ fn format_value(value: &Value, numberify: bool, ctx: &DisplayContext) -> String 
 pub(super) struct CellRenderer<'c, 'k> {
     ctx: &'c DisplayContext,
     numberify: bool,
+    mode: CellMode,
     formats: NumberFormats<'c, 'k>,
 }
 
 impl<'c, 'k> CellRenderer<'c, 'k> {
     /// A renderer for cells shown in `ctx`.
     pub(super) fn new(ctx: &'c DisplayContext, numberify: bool) -> Self {
+        Self::for_mode(ctx, numberify, CellMode::Text)
+    }
+
+    fn for_mode(ctx: &'c DisplayContext, numberify: bool, mode: CellMode) -> Self {
         Self {
             ctx,
             numberify,
+            mode,
             formats: NumberFormats::new(ctx),
+        }
+    }
+
+    fn push_scalar(&self, n: &rustledger_core::Number, out: &mut String) {
+        match self.mode {
+            CellMode::Ledger => rustledger_core::push_decimal(n.clone(), out),
+            CellMode::Text if !self.numberify => out.push_str(&self.ctx.format_default(n.clone())),
+            CellMode::Csv | CellMode::Text => {
+                // A scalar has no currency. Keep finite digits and give a
+                // recurring result the standard decimal fallback.
+                rustledger_core::push_decimal(
+                    rustledger_core::display_context::display_scalar(n.clone()),
+                    out,
+                );
+            }
+        }
+    }
+
+    fn push_units(
+        &mut self,
+        number: rustledger_core::Number,
+        currency: &'k str,
+        inventory: bool,
+        out: &mut String,
+    ) {
+        if matches!(self.mode, CellMode::Ledger) {
+            if !self.numberify && self.ctx.render_commas_for(currency) {
+                out.push_str(&self.ctx.format(number, currency));
+            } else {
+                out.push_str(&number.to_string());
+            }
+        } else if inventory && matches!(self.mode, CellMode::Text) {
+            self.formats
+                .inventory_format(number.clone(), currency)
+                .push_to(number, out);
+        } else {
+            self.formats.push(number, currency, out);
         }
     }
 
@@ -385,8 +440,13 @@ impl<'c, 'k> CellRenderer<'c, 'k> {
     }
 
     /// `number currency`, as `ctx.format_amount(number, currency)` shows it.
-    fn push_amount(&mut self, number: rust_decimal::Decimal, currency: &'k str, out: &mut String) {
-        self.formats.push(number, currency, out);
+    fn push_amount(
+        &mut self,
+        number: rustledger_core::Number,
+        currency: &'k str,
+        out: &mut String,
+    ) {
+        self.push_units(number, currency, false, out);
         out.push(' ');
         out.push_str(currency);
     }
@@ -395,23 +455,25 @@ impl<'c, 'k> CellRenderer<'c, 'k> {
     /// `units { cost}` (or the units alone when it has no cost).
     fn push_position(
         &mut self,
-        number: rust_decimal::Decimal,
+        number: rustledger_core::Number,
         pos: &'k rustledger_core::Position,
+        inventory: bool,
         out: &mut String,
     ) {
         let currency = pos.units.currency.as_str();
+        self.push_units(number, currency, inventory, out);
         if self.numberify {
-            self.formats.push(number, currency, out);
             return;
         }
-        self.push_amount(number, currency, out);
+        out.push(' ');
+        out.push_str(currency);
         if let Some(ref cost) = pos.cost {
             // `{ N CCY}` — leading space inside `{` matches
             // Beancount Position.__str__. Pre-fix this emitted
             // `{N CCY}` and accounted for ~137 of 510 BQL
             // compat (file × query) mismatches.
             out.push_str(" { ");
-            self.push_amount(cost.number, cost.currency.as_str(), out);
+            self.push_amount(cost.number.clone(), cost.currency.as_str(), out);
             out.push('}');
         }
     }
@@ -422,17 +484,7 @@ impl<'c, 'k> CellRenderer<'c, 'k> {
         use std::fmt::Write as _;
         match value {
             Value::String(s) => out.push_str(s),
-            // Naked Decimals have no associated currency, so we route through
-            // `DisplayContext::format_default` to match bean-query's rendering
-            // of unspecified-currency aggregate columns. Previously this called
-            // `n.normalize().to_string()`, which stripped trailing zeros and
-            // diverged from bean-query for cases like `SUM(0.00)` returning "0"
-            // instead of "0.00". See issue #954.
-            Value::Number(n) => out.push_str(&self.ctx.format_default(*n)),
-            // Writing to a `String` cannot fail.
-            Value::Integer(i) => {
-                let _ = write!(out, "{i}");
-            }
+            Value::Number(n) => self.push_scalar(n, out),
             Value::Date(d) => {
                 let _ = write!(out, "{d}");
             }
@@ -440,12 +492,12 @@ impl<'c, 'k> CellRenderer<'c, 'k> {
             Value::Amount(a) => {
                 let currency = a.currency.as_str();
                 if self.numberify {
-                    self.formats.push(a.number, currency, out);
+                    self.push_units(a.number.clone(), currency, false, out);
                 } else {
-                    self.push_amount(a.number, currency, out);
+                    self.push_amount(a.number.clone(), currency, out);
                 }
             }
-            Value::Position(p) => self.push_position(p.units.number, p, out),
+            Value::Position(p) => self.push_position(p.units.number.clone(), p, false, out),
             Value::Inventory(inv) => {
                 // No zero-filter here: `output_positions` already
                 // applied it, so this list IS the printed set.
@@ -456,7 +508,7 @@ impl<'c, 'k> CellRenderer<'c, 'k> {
                     if i > 0 {
                         out.push_str("   ");
                     }
-                    self.push_position(pos.number, pos.lot, out);
+                    self.push_position(pos.number, pos.lot, true, out);
                 }
             }
             Value::StringSet(set) => {
@@ -482,7 +534,16 @@ impl<'c, 'k> CellRenderer<'c, 'k> {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    let _ = write!(out, "{k}: {v}");
+                    let _ = write!(out, "{k}: ");
+                    match v {
+                        rustledger_core::MetaValue::Number(n) => self.push_scalar(n, out),
+                        rustledger_core::MetaValue::Amount(a) => {
+                            self.push_amount(a.number.clone(), a.currency.as_str(), out)
+                        }
+                        other => {
+                            let _ = write!(out, "{other}");
+                        }
+                    }
                 }
             }
             Value::Interval(interval) => {
@@ -513,14 +574,6 @@ impl<'c, 'k> CellRenderer<'c, 'k> {
     }
 }
 
-/// Convert a metadata value to its canonical JSON form (decimals as strings to
-/// preserve precision). Thin wrapper over the single source
-/// [`rustledger_core::meta_value_to_json`]; without it the JSON output leaked
-/// the Rust Debug form (e.g. `"String(\"good\")"`).
-fn meta_value_to_json(v: &rustledger_core::MetaValue) -> serde_json::Value {
-    rustledger_core::meta_value_to_json(v)
-}
-
 /// `value` as a `serde_json::Value`.
 ///
 /// Only for the serializers of this module, whose maps have string keys and
@@ -533,7 +586,6 @@ fn value_to_json(value: &Value) -> serde_json::Value {
     match value {
         Value::String(s) => serde_json::Value::String(s.clone()),
         Value::Number(n) => serde_json::json!(n.to_string()),
-        Value::Integer(i) => serde_json::json!(i),
         Value::Date(d) => serde_json::Value::String(d.to_string()),
         Value::Boolean(b) => serde_json::Value::Bool(*b),
         // An amount, a position and an inventory are each defined once, by the
@@ -553,7 +605,7 @@ fn value_to_json(value: &Value) -> serde_json::Value {
         Value::Metadata(meta) => {
             let obj: serde_json::Map<String, serde_json::Value> = meta
                 .iter()
-                .map(|(k, v)| (k.to_string(), meta_value_to_json(v)))
+                .map(|(k, v)| (k.to_string(), rustledger_core::meta_value_to_json(v)))
                 .collect();
             serde_json::Value::Object(obj)
         }
@@ -570,7 +622,12 @@ fn value_to_json(value: &Value) -> serde_json::Value {
         Value::Object(obj) => {
             let mut map = serde_json::Map::new();
             for (k, v) in obj.as_ref() {
-                map.insert(k.clone(), value_to_json(v));
+                // System tables expose metadata as generic objects.
+                let cell = match v {
+                    Value::Number(n) => serde_json::json!({"number": n.to_string()}),
+                    _ => value_to_json(v),
+                };
+                map.insert(k.clone(), cell);
             }
             serde_json::Value::Object(map)
         }
@@ -582,7 +639,7 @@ fn value_to_json(value: &Value) -> serde_json::Value {
 mod tests {
     use super::super::text::write_text;
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{Amount, Cost, Inventory, Position};
 
     /// The precision histogram must describe the numbers that are PRINTED.
@@ -605,10 +662,10 @@ mod tests {
             units: Amount::new(n, "COOL_FUND_USD"),
             cost: Some(cost.clone()),
         };
-        let inv_of = |lots: &[rust_decimal::Decimal]| {
+        let inv_of = |lots: &[rustledger_core::Number]| {
             let mut inv = Inventory::new();
             for n in lots {
-                inv.add(lot(*n)).expect("add");
+                inv.add(lot(n.clone()));
             }
             inv
         };
@@ -694,13 +751,11 @@ mod tests {
         inv.add(Position::with_cost(
             Amount::new(dec!(8.373), "RGAGX"),
             Cost::new(dec!(128.99), "USD"),
-        ))
-        .expect("fixture fits in Decimal");
+        ));
         inv.add(Position::with_cost(
             Amount::new(dec!(8.199), "RGAGX"),
             Cost::new(dec!(131.73), "USD"),
-        ))
-        .expect("fixture fits in Decimal");
+        ));
         let value = Value::Inventory(std::sync::Arc::new(inv));
         let ctx = DisplayContext::new();
         let rendered = format_value(&value, false, &ctx);
@@ -772,8 +827,7 @@ mod tests {
 
         // Sub-cent residual: -0.0003183 USD is "zero at USD precision".
         let mut inv = Inventory::new();
-        inv.add(Position::simple(Amount::new(dec!(-0.0003183), "USD")))
-            .expect("fixture fits in Decimal");
+        inv.add(Position::simple(Amount::new(dec!(-0.0003183), "USD")));
 
         let rendered = format_value(&Value::Inventory(std::sync::Arc::new(inv)), false, &ctx);
         assert_eq!(
@@ -815,8 +869,7 @@ mod tests {
         ctx.update(dec!(2.00), "USD");
 
         let mut inv = Inventory::new();
-        inv.add(Position::simple(Amount::new(dec!(-0.01), "USD")))
-            .expect("fixture fits in Decimal");
+        inv.add(Position::simple(Amount::new(dec!(-0.01), "USD")));
 
         let rendered = format_value(&Value::Inventory(std::sync::Arc::new(inv)), false, &ctx);
         assert!(
@@ -825,14 +878,9 @@ mod tests {
         );
     }
 
-    /// Pins post-#1113 fix: all three amount-typed values (`Value::Amount`,
-    /// `Value::Position`, `Value::Inventory`) must quantize to the
-    /// currency's tracked dp under `--numberify`, not preserve raw
-    /// arithmetic scale. Was a Copilot-review catch on #1113 — the
-    /// `Value::Amount` arm had been left on `format` while the other two
-    /// were moved to `format_amount_number`.
+    /// Numberify hides only the currency label.
     #[test]
-    fn test_numberify_quantizes_all_amount_kinds_consistently() {
+    fn test_numberify_respects_amount_precision() {
         let mut ctx = DisplayContext::new();
         // USD tracked at 2dp.
         ctx.update(dec!(100.00), "USD");
@@ -841,11 +889,13 @@ mod tests {
         let over_scale = dec!(-1202.00896);
 
         // Each of Amount, Position, Inventory wraps the same scale-5 value.
-        let amount_val = Value::Amount(Amount::new(over_scale, "USD"));
-        let pos_val = Value::Position(Box::new(Position::simple(Amount::new(over_scale, "USD"))));
+        let amount_val = Value::Amount(Amount::new(over_scale.clone(), "USD"));
+        let pos_val = Value::Position(Box::new(Position::simple(Amount::new(
+            over_scale.clone(),
+            "USD",
+        ))));
         let mut inv = Inventory::new();
-        inv.add(Position::simple(Amount::new(over_scale, "USD")))
-            .expect("fixture fits in Decimal");
+        inv.add(Position::simple(Amount::new(over_scale, "USD")));
         let inv_val = Value::Inventory(std::sync::Arc::new(inv));
 
         assert_eq!(format_value(&amount_val, true, &ctx), "-1202.01");
@@ -991,7 +1041,7 @@ mod tests {
         ] {
             let n = columns.len();
             let mut result = QueryResult::new(columns.clone());
-            result.add_row(vec![Value::Integer(1), Value::Integer(2)]);
+            result.add_row(vec![Value::Number(1.into()), Value::Number(2.into())]);
 
             let mut buf: Vec<u8> = Vec::new();
             write_json(&result, &mut buf).expect("json ok");
@@ -1038,8 +1088,7 @@ mod tests {
         ctx.update(dec!(2.00), "USD");
 
         let mut inv = Inventory::new();
-        inv.add(Position::simple(Amount::new(dec!(-0.0003183), "USD")))
-            .expect("fixture fits in Decimal");
+        inv.add(Position::simple(Amount::new(dec!(-0.0003183), "USD")));
 
         let mut result = QueryResult::new(vec!["account".into(), "sum".into()]);
         result.add_row(vec![
@@ -1056,18 +1105,12 @@ mod tests {
             .find(|l| l.contains("Capital-Gains"))
             .unwrap_or_else(|| panic!("expected data row; raw output:\n{csv}"));
 
-        // The position cell holds the residual, rendered at USD precision.
-        // bean-query does NOT blank it: the inventory holds the position, so
-        // it is shown as `0.00 USD`.
+        // CSV retains the position, displayed at the currency precision.
         let value_cell = data_row
             .split_once(',')
             .map(|(_, rest)| rest)
             .unwrap_or_default();
-        assert!(
-            value_cell.contains("0.00 USD"),
-            "a sub-precision USD position must render at USD precision in the \
-             CSV value cell; got cell {value_cell:?} in row {data_row:?}"
-        );
+        assert_eq!(value_cell, "-0.00 USD");
     }
 
     #[test]
@@ -1079,8 +1122,7 @@ mod tests {
         ctx.update(dec!(2.00), "USD");
 
         let mut inv = Inventory::new();
-        inv.add(Position::simple(Amount::new(dec!(-0.0003183), "USD")))
-            .expect("fixture fits in Decimal");
+        inv.add(Position::simple(Amount::new(dec!(-0.0003183), "USD")));
 
         let mut result = QueryResult::new(vec!["sum".into()]);
         result.add_row(vec![Value::Inventory(std::sync::Arc::new(inv))]);
@@ -1089,11 +1131,7 @@ mod tests {
         write_beancount(&result, &mut buf, &ctx).expect("beancount ok");
         let out = String::from_utf8(buf).expect("utf8");
 
-        assert!(
-            out.contains("0.00 USD"),
-            "a sub-precision USD position must render at USD precision in \
-             beancount output; got {out:?}"
-        );
+        assert_eq!(out.trim(), "-0.0003183 USD");
     }
 
     // ─── Issue #988 ──────────────────────────────────────────────────────
@@ -1102,7 +1140,7 @@ mod tests {
     // SUM cell receives the GROUP BY currency from the row sidecar and
     // quantizes via DisplayContext. Concretely, the bug shows up when
     // inputs have varying scales (e.g. one `0.000` mixed with several
-    // `0.00`s): `rust_decimal::Decimal::add` returns max-scale, so the sum
+    // `0.00`s): `rustledger_core::Number::add` returns max-scale, so the sum
     // keeps the wider `0.000` form even though USD's tracked precision is
     // 2dp. After the fix, the per-currency hint pulls the SUM through
     // `DisplayContext::format(_, "USD")`, rounding back to 2dp.
@@ -1162,7 +1200,7 @@ mod tests {
     fn test_json_aggregate_output_preserves_unquantized_decimal() {
         use rustledger_query::QueryResult;
 
-        // `write_json` takes no DisplayContext — it serializes raw Decimal
+        // `write_json` takes no DisplayContext — it serializes raw Number
         // values via `to_string()`, so per-currency precision can't bleed
         // into the JSON path even by accident.
 
@@ -1317,7 +1355,7 @@ mod tests {
         // accumulation: `rust_decimal`'s addition discards a zero operand's
         // scale, so the running total collapsed to 2dp and the #988 hint
         // padded it back to USD's 2dp. That agreed with neither bean-query
-        // nor the arithmetic. See `rustledger_core::add_python_scale`.
+        // nor the arithmetic.
         assert_eq!(
             sum_cell, "0.000",
             "SUM cell should carry the widest addend's scale; row was {data_row:?}, raw output:\n{text}"
@@ -1412,7 +1450,7 @@ mod tests {
     /// source; once the arithmetic was right they only padded output that
     /// already matched.
     ///
-    /// bean-query 3.2.3 does not quantize a Decimal column at all — its
+    /// bean-query 3.2.3 does not quantize a Number column at all — its
     /// `DecimalRenderer` pads for decimal-point ALIGNMENT and nothing else.
     /// Measured on ledgers whose USD precision is 2dp:
     ///
@@ -1709,13 +1747,13 @@ mod tests {
         use rustledger_query::QueryResult;
         let mut ctx = DisplayContext::new();
         ctx.set_render_commas(true);
-        ctx.update(rust_decimal_macros::dec!(1234567.89), "USD");
+        ctx.update(rustledger_core::dec!(1234567.89), "USD");
 
         let mut result = QueryResult::new(vec!["num".into(), "pos".into()]);
         result.add_row(vec![
-            Value::Number(rust_decimal_macros::dec!(1234567.89)),
+            Value::Number(rustledger_core::dec!(1234567.89)),
             Value::Position(Box::new(Position::simple(Amount::new(
-                rust_decimal_macros::dec!(1234567.89),
+                rustledger_core::dec!(1234567.89),
                 "USD",
             )))),
         ]);
@@ -1752,13 +1790,13 @@ mod tests {
 
         let mut ledger_ctx = DisplayContext::new();
         ledger_ctx.set_render_commas(true);
-        ledger_ctx.update(rust_decimal_macros::dec!(1234567.89), "USD");
+        ledger_ctx.update(rustledger_core::dec!(1234567.89), "USD");
         let ctx = ledger_ctx.for_surface(surface);
 
         let mut result = QueryResult::new(vec!["pos".into()]);
         result.add_row(vec![Value::Position(Box::new(
             rustledger_core::Position::simple(rustledger_core::Amount::new(
-                rust_decimal_macros::dec!(1234567.89),
+                rustledger_core::dec!(1234567.89),
                 "USD",
             )),
         ))]);
@@ -1775,7 +1813,7 @@ mod tests {
         let mut opted_out = DisplayContext::new();
         opted_out.set_render_commas(true);
         opted_out.set_render_commas_for("USD", false);
-        opted_out.update(rust_decimal_macros::dec!(1234567.89), "USD");
+        opted_out.update(rustledger_core::dec!(1234567.89), "USD");
         let ctx = opted_out.for_surface(surface);
         let mut out = Vec::new();
         write_beancount(&result, &mut out, &ctx).expect("write");
@@ -1801,14 +1839,14 @@ mod tests {
         let mut ctx = DisplayContext::new();
         ctx.set_render_commas(true);
         ctx.set_render_commas_for("USD", false);
-        ctx.update(rust_decimal_macros::dec!(1234567.89), "USD");
-        ctx.update(rust_decimal_macros::dec!(1234567.89), "IQD");
+        ctx.update(rustledger_core::dec!(1234567.89), "USD");
+        ctx.update(rustledger_core::dec!(1234567.89), "IQD");
 
         let mut result = QueryResult::new(vec!["amt".into(), "pos".into()]);
         result.add_row(vec![
-            Value::Amount(Amount::new(rust_decimal_macros::dec!(1234567.89), "USD")),
+            Value::Amount(Amount::new(rustledger_core::dec!(1234567.89), "USD")),
             Value::Position(Box::new(Position::simple(Amount::new(
-                rust_decimal_macros::dec!(1234567.89),
+                rustledger_core::dec!(1234567.89),
                 "IQD",
             )))),
         ]);
@@ -1839,10 +1877,10 @@ mod tests {
         use rustledger_query::QueryResult;
         let mut ledger_ctx = DisplayContext::new();
         ledger_ctx.set_render_commas(true);
-        ledger_ctx.update(rust_decimal_macros::dec!(1234567.89), "USD");
+        ledger_ctx.update(rustledger_core::dec!(1234567.89), "USD");
 
         let mut result = QueryResult::new(vec!["sum".into()]);
-        result.add_row(vec![Value::Number(rust_decimal_macros::dec!(1234567.89))]);
+        result.add_row(vec![Value::Number(rustledger_core::dec!(1234567.89))]);
 
         // Beancount is deliberately absent: it is ledger text, whose reader
         // has a grammar for separators, and it groups (#1896). See

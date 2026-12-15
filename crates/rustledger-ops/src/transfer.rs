@@ -16,8 +16,8 @@
 //! Pairs that already share a `^link:` tag are skipped — re-running the
 //! detector against an already-linked ledger is a no-op (idempotent).
 
-use rust_decimal::Decimal;
-use rustledger_core::{Directive, IncompleteAmount, Link, NaiveDate};
+use rustledger_core::Number;
+use rustledger_core::{Directive, IncompleteAmount, NaiveDate};
 use std::collections::{BTreeMap, HashSet};
 
 /// A core [`Directive`] paired with its source location — the input to transfer
@@ -43,15 +43,12 @@ pub struct LocatedDirective<'a> {
 pub struct TransferConfig {
     /// Maximum number of days between matched transactions (default: 3).
     pub date_window_days: i64,
-    /// Amount tolerance for matching (default: exact).
-    pub amount_tolerance: Decimal,
 }
 
 impl Default for TransferConfig {
     fn default() -> Self {
         Self {
             date_window_days: 3,
-            amount_tolerance: Decimal::ZERO,
         }
     }
 }
@@ -80,7 +77,7 @@ pub struct TransferMatch {
     /// Source line number of the credit side (if available).
     pub to_lineno: Option<u32>,
     /// The matched amount (absolute value).
-    pub amount: Decimal,
+    pub amount: Number,
     /// The matched currency.
     pub currency: String,
     /// Confidence score (0.0 to 1.0).
@@ -106,6 +103,32 @@ pub fn find_transfers(
     // Track all matched directives globally so a directive in one group
     // cannot be matched by multiple other groups.
     let mut globally_matched: HashSet<(usize, usize)> = HashSet::new();
+
+    // A transfer link can refer to a file outside this import. For other
+    // links reserve only actual pairs, before account order can steal a leg.
+    let mut linked: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
+    for (group, (_, directives)) in groups.iter().enumerate() {
+        for (row, located) in directives.iter().enumerate() {
+            let Directive::Transaction(txn) = located.directive else {
+                continue;
+            };
+            for link in txn.links() {
+                let key = link.as_str();
+                if key.starts_with("xfer-") || key.starts_with(crate::feed::TRANSFER_LINK_PREFIX) {
+                    globally_matched.insert((group, row));
+                    continue;
+                }
+                let previous = linked.entry(key).or_default();
+                for &(g, i) in previous.iter() {
+                    if g != group && is_pair(groups[g].1[i].directive, located.directive, config) {
+                        globally_matched.insert((g, i));
+                        globally_matched.insert((group, row));
+                    }
+                }
+                previous.push((group, row));
+            }
+        }
+    }
 
     let group_accounts: Vec<&str> = groups.iter().map(|(a, _)| a.as_str()).collect();
 
@@ -194,39 +217,13 @@ fn find_matches_between(
                 continue;
             }
 
-            let Some((amount2, currency2, date2)) = first_posting_amount_currency(d2.directive)
-            else {
+            if !is_pair(d1.directive, d2.directive, config) {
+                continue;
+            }
+            let Directive::Transaction(txn) = d2.directive else {
                 continue;
             };
-
-            // Must be same currency
-            if currency1 != currency2 {
-                continue;
-            }
-
-            if amount1.is_zero()
-                || amount2.is_zero()
-                || amount1.is_sign_negative() == amount2.is_sign_negative()
-                || rustledger_core::checked_add_exact(amount1, amount2)
-                    .is_none_or(|sum| sum.abs() > config.amount_tolerance)
-            {
-                continue;
-            }
-
-            // Must be within date window
-            if !within_date_window(date1, date2, config.date_window_days) {
-                continue;
-            }
-
-            // Idempotency: skip if both txns already share a link. Mark both
-            // as "used" so they can't pair with a third party and produce a
-            // redundant match.
-            if shares_link(d1.directive, d2.directive) {
-                globally_matched.insert((g1, i));
-                globally_matched.insert((g2, j));
-                break;
-            }
-
+            let date2 = txn.date;
             let same_date = date1 == date2;
 
             // Compute confidence.
@@ -291,14 +288,14 @@ fn find_matches_between(
 /// with an empty currency (the wire serialized currency to `""`); a
 /// `CurrencyOnly` first posting is skipped (its wire number was `""`, which
 /// failed to parse).
-fn first_posting_amount_currency(d: &Directive) -> Option<(Decimal, &str, NaiveDate)> {
+fn first_posting_amount_currency(d: &Directive) -> Option<(Number, &str, NaiveDate)> {
     let Directive::Transaction(txn) = d else {
         return None;
     };
     let posting = txn.postings.first()?;
     let (number, currency) = match posting.units.as_ref()? {
-        IncompleteAmount::Complete(amount) => (amount.number, amount.currency.as_str()),
-        IncompleteAmount::NumberOnly(number) => (*number, ""),
+        IncompleteAmount::Complete(amount) => (amount.number.clone(), amount.currency.as_str()),
+        IncompleteAmount::NumberOnly(number) => (number.clone(), ""),
         IncompleteAmount::CurrencyOnly(_) => return None,
     };
     Some((number, currency, txn.date))
@@ -314,18 +311,19 @@ fn first_posting_account(d: &Directive) -> Option<&str> {
     None
 }
 
-/// True if both transactions share at least one `^link:` tag.
-///
-/// Links are interned without the `^` sigil, so we compare them directly.
-fn shares_link(a: &Directive, b: &Directive) -> bool {
-    let (Directive::Transaction(txn_a), Directive::Transaction(txn_b)) = (a, b) else {
+fn is_pair(a: &Directive, b: &Directive, config: &TransferConfig) -> bool {
+    let (Some((x, cx, dx)), Some((y, cy, dy))) = (
+        first_posting_amount_currency(a),
+        first_posting_amount_currency(b),
+    ) else {
         return false;
     };
-    if txn_a.links().is_empty() || txn_b.links().is_empty() {
-        return false;
-    }
-    let set: HashSet<&str> = txn_a.links().iter().map(Link::as_str).collect();
-    txn_b.links().iter().any(|l| set.contains(l.as_str()))
+    cx == cy
+        && !x.is_zero()
+        && !y.is_zero()
+        && x.is_sign_negative() != y.is_sign_negative()
+        && x == -y
+        && within_date_window(dx, dy, config.date_window_days)
 }
 
 /// Check whether two dates are within a given window (in days).
@@ -387,7 +385,7 @@ mod tests {
         let mut txn = Transaction::new(date.parse::<NaiveDate>().unwrap(), narration)
             .with_synthesized_posting(Posting::new(
                 account,
-                Amount::new(amount.parse::<Decimal>().unwrap(), currency),
+                Amount::new(amount.parse::<Number>().unwrap(), currency),
             ));
         for link in links {
             txn = txn.with_link(link);
@@ -447,7 +445,7 @@ mod tests {
         ];
         let matches = find_in_groups(&groups, &TransferConfig::default());
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].amount, Decimal::new(50000, 2));
+        assert_eq!(matches[0].amount, Number::new(50000, 2));
         assert!(matches[0].confidence > 0.8); // Strong keyword + exact date
     }
 
@@ -801,6 +799,38 @@ mod tests {
             matches.is_empty(),
             "already-linked pair must not be re-detected; got {matches:?}"
         );
+    }
+
+    #[test]
+    fn existing_transfer_wins_before_account_order_and_partial_imports() {
+        for link in [
+            "xfer-20240115-123456",
+            "transfer-123456789012",
+            "manual-pair",
+        ] {
+            let from = make_txn_with(
+                "2024-01-15",
+                "Transfer",
+                "-40",
+                "EUR",
+                "Assets:A",
+                vec![link],
+            );
+            let to = make_txn_with(
+                "2024-01-15",
+                "Transfer",
+                "40",
+                "EUR",
+                "Assets:B",
+                vec![link],
+            );
+            let other = make_txn_with("2024-01-15", "Transfer", "40", "EUR", "Assets:Aa", vec![]);
+            let entries = [from, other, to];
+            assert!(find_in_ledger(&entries, &TransferConfig::default()).is_empty());
+            if link != "manual-pair" {
+                assert!(find_in_ledger(&entries[..2], &TransferConfig::default()).is_empty());
+            }
+        }
     }
 
     #[test]

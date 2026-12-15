@@ -18,36 +18,22 @@
 //!
 //! [issue #992]: https://github.com/rustledger/rustledger/issues/992
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 
 /// The per-unit price of a total price `total` paid for `units` (`@@` → `@`).
 ///
-/// `total / |units|`, divided as beancount's parser divides it
-/// ([`crate::py_div`], #2652): `10 @@` over 4 units is `2.5`, over 3 is
-/// `3.333333333333333333333333333`. The one rule behind every `@@` → `@`
-/// conversion: [`extract_per_unit_price`], the booking crate's
-/// `normalize_prices`, and booking's split of a multi-lot reduction, where
-/// each split posting carries the per-unit price of the WHOLE sale (#2569).
-/// They divide the same total by the same units, or one sale shows two
-/// prices.
-///
-/// `None` when the units are zero, when the quotient leaves `Decimal`'s range
-/// (where a bare `/` panics, #2340), and when a nonzero total divides to zero:
-/// a quotient below half of `Decimal`'s `1e-28` floor has no `Decimal` but
-/// zero, and a price of zero for money actually paid is a fabricated number,
-/// not a rounding (`py_div` refuses it). Each caller keeps what it had instead.
+/// Divide by the absolute quantity. Every lot in a split uses the same
+/// exact price, including recurring fractions such as `10 / 3`.
+/// Only a zero quantity has no per-unit price.
 #[must_use]
-pub fn per_unit_price(total: Decimal, units: Decimal) -> Option<Decimal> {
-    if units.is_zero() {
-        return None;
-    }
-    crate::py_div(total, units.abs())
+pub fn per_unit_price(total: Number, units: Number) -> Option<Number> {
+    total.checked_div(units.abs())
 }
 
 /// Decide the per-unit price implied by a posting and the quote
 /// currency to pair with it.
 ///
-/// The currency is returned alongside the per-unit `Decimal` so that
+/// The currency is returned alongside the per-unit `Number` so that
 /// callers can never accidentally pair a cost-derived value with the
 /// annotation currency. The helper matches each value to the currency
 /// that came in with it.
@@ -90,27 +76,22 @@ pub fn per_unit_price(total: Decimal, units: Decimal) -> Option<Decimal> {
 ///   spec — `None` means the spec carried no number at all (`{}`),
 ///   `Some(CostNumber::PerUnit)` and `Some(CostNumber::Total)` carry
 ///   their respective shapes. The mutual-exclusion invariant is
-///   enforced by the type — pre-#1164 this was a `(Option<Decimal>,
-///   Option<Decimal>)` pair that the helper had to defensively
+///   enforced by the type — pre-#1164 this was a `(Option<Number>,
+///   Option<Number>)` pair that the helper had to defensively
 ///   tie-break.
 #[must_use]
 pub fn extract_per_unit_price<T>(
-    units_number: Decimal,
-    annotation: Option<(bool, Decimal, T)>,
+    units_number: Number,
+    annotation: Option<(bool, Number, T)>,
     cost: Option<(Option<crate::CostNumber>, T)>,
-) -> Option<(Decimal, T)> {
+) -> Option<(Number, T)> {
     // Priority 1: price annotation.
     if let Some((is_total, amount, currency)) = annotation {
         if is_total {
-            if let Some(per_unit) = per_unit_price(amount, units_number) {
+            if let Some(per_unit) = per_unit_price(amount, units_number.clone()) {
                 return Some((per_unit, currency));
             }
-            // Zero units, a quotient outside `Decimal`'s range where a bare
-            // `/` would PANIC (#2340), or one that underflowed to zero: fall
-            // through to cost, exactly as the
-            // zero-units case always has. The currency is dropped along with
-            // the value, so the cost branch picks the cost's currency, not
-            // this one.
+            // Zero units have no implied price. Try the cost in its own currency.
         } else {
             return Some((amount, currency));
         }
@@ -129,10 +110,7 @@ pub fn extract_per_unit_price<T>(
                 return Some((b.per_unit, currency));
             }
             Some(crate::CostNumber::Total { value: total }) if !units_number.is_zero() => {
-                // Checked for the same reason as the annotation above (#2340),
-                // and divided as booking divides a `{{T}}` (#2652), so the price
-                // matches the lot's booked cost.
-                if let Some(per_unit) = crate::py_div(total, units_number.abs()) {
+                if let Some(per_unit) = total.checked_div(units_number.abs()) {
                     return Some((per_unit, currency));
                 }
             }
@@ -158,7 +136,7 @@ pub fn extract_per_unit_price<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     // Tests use `&'static str` for the currency type for readability.
     // Real callers pass `InternedStr` (query path) or `String`
@@ -181,28 +159,28 @@ mod tests {
     }
 
     #[test]
-    fn per_unit_price_divides_once_and_refuses_what_it_cannot_represent() {
+    fn per_unit_price_is_exact_across_the_compact_range() {
         assert_eq!(
             per_unit_price(dec!(6000.00), dec!(-1000)).map(|p| p.to_string()),
             Some("6.00".to_string())
         );
         assert_eq!(per_unit_price(dec!(0), dec!(5)), Some(dec!(0)));
         assert_eq!(per_unit_price(dec!(5), dec!(0)), None);
-        // Overflow: a bare `/` panics here (#2340).
-        assert_eq!(per_unit_price(Decimal::MAX, dec!(0.5)), None);
-        // Underflow: 0.01 / 1e27 is 1e-29, which `checked_div` rounds to
-        // `Some(0)`. A zero price for money paid is not a rounding.
+        assert_eq!(
+            per_unit_price(Number::MAX, dec!(0.5)),
+            Some(Number::MAX * 2)
+        );
         assert_eq!(
             per_unit_price(dec!(0.01), dec!(1000000000000000000000000000)),
-            None
+            Some(Number::new(1, 29))
         );
-        // The annotation then falls through to the cost, as for zero units.
+        // Even a tiny quoted price takes precedence over cost.
         let p = extract_per_unit_price(
             dec!(1000000000000000000000000000),
             Some((true, dec!(0.01), "EUR")),
             Some((Some(crate::CostNumber::PerUnit { value: dec!(3) }), "USD")),
         );
-        assert_eq!(p, Some((dec!(3), "USD")));
+        assert_eq!(p, Some((Number::new(1, 29), "EUR")));
     }
 
     #[test]
@@ -212,7 +190,7 @@ mod tests {
         let p = extract_per_unit_price(dec!(-27204.53), Some((true, dec!(15152.07), "EUR")), None);
         let expected = dec!(15152.07) / dec!(27204.53);
         assert_eq!(p, Some((expected, "EUR")));
-        assert!(p.unwrap().0 > dec!(0.55) && p.unwrap().0 < dec!(0.56));
+        assert!(p.clone().unwrap().0 > dec!(0.55) && p.unwrap().0 < dec!(0.56));
     }
 
     #[test]

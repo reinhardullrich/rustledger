@@ -4,8 +4,8 @@
 //! optionally with an associated cost basis (lot). Positions with costs are used
 //! for tracking investments and calculating capital gains.
 
-use rust_decimal::Decimal;
-use rust_decimal::prelude::Signed;
+use rustledger_core::Number;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -21,7 +21,7 @@ use crate::{Amount, Cost, CostSpec};
 ///
 /// ```
 /// use rustledger_core::{Amount, Cost, Position};
-/// use rust_decimal_macros::dec;
+/// use rustledger_core::dec;
 ///
 /// // Simple position (no cost)
 /// let cash = Position::simple(Amount::new(dec!(1000.00), "USD"));
@@ -84,7 +84,7 @@ impl Position {
         cost_spec: Option<&CostSpec>,
         date: crate::NaiveDate,
     ) -> Self {
-        match cost_spec.and_then(|cs| cs.resolve(units.number, date)) {
+        match cost_spec.and_then(|cs| cs.resolve(units.number.clone(), date)) {
             Some(cost) => Self::with_cost(units.clone(), cost),
             None => Self::simple(units.clone()),
         }
@@ -92,7 +92,7 @@ impl Position {
 
     /// Check if this position is empty (zero units).
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.units.is_zero()
     }
 
@@ -110,13 +110,12 @@ impl Position {
 
     /// Calculate the book value (total cost) of this position.
     ///
-    /// Returns `None` if there is no cost, or if `units × cost` leaves
-    /// `rust_decimal`'s range (see [`Cost::total_cost`]).
+    /// Returns `None` if there is no cost.
     #[must_use]
     pub fn book_value(&self) -> Option<Amount> {
         self.cost
             .as_ref()
-            .and_then(|c| c.total_cost(self.units.number))
+            .map(|c| c.total_cost(self.units.number.clone()))
     }
 
     /// Check if this position matches a cost specification.
@@ -170,12 +169,12 @@ impl Position {
     /// Returns `Some(remaining)` if the reduction is valid, `None` otherwise.
     /// The reduction must be in the opposite direction of the position.
     #[must_use]
-    pub fn reduce(&self, reduction: Decimal) -> Option<Self> {
+    pub fn reduce(&self, reduction: Number) -> Option<Self> {
         if self.units.number.signum() == reduction.signum() {
             return None; // Can't reduce in same direction
         }
 
-        let new_units = self.units.number + reduction;
+        let new_units = self.units.number.clone() + reduction;
 
         // Check if we're crossing zero (over-reducing)
         if new_units.signum() != self.units.number.signum() && !new_units.is_zero() {
@@ -193,13 +192,16 @@ impl Position {
     /// Returns `(taken, remaining)` where `taken` has the specified units
     /// and `remaining` has the rest. Both share the same cost.
     #[must_use]
-    pub fn split(&self, take_units: Decimal) -> (Self, Self) {
+    pub fn split(&self, take_units: Number) -> (Self, Self) {
         let taken = Self {
-            units: Amount::new(take_units, self.units.currency.clone()),
+            units: Amount::new(take_units.clone(), self.units.currency.clone()),
             cost: self.cost.clone(),
         };
         let remaining = Self {
-            units: Amount::new(self.units.number - take_units, self.units.currency.clone()),
+            units: Amount::new(
+                self.units.number.clone() - take_units,
+                self.units.currency.clone(),
+            ),
             cost: self.cost.clone(),
         };
         (taken, remaining)
@@ -220,7 +222,7 @@ impl fmt::Display for Position {
 mod tests {
     use super::*;
     use crate::NaiveDate;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
         crate::naive_date(year, month, day).unwrap()
@@ -247,7 +249,7 @@ mod tests {
     #[test]
     fn test_from_posting_resolves_cost_or_simple() {
         use crate::{CostNumber, CostSpec};
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
 
         let units = Amount::new(dec!(10), "AAPL");
         // Resolvable cost spec → with_cost.
@@ -260,7 +262,7 @@ mod tests {
         let pos = Position::from_posting(&units, None, date(2024, 1, 15));
         assert!(pos.cost.is_none());
         // Zero-units Total cost → simple (no cost), NOT a divide-by-zero panic.
-        let zero = Amount::new(Decimal::ZERO, "AAPL");
+        let zero = Amount::new(Number::ZERO, "AAPL");
         let total = CostSpec::empty()
             .with_number(CostNumber::Total { value: dec!(100) })
             .with_currency("USD");

@@ -2743,9 +2743,9 @@ fn run_with_ledgers<W: Write>(
 
     // Append balance assertion if --balance is specified
     let directives = if let Some(ref balance_amount) = args.balance {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
 
-        let amount = Decimal::from_str_exact(balance_amount)
+        let amount = Number::from_str_exact(balance_amount)
             .with_context(|| format!("Invalid balance amount: {balance_amount}"))?;
         let date_str = args
             .balance_date
@@ -4158,7 +4158,7 @@ default_expense = "Expenses:Uncategorized"
             .and_then(rustledger_core::IncompleteAmount::number);
         assert_eq!(
             amount,
-            Some("40.00".parse::<rust_decimal::Decimal>().unwrap()),
+            Some("40.00".parse::<rustledger_core::Number>().unwrap()),
             "elided posting must be interpolated by booking",
         );
     }
@@ -5230,7 +5230,7 @@ default_expense = "Expenses:Uncategorized"
             Transaction::new("2024-01-15".parse().unwrap(), "")
                 .with_synthesized_posting(Posting::new(
                     "Assets:Bank",
-                    Amount::new(rust_decimal::Decimal::new(-6000, 2), "EUR"),
+                    Amount::new(rustledger_core::Number::new(-6000, 2), "EUR"),
                 ))
                 .with_synthesized_posting(Posting::auto("Expenses:Cash"))
         };
@@ -5271,7 +5271,7 @@ default_expense = "Expenses:Uncategorized"
             Transaction::new("2024-01-15".parse().unwrap(), n)
                 .with_synthesized_posting(Posting::new(
                     "Assets:Bank",
-                    Amount::new(rust_decimal::Decimal::new(cents, 2), "EUR"),
+                    Amount::new(rustledger_core::Number::new(cents, 2), "EUR"),
                 ))
                 .with_synthesized_posting(Posting::auto("Expenses:Food"))
         };
@@ -5351,7 +5351,7 @@ default_expense = "Expenses:Uncategorized"
             Transaction::new("2024-01-15".parse().unwrap(), n)
                 .with_synthesized_posting(Posting::new(
                     "Assets:Bank",
-                    Amount::new(rust_decimal::Decimal::new(-250, 2), "EUR"),
+                    Amount::new(rustledger_core::Number::new(-250, 2), "EUR"),
                 ))
                 .with_synthesized_posting(Posting::auto("Expenses:Food"))
         };
@@ -6094,6 +6094,7 @@ NEWFILEUID:NONE
         run(&args, &csv_path).unwrap();
         let output = std::fs::read_to_string(&output_path).unwrap();
         assert!(output.contains("Coffee"));
+        assert!(output.contains("1234.56"), "{output}");
     }
 
     #[test]

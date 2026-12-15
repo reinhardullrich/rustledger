@@ -14,17 +14,17 @@
 //! shapes the corpus does not have, and holds the outputs in release builds.
 
 use proptest::prelude::*;
-use rust_decimal_macros::dec;
 use rustledger_booking::{BookingEngine, UnreadInventories};
+use rustledger_core::dec;
 use rustledger_core::{
-    Amount, BookingMethod, CostNumber, CostSpec, Decimal, Directive, IncompleteAmount, Posting,
+    Amount, BookingMethod, CostNumber, CostSpec, Directive, IncompleteAmount, Number, Posting,
     PriceAnnotation, Span, Spanned, Transaction,
 };
 
 const ACCOUNTS: [&str; 4] = ["Assets:A", "Assets:B", "Assets:C", "Assets:Stock"];
 const CURRENCIES: [&str; 3] = ["USD", "EUR", "HOOL"];
 
-fn number() -> impl Strategy<Value = Decimal> {
+fn number() -> impl Strategy<Value = Number> {
     prop_oneof![
         20 => prop::sample::select(vec![
             dec!(0),
@@ -35,15 +35,14 @@ fn number() -> impl Strategy<Value = Decimal> {
             dec!(10),
             dec!(-10.000),
         ]),
-        9 => (-2000_i64..2000, 0_u32..4).prop_map(|(m, s)| Decimal::new(m, s)),
-        // Past the skip's magnitude bound, at `Decimal`'s ceiling, and
-        // either side: the skip must turn itself off for these.
+        9 => (-2000_i64..2000, 0_u32..4).prop_map(|(m, s)| Number::new(m, s)),
+        // Exercise the same optimization across the compact decimal boundary.
         1 => prop::sample::select(vec![
             dec!(600000000000000000000000000),
             dec!(-600000000000000000000000000),
             dec!(70000000000000000000000000000),
-            Decimal::MAX,
-            Decimal::MIN,
+            Number::MAX,
+            Number::MIN,
         ]),
     ]
 }
@@ -71,7 +70,7 @@ fn posting() -> impl Strategy<Value = Posting> {
         2 => (account(), number(), prop::option::of(prop::sample::select(vec![dec!(10), dec!(12.50)])))
             .prop_map(|(a, n, cost)| {
                 Posting::new(a, Amount::new(n, "HOOL")).with_cost(CostSpec {
-                    number: cost.map(|value| CostNumber::PerUnit { value }),
+                    number: cost.clone().map(|value| CostNumber::PerUnit { value }),
                     currency: cost.map(|_| "USD".into()),
                     ..CostSpec::default()
                 })
@@ -111,18 +110,16 @@ fn shape(engine: &BookingEngine, account: &str) -> String {
 }
 
 /// Book `txns` on both engines and compare everything booking hands back,
-/// and every kept account's inventory, after each transaction. Returns
-/// whether the skip was on.
-fn compare(txns: &[Transaction], method: BookingMethod, pre_book: bool) -> bool {
+/// and each kept account's inventory after every transaction.
+fn compare(txns: &[Transaction], method: BookingMethod, pre_book: bool) {
     let stream: Vec<Directive> = txns.iter().cloned().map(Directive::Transaction).collect();
     let unread = UnreadInventories::of(&stream);
     let kept: Vec<&str> = ACCOUNTS
         .iter()
         .copied()
-        .filter(|a| unread.as_ref().is_none_or(|u| !u.skips(&(*a).into())))
+        .filter(|a| !unread.skips(&(*a).into()))
         .collect();
-    let skipping = unread.is_some();
-    let mut skip = BookingEngine::with_method(method).with_unread_inventories(unread);
+    let mut skip = BookingEngine::with_method(method).with_unread_inventories(Some(unread));
     let mut keep = BookingEngine::with_method(method);
     for (n, written) in txns.iter().enumerate() {
         let mut a = written.clone();
@@ -154,7 +151,6 @@ fn compare(txns: &[Transaction], method: BookingMethod, pre_book: bool) -> bool 
             );
         }
     }
-    skipping
 }
 
 proptest! {
@@ -191,9 +187,9 @@ fn txn(postings: Vec<Posting>) -> Transaction {
 fn test_unread_inventories_transfer_ledger_skips_every_account() {
     let txns: Vec<Transaction> = (0..100_usize)
         .map(|i| {
-            let n = Decimal::new(i64::try_from(i).expect("small") + 1, 2);
+            let n = Number::new(i64::try_from(i).expect("small") + 1, 2);
             txn(vec![
-                Posting::new(ACCOUNTS[i % 3], Amount::new(n, "USD")),
+                Posting::new(ACCOUNTS[i % 3], Amount::new(n.clone(), "USD")),
                 Posting::new(
                     ACCOUNTS[(i + 1) % 3],
                     Amount::new(if i == 7 { -n + dec!(0.01) } else { -n }, "USD"),
@@ -202,10 +198,10 @@ fn test_unread_inventories_transfer_ledger_skips_every_account() {
         })
         .collect();
     let stream: Vec<Directive> = txns.iter().cloned().map(Directive::Transaction).collect();
-    let unread = UnreadInventories::of(&stream).expect("bounded");
+    let unread = UnreadInventories::of(&stream);
     assert!(ACCOUNTS.iter().all(|a| unread.skips(&(*a).into())));
     for pre_book in [false, true] {
-        assert!(compare(&txns, BookingMethod::Strict, pre_book));
+        compare(&txns, BookingMethod::Strict, pre_book);
     }
 }
 
@@ -214,7 +210,7 @@ fn test_unread_inventories_transfer_ledger_skips_every_account() {
 /// kept, the rest skipped, and the sale books against the lots as before.
 #[test]
 fn test_unread_inventories_keeps_accounts_at_cost() {
-    let cost = |n: Decimal| {
+    let cost = |n: Number| {
         Posting::new("Assets:Stock", Amount::new(n, "HOOL")).with_cost(CostSpec {
             number: Some(CostNumber::PerUnit { value: dec!(10) }),
             currency: Some("USD".into()),
@@ -238,7 +234,7 @@ fn test_unread_inventories_keeps_accounts_at_cost() {
         ]),
     ];
     let stream: Vec<Directive> = txns.iter().cloned().map(Directive::Transaction).collect();
-    let unread = UnreadInventories::of(&stream).expect("bounded");
+    let unread = UnreadInventories::of(&stream);
     assert!(!unread.skips(&"Assets:Stock".into()));
     assert!(!unread.skips(&"Assets:C".into()));
     assert!(unread.skips(&"Assets:A".into()));
@@ -249,27 +245,24 @@ fn test_unread_inventories_keeps_accounts_at_cost() {
         BookingMethod::Average,
     ] {
         for pre_book in [false, true] {
-            assert!(compare(&txns, method, pre_book));
+            compare(&txns, method, pre_book);
         }
     }
 }
 
-/// Numbers that could overflow a running total turn the skip off: an `add`
-/// on a skipped account could then have failed, refusing its transaction.
 #[test]
-fn test_unread_inventories_off_where_an_add_could_overflow() {
+fn test_unread_inventories_across_promotion() {
     let txns = vec![
         txn(vec![
-            Posting::new("Assets:A", Amount::new(Decimal::MAX, "USD")),
-            Posting::new("Assets:B", Amount::new(Decimal::MIN, "USD")),
+            Posting::new("Assets:A", Amount::new(Number::MAX, "USD")),
+            Posting::new("Assets:B", Amount::new(Number::MIN, "USD")),
         ]),
-        // Pushes Assets:A past the ceiling: refused, with or without skipping.
         txn(vec![
             Posting::new("Assets:A", Amount::new(dec!(1), "USD")),
             Posting::new("Assets:B", Amount::new(dec!(-1), "USD")),
         ]),
     ];
     for pre_book in [false, true] {
-        assert!(!compare(&txns, BookingMethod::Strict, pre_book));
+        compare(&txns, BookingMethod::Strict, pre_book);
     }
 }

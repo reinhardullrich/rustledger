@@ -2,10 +2,10 @@
 
 use super::{NumberFormats, OutputFormat, csv_escape, currency_width, json_escape, push_padded};
 use anyhow::Result;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{DisplayContext, Inventory};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+
 use std::io::Write;
 
 /// Where the balance sheet books what makes it balance: the ledger's
@@ -48,27 +48,19 @@ pub(super) fn report_balsheet<W: Write>(
     // ledger with `option "name_assets" "Activa"` must still fill the
     // balance sheet), never by hardcoded root prefixes.
     use rustledger_core::AccountTypeKind as K;
-    let overflow = |e: rustledger_core::OverflowError| {
-        anyhow::anyhow!(
-            "the balance sheet's {} total is too large to represent",
-            e.currency
-        )
-    };
     // The period's net income (Fava inserts the Income and the Expenses
     // subtrees into `account_current_earnings`), and every account's balance
     // at cost, whose residual is the conversions line.
     let mut earnings = Inventory::new();
     let mut at_cost = Inventory::new();
     for (account, inv) in balances {
-        at_cost
-            .merge(&inv.at_cost().map_err(overflow)?)
-            .map_err(overflow)?;
+        at_cost.merge(&inv.at_cost());
         let section = match account_types.kind(account) {
             Some(K::Assets) => &mut assets,
             Some(K::Liabilities) => &mut liabilities,
             Some(K::Equity) => &mut equity,
             Some(K::Income | K::Expenses) => {
-                earnings.merge(inv).map_err(overflow)?;
+                earnings.merge(inv);
                 continue;
             }
             None => continue,
@@ -77,7 +69,7 @@ pub(super) fn report_balsheet<W: Write>(
     }
     let mut conversions = Inventory::new();
     for pos in at_cost.positions() {
-        conversions.add(pos.neg()).map_err(overflow)?;
+        conversions.add(pos.neg());
     }
     // Into the configured accounts, adding to whatever the ledger itself
     // booked there (as Fava's `Tree.insert` does).
@@ -88,22 +80,18 @@ pub(super) fn report_balsheet<W: Write>(
         if inv.is_empty() {
             continue;
         }
-        equity
-            .entry(name.into())
-            .or_default()
-            .merge(&inv)
-            .map_err(overflow)?;
+        equity.entry(name.into()).or_default().merge(&inv);
     }
 
     // Helper to sum inventory by currency, keyed by the Currency newtype
     // so the BTreeMap insert path doesn't allocate.
     fn sum_by_currency(
         balances: &BTreeMap<rustledger_core::Account, Inventory>,
-    ) -> BTreeMap<rustledger_core::Currency, Decimal> {
-        let mut totals: BTreeMap<rustledger_core::Currency, Decimal> = BTreeMap::new();
+    ) -> BTreeMap<rustledger_core::Currency, Number> {
+        let mut totals: BTreeMap<rustledger_core::Currency, Number> = BTreeMap::new();
         for inv in balances.values() {
             for pos in inv.positions() {
-                *totals.entry(pos.units.currency.clone()).or_default() += pos.units.number;
+                *totals.entry(pos.units.currency.clone()).or_default() += pos.units.number.clone();
             }
         }
         totals
@@ -114,6 +102,7 @@ pub(super) fn report_balsheet<W: Write>(
         section: &str,
         balances: &BTreeMap<rustledger_core::Account, Inventory>,
         ctx: &DisplayContext,
+        format: &OutputFormat,
     ) -> Vec<(String, String, String, String, String)> {
         let mut rows = Vec::new();
         for (account, inventory) in balances {
@@ -124,12 +113,12 @@ pub(super) fn report_balsheet<W: Write>(
                 let cost = position
                     .cost
                     .as_ref()
-                    .map(|c| format!("{c}"))
+                    .map(|c| super::balances::format_cost(c, ctx, format))
                     .unwrap_or_default();
                 rows.push((
                     section.to_string(),
                     account.to_string(),
-                    ctx.format_units_number(position.units.number, &position.units.currency),
+                    format.amount(ctx, &position.units.number, &position.units.currency),
                     position.units.currency.to_string(),
                     cost,
                 ));
@@ -141,16 +130,16 @@ pub(super) fn report_balsheet<W: Write>(
     // The CSV and JSON rows, built only for those formats: text writes its
     // rows straight from the balances.
     let all_rows = || {
-        let mut all_rows = collect_rows("Assets", &assets, ctx);
-        all_rows.extend(collect_rows("Liabilities", &liabilities, ctx));
-        all_rows.extend(collect_rows("Equity", &equity, ctx));
+        let mut all_rows = collect_rows("Assets", &assets, ctx, format);
+        all_rows.extend(collect_rows("Liabilities", &liabilities, ctx, format));
+        all_rows.extend(collect_rows("Equity", &equity, ctx, format));
         all_rows
     };
 
     // Net worth = Assets - Liabilities
     let asset_totals = sum_by_currency(&assets);
     let liability_totals = sum_by_currency(&liabilities);
-    let mut net_worth: BTreeMap<rustledger_core::Currency, Decimal> = asset_totals;
+    let mut net_worth: BTreeMap<rustledger_core::Currency, Number> = asset_totals;
     for (currency, amount) in &liability_totals {
         *net_worth.entry(currency.clone()).or_default() += amount;
     }
@@ -174,7 +163,7 @@ pub(super) fn report_balsheet<W: Write>(
             }
             // Add net worth rows
             for (currency, total) in &net_worth {
-                let total = csv_escape(&ctx.format_units_number(*total, currency));
+                let total = csv_escape(&format.amount(ctx, total, currency));
                 // Trailing comma: empty `cost` field keeps the row at the
                 // header's five columns (review catch — was four wide).
                 writeln!(writer, "Net Worth,TOTAL,{total},{currency},")?;
@@ -202,7 +191,7 @@ pub(super) fn report_balsheet<W: Write>(
             let nw_vec: Vec<_> = net_worth.iter().collect();
             for (i, (currency, total)) in nw_vec.iter().enumerate() {
                 let comma = if i < nw_vec.len() - 1 { "," } else { "" };
-                let total = ctx.format_units_number(**total, currency);
+                let total = total.to_string();
                 writeln!(writer, r#"    "{currency}": "{total}"{comma}"#)?;
             }
             writeln!(writer, "  }}")?;
@@ -215,7 +204,7 @@ pub(super) fn report_balsheet<W: Write>(
                 balances: &BTreeMap<rustledger_core::Account, Inventory>,
                 ctx: &DisplayContext,
                 currency_width: usize,
-            ) -> Result<BTreeMap<rustledger_core::Currency, Decimal>> {
+            ) -> Result<BTreeMap<rustledger_core::Currency, Number>> {
                 writeln!(writer, "{title}")?;
                 writeln!(writer, "{}", "-".repeat(60))?;
                 // Each row laid out by hand into one reused line, its number
@@ -235,13 +224,22 @@ pub(super) fn report_balsheet<W: Write>(
                         let currency = position.units.currency.as_str();
                         line.clear();
                         line.push_str("  ");
-                        formats.push_units_right(position.units.number, currency, 12, &mut line);
+                        formats.push_units_right(
+                            position.units.number.clone(),
+                            currency,
+                            12,
+                            &mut line,
+                        );
                         line.push(' ');
                         push_padded(&mut line, currency, currency_width, false);
                         if let Some(cost) = &position.cost {
                             line.push(' ');
                             // Writing to a `String` cannot fail.
-                            let _ = write!(line, "{cost}");
+                            line.push_str(&super::balances::format_cost(
+                                cost,
+                                ctx,
+                                &OutputFormat::Text,
+                            ));
                         }
                         line.push_str("  ");
                         line.push_str(account.as_str());
@@ -249,15 +247,16 @@ pub(super) fn report_balsheet<W: Write>(
                         writer.write_all(line.as_bytes())?;
                     }
                 }
-                let mut totals: BTreeMap<rustledger_core::Currency, Decimal> = BTreeMap::new();
+                let mut totals: BTreeMap<rustledger_core::Currency, Number> = BTreeMap::new();
                 for inv in balances.values() {
                     for pos in inv.positions() {
-                        *totals.entry(pos.units.currency.clone()).or_default() += pos.units.number;
+                        *totals.entry(pos.units.currency.clone()).or_default() +=
+                            pos.units.number.clone();
                     }
                 }
                 writeln!(writer)?;
                 for (currency, total) in &totals {
-                    let total = ctx.format_units_number(*total, currency);
+                    let total = ctx.format_units_number(total.clone(), currency);
                     let currency = currency.as_str();
                     writeln!(
                         writer,
@@ -280,7 +279,7 @@ pub(super) fn report_balsheet<W: Write>(
             writeln!(writer, "Net Worth")?;
             writeln!(writer, "{}", "-".repeat(60))?;
             for (currency, total) in &net_worth {
-                let total = ctx.format_units_number(*total, currency);
+                let total = ctx.format_units_number(total.clone(), currency);
                 // Nothing follows the currency here, so it is not padded:
                 // that would only leave trailing blanks.
                 writeln!(writer, "  {total:>12} {currency}")?;

@@ -35,8 +35,8 @@
 
 use std::sync::LazyLock;
 
-use bigdecimal::num_bigint::BigInt;
 use regex::Regex;
+use rustledger_core::Number;
 use rustledger_core::{Directive, MetaValue, NaiveDate};
 
 /// The end of a fiscal year: Fava's `FiscalYearEnd`.
@@ -343,7 +343,7 @@ fn substitute(string: &str, fye: FiscalYearEnd, today: NaiveDate) -> Result<Stri
         let interval = caps.get(1).map_or("", |m| m.as_str());
         let modulus = match caps.get(3) {
             Some(m) => big_digits(m.as_str()).ok_or(Raised)?,
-            None => BigInt::from(0),
+            None => Number::from(0),
         };
         let offset = if caps.get(2).map(|m| m.as_str()) == Some("+") {
             modulus
@@ -354,18 +354,17 @@ fn substitute(string: &str, fye: FiscalYearEnd, today: NaiveDate) -> Result<Stri
             "fiscal_year" => {
                 let after_fye = (tm, td) > (fye.month_of_year(), fye.day);
                 let year = ty + i64::from(after_fye) - fye.year_offset();
-                format!("FY{}", BigInt::from(year) + offset)
+                format!("FY{}", Number::from(year) + offset)
             }
-            "year" => (BigInt::from(ty) + offset).to_string(),
+            "year" => (Number::from(ty) + offset).to_string(),
             "fiscal_quarter" => {
                 if !fye.has_quarters() {
                     return Err(Raised);
                 }
                 // month_offset(today.replace(day=1), offset * 3)
                 let (year_delta, month0) =
-                    floor_divmod(&(BigInt::from(tm - 1) + offset * BigInt::from(3)), 12);
-                let target_year =
-                    i64::try_from(BigInt::from(ty) + year_delta).map_err(|_| Raised)?;
+                    floor_divmod(&(Number::from(tm - 1) + offset * Number::from(3)), 12);
+                let target_year = (Number::from(ty) + year_delta).to_i64().ok_or(Raised)?;
                 let target = py_date(target_year, month0 + 1, 1)?;
                 let target_month = i64::from(target.month());
                 let after_fye = target_month > fye.month_of_year();
@@ -379,15 +378,15 @@ fn substitute(string: &str, fye: FiscalYearEnd, today: NaiveDate) -> Result<Stri
             "quarter" => {
                 let quarter_today = (tm - 1) / 3 + 1;
                 let (year_delta, quarter0) =
-                    floor_divmod(&(BigInt::from(quarter_today - 1) + offset), 4);
-                format!("{}-Q{}", BigInt::from(ty) + year_delta, quarter0 + 1)
+                    floor_divmod(&(Number::from(quarter_today - 1) + offset), 4);
+                format!("{}-Q{}", Number::from(ty) + year_delta, quarter0 + 1)
             }
             "month" => {
-                let (year_delta, month0) = floor_divmod(&(BigInt::from(tm - 1) + offset), 12);
-                format!("{}-{:02}", BigInt::from(ty) + year_delta, month0 + 1)
+                let (year_delta, month0) = floor_divmod(&(Number::from(tm - 1) + offset), 12);
+                format!("{}-{:02}", Number::from(ty) + year_delta, month0 + 1)
             }
             "week" => {
-                let date = add_days(today, offset * BigInt::from(7))?;
+                let date = add_days(today, offset * Number::from(7))?;
                 let iso = date.iso_week_date();
                 format!("{}-W{:02}", py_year(i64::from(iso.year())), iso.week())
             }
@@ -513,25 +512,25 @@ fn py_add_days(date: NaiveDate, days: i64) -> Result<NaiveDate, Raised> {
 
 /// `today + timedelta(offset)` for an arbitrary-precision offset.
 /// `timedelta` itself refuses more than 999 999 999 days.
-fn add_days(date: NaiveDate, days: BigInt) -> Result<NaiveDate, Raised> {
-    let days = i64::try_from(days).map_err(|_| Raised)?;
-    if days.abs() > 999_999_999 {
+fn add_days(date: NaiveDate, days: Number) -> Result<NaiveDate, Raised> {
+    let days = days.to_i64().ok_or(Raised)?;
+    if days.unsigned_abs() > 999_999_999 {
         return Err(Raised);
     }
     py_add_days(date, days)
 }
 
 /// Python's `divmod(a, b)` for a positive divisor: floor division.
-fn floor_divmod(a: &BigInt, b: i64) -> (BigInt, i64) {
-    let b_big = BigInt::from(b);
-    let mut q = a / &b_big;
-    let mut r = a % &b_big;
-    if r < BigInt::from(0) {
-        q -= 1;
-        r += &b_big;
-    }
-    // 0 <= r < b, so it fits.
-    (q, i64::try_from(r).unwrap_or(0))
+fn floor_divmod(a: &Number, b: i64) -> (Number, i64) {
+    let divisor = Number::from(b);
+    let quotient = (a / &divisor).floor();
+    let remainder = a - &quotient * divisor;
+    (
+        quotient,
+        remainder
+            .to_i64()
+            .expect("remainder is bounded by the positive divisor"),
+    )
 }
 
 /// Python's `str.strip()`: whitespace as `str.isspace` defines it.
@@ -602,7 +601,7 @@ fn small(chars: &[char]) -> Result<i64, Raised> {
 }
 
 /// An arbitrarily long run of digits, as Python's `int()`.
-fn big_digits(s: &str) -> Option<BigInt> {
+fn big_digits(s: &str) -> Option<Number> {
     let ascii: String = s
         .chars()
         .map(|c| digit_value(c).and_then(|v| char::from_digit(v, 10)))

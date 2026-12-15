@@ -17,7 +17,7 @@
 //! the reduction's size, then falls back to the same total rule. Anything
 //! else is ambiguous, a sale past the total included.
 
-use rustledger_core::{Decimal, Directive};
+use rustledger_core::{Directive, Number};
 use rustledger_loader::{LoadOptions, load};
 use std::io::Write;
 use std::str::FromStr;
@@ -27,7 +27,7 @@ const DATE: &str = "2020-09-07";
 
 /// What a sale comes to: the booked `(units, label)` of each posting on
 /// `Assets:B`, or the code of the error it is refused with.
-type Outcome = Result<Vec<(Decimal, Option<String>)>, String>;
+type Outcome = Result<Vec<(Number, Option<String>)>, String>;
 
 /// A ledger booked by `method` that buys `lots` (`(units, label, date)`, all
 /// at [`COST`]) and then sells `-sell X {spec}`.
@@ -74,7 +74,10 @@ fn outcome(source: &str) -> Outcome {
             {
                 let cost = p.cost.as_deref().expect("a booked sale is at cost");
                 booked.push((
-                    p.amount().expect("booked postings are complete").number,
+                    p.amount()
+                        .expect("booked postings are complete")
+                        .number
+                        .clone(),
                     cost.label.as_ref().map(ToString::to_string),
                 ));
             }
@@ -86,7 +89,7 @@ fn outcome(source: &str) -> Outcome {
 fn ok(postings: &[(i64, Option<&str>)]) -> Outcome {
     Ok(postings
         .iter()
-        .map(|(n, l)| (Decimal::from(*n), l.map(str::to_string)))
+        .map(|(n, l)| (Number::from(*n), l.map(str::to_string)))
         .collect())
 }
 
@@ -152,7 +155,7 @@ fn test_strict_total_of_lots_differing_only_by_label_books() {
         "beancount accepts this ledger: {errors:?}"
     );
     // And the sale really drained both lots, at the gain beancount books.
-    let gain: Decimal = ledger
+    let gain: Number = ledger
         .directives
         .iter()
         .filter_map(|d| match &d.value {
@@ -161,9 +164,9 @@ fn test_strict_total_of_lots_differing_only_by_label_books() {
         })
         .flat_map(|t| t.postings.iter())
         .filter(|p| p.account.as_str() == "Income:Gains")
-        .map(|p| p.amount().expect("interpolated").number)
+        .map(|p| p.amount().expect("interpolated").number.clone())
         .sum();
-    assert_eq!(gain, Decimal::from_str("-1283.5052").expect("decimal"));
+    assert_eq!(gain, Number::from_str("-1283.5052").expect("decimal"));
 }
 
 #[test]

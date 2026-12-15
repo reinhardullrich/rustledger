@@ -52,7 +52,6 @@ expression: "account_json(\"Assets:Bank:HolidayClub\", &[], 1)"
               "expected": "25.00",
               "actual": "25.00",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],
@@ -97,7 +96,6 @@ expression: "account_json(\"Assets:Bank:HolidayClub\", &[], 1)"
               "expected": "50.00",
               "actual": "50.00",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],

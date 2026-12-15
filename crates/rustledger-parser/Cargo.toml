@@ -30,7 +30,6 @@ logos.workspace = true
 memchr.workspace = true
 # Stack buffers for the few tokens of a metadata line.
 smallvec.workspace = true
-rust_decimal.workspace = true
 serde.workspace = true
 # CST migration (#1262).
 rowan.workspace = true
@@ -53,7 +52,6 @@ parking_lot = { workspace = true, optional = true }
 [dev-dependencies]
 # The parallel parse's parity tests run it on pools of several sizes.
 rayon.workspace = true
-rust_decimal_macros = "1.40"
 insta.workspace = true
 criterion.workspace = true
 proptest.workspace = true

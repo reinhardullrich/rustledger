@@ -16,7 +16,7 @@
 //! reciprocal (the implementation derives inverses; the model stores 0
 //! there, which is why zero entries are never asserted as absent).
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, NaiveDate, Price as PriceDirective, naive_date};
 use rustledger_query::PriceDatabase;
 use serde_json::Value;
@@ -68,7 +68,7 @@ fn replay_every_price_db_behavior() {
             db.add_price(&PriceDirective {
                 date: day(si + 1),
                 currency: base.into(),
-                amount: Amount::new(Decimal::from(price), quote),
+                amount: Amount::new(Number::from(price), quote),
                 meta: Default::default(),
             });
             // Finalize before reading — lookups go through the
@@ -91,12 +91,12 @@ fn replay_every_price_db_behavior() {
                 );
                 assert_eq!(
                     db.get_latest_price(b, q).map(|r| r.round_dp(20)),
-                    Some(Decimal::from(p).round_dp(20)),
+                    Some(Number::from(p).round_dp(20)),
                     "PriceDB behavior {bi} step {si}: latest {b}/{q} diverged"
                 );
                 assert_eq!(
                     db.get_latest_price(q, b).map(|r| r.round_dp(20)),
-                    Some((Decimal::ONE / Decimal::from(p)).round_dp(20)),
+                    Some((Number::ONE / Number::from(p)).round_dp(20)),
                     "PriceDB behavior {bi} step {si}: inverse {q}/{b} diverged"
                 );
             }

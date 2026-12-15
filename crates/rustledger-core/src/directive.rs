@@ -16,17 +16,17 @@
 //! - [`Custom`] - Custom directive type
 
 use crate::NaiveDate;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use crate::intern::InternedStr;
 #[cfg(feature = "rkyv")]
-use crate::intern::{AsDecimal, AsInternedStr, AsNaiveDate, AsOptionInternedStr};
+use crate::intern::{AsInternedStr, AsNaiveDate, AsNumber, AsOptionInternedStr};
 use crate::{Amount, CostSpec, IncompleteAmount};
 
 /// Metadata value types.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "rkyv",
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
@@ -45,19 +45,13 @@ pub enum MetaValue {
     /// Date value
     Date(#[cfg_attr(feature = "rkyv", rkyv(with = AsNaiveDate))] NaiveDate),
     /// Numeric value
-    Number(#[cfg_attr(feature = "rkyv", rkyv(with = AsDecimal))] Decimal),
+    Number(#[cfg_attr(feature = "rkyv", rkyv(with = AsNumber))] Number),
     /// Boolean value
     Bool(bool),
     /// Amount value
     Amount(Amount),
     /// Null/None value
     None,
-    /// Integer value (e.g. beancount `key: 42`, distinct from `42.0`).
-    ///
-    /// MUST remain the LAST variant: rkyv encodes enum discriminants by
-    /// declaration order, so appending keeps the existing variants' discriminants
-    /// stable. `CACHE_VERSION` (rustledger-loader) was bumped when this was added.
-    Int(i64),
 }
 
 impl fmt::Display for MetaValue {
@@ -73,7 +67,6 @@ impl fmt::Display for MetaValue {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Amount(a) => write!(f, "{a}"),
             Self::None => write!(f, "None"),
-            Self::Int(i) => write!(f, "{i}"),
         }
     }
 }
@@ -661,7 +654,7 @@ pub fn meta_value_as_bool(value: &MetaValue) -> Option<bool> {
     }
 }
 
-/// Try to interpret a [`MetaValue`] as a non-negative integer ≤ `u32::MAX`.
+/// Try to interpret a [`MetaValue`] as a non-negative integer within the supported display scale.
 ///
 /// Used by the `precision` metadata feature on `commodity` directives (issue
 /// #991). Shared between the loader (which silently skips invalid values and
@@ -672,23 +665,10 @@ pub fn meta_value_as_bool(value: &MetaValue) -> Option<bool> {
 /// # Errors
 ///
 /// Returns a human-readable explanation when the value is not a number,
-/// is negative, has a fractional part, or is out of `u32` range.
+/// is negative, has a fractional part, or exceeds the supported display scale.
 #[must_use = "ignoring the result silently drops invalid `precision:` metadata; the loader expects to skip invalid values, the validator expects to surface them"]
 pub fn parse_precision_meta(value: &MetaValue) -> Result<u32, String> {
-    use rust_decimal::prelude::ToPrimitive;
     match value {
-        // `precision: 2` now parses as an integer metadata value.
-        MetaValue::Int(i) => u32::try_from(*i).map_err(|_| {
-            if *i < 0 {
-                format!("expected a non-negative integer, got {i}")
-            } else {
-                format!(
-                    "value {i} exceeds the maximum supported precision ({})",
-                    u32::MAX
-                )
-            }
-        }),
-        // `precision: 2.0` (an explicit decimal) is still accepted if integral.
         MetaValue::Number(n) => {
             if n.is_sign_negative() {
                 return Err(format!("expected a non-negative integer, got {n}"));
@@ -696,12 +676,14 @@ pub fn parse_precision_meta(value: &MetaValue) -> Result<u32, String> {
             if !n.fract().is_zero() {
                 return Err(format!("expected an integer, got {n}"));
             }
-            n.to_u32().ok_or_else(|| {
-                format!(
-                    "value {n} exceeds the maximum supported precision ({})",
-                    u32::MAX
-                )
-            })
+            n.to_u32()
+                .filter(|dp| *dp <= Number::MAX_INPUT_SCALE)
+                .ok_or_else(|| {
+                    format!(
+                        "value {n} exceeds the maximum supported precision ({})",
+                        Number::MAX_INPUT_SCALE
+                    )
+                })
         }
         _ => Err(format!(
             "expected a non-negative integer, got {} value",
@@ -722,7 +704,6 @@ const fn meta_value_kind(v: &MetaValue) -> &'static str {
         MetaValue::Bool(_) => "bool",
         MetaValue::Amount(_) => "amount",
         MetaValue::None => "none",
-        MetaValue::Int(_) => "int",
     }
 }
 
@@ -1001,7 +982,7 @@ impl Posting {
     ///
     /// ```no_run
     /// # use rustledger_core::{Posting, Amount, CostSpec, CostNumber, Spanned};
-    /// # use rust_decimal_macros::dec;
+    /// # use rustledger_core::dec;
     /// # let cost = CostSpec { number: Some(CostNumber::PerUnit { value: dec!(150) }),
     /// #     currency: Some("USD".into()), date: None, label: None, merge: false };
     /// let spanned: Spanned<Posting> = Spanned::synthesized(
@@ -1875,18 +1856,11 @@ pub struct Balance {
     pub date: NaiveDate,
     /// Account to check
     pub account: crate::Account,
-    /// Expected amount
-    pub amount: Amount,
-    /// Tolerance (if explicitly specified), read through
-    /// [`Balance::tolerance`].
-    ///
-    /// Boxed because an explicit `~ tolerance` is rare and an inline
-    /// `Option<Decimal>` (20 bytes) made `Balance` 80 bytes, which with
-    /// `Open` and `Transaction` at 80 too left `Directive` no niche for its
-    /// tag (88 bytes). Boxed, `Balance` is 72 and `Directive` 80. The
-    /// archived form is still the inline 16-byte decimal.
-    #[cfg_attr(feature = "rkyv", rkyv(with = rkyv::with::Map<AsDecimal>))]
-    pub(crate) tolerance: Option<Box<Decimal>>,
+    /// Boxed so exact amounts on balance assertions do not enlarge every directive.
+    pub amount: Box<Amount>,
+    /// Retain explicit `~ tolerance` syntax for round trips only.
+    #[cfg_attr(feature = "rkyv", rkyv(with = rkyv::with::Map<AsNumber>))]
+    pub(crate) tolerance: Option<Box<Number>>,
     /// Metadata
     pub meta: MetaMap,
 }
@@ -1898,7 +1872,7 @@ impl Balance {
         Self {
             date,
             account: account.into(),
-            amount,
+            amount: Box::new(amount),
             tolerance: None,
             meta: Default::default(),
         }
@@ -1906,19 +1880,19 @@ impl Balance {
 
     /// Set explicit tolerance.
     #[must_use]
-    pub fn with_tolerance(mut self, tolerance: Decimal) -> Self {
+    pub fn with_tolerance(mut self, tolerance: Number) -> Self {
         self.set_tolerance(Some(tolerance));
         self
     }
 
     /// The explicit tolerance (`~ TOLERANCE`), if one was written.
     #[must_use]
-    pub fn tolerance(&self) -> Option<Decimal> {
-        self.tolerance.as_deref().copied()
+    pub fn tolerance(&self) -> Option<Number> {
+        self.tolerance.as_deref().cloned()
     }
 
     /// Set or clear the explicit tolerance.
-    pub fn set_tolerance(&mut self, tolerance: Option<Decimal>) {
+    pub fn set_tolerance(&mut self, tolerance: Option<Number>) {
         self.tolerance = tolerance.map(Box::new);
     }
 
@@ -2664,8 +2638,8 @@ mod tests {
 
     #[test]
     fn posting_amount_is_present_only_for_a_complete_amount() {
-        let full = Posting::new("Assets:Cash", Amount::new(Decimal::from(5), "USD"));
-        assert_eq!(full.amount(), Some(&Amount::new(Decimal::from(5), "USD")));
+        let full = Posting::new("Assets:Cash", Amount::new(Number::from(5), "USD"));
+        assert_eq!(full.amount(), Some(&Amount::new(Number::from(5), "USD")));
         assert_eq!(
             Posting::auto("Assets:Cash").amount(),
             None,
@@ -2828,11 +2802,11 @@ mod tests {
         let bal = Balance::new(
             NaiveDate::constant(2024, 1, 2),
             "Assets:A",
-            Amount::new(Decimal::new(100, 2), "USD"),
+            Amount::new(Number::new(100, 2), "USD"),
         );
         assert_eq!(bal.to_string(), "2024-01-02 balance Assets:A 1.00 USD");
         assert_eq!(
-            bal.with_tolerance(Decimal::new(1, 2)).to_string(),
+            bal.with_tolerance(Number::new(1, 2)).to_string(),
             "2024-01-02 balance Assets:A 1.00 ~ 0.01 USD"
         );
     }
@@ -2856,7 +2830,7 @@ mod tests {
 
     #[test]
     fn test_posting_serde_keeps_the_two_comment_keys() {
-        let mut p = Posting::new("Assets:Cash", Amount::new(Decimal::from(5), "USD"));
+        let mut p = Posting::new("Assets:Cash", Amount::new(Number::from(5), "USD"));
         let plain = serde_json::to_value(&p).unwrap();
         assert!(plain.get("comments").is_none(), "{plain}");
         assert!(plain.get("trailing_comments").is_none(), "{plain}");
@@ -2921,7 +2895,7 @@ mod tests {
 
     /// Boxing `Balance::tolerance` and interning `Open::booking` moved
     /// memory, not the serde shape: the keys and values are what the inline
-    /// `Option<Decimal>` and `Option<String>` wrote.
+    /// `Option<Number>` and `Option<String>` wrote.
     #[test]
     fn test_balance_and_open_serde_shape_is_unchanged() {
         let date = NaiveDate::constant(2024, 1, 2);
@@ -2931,17 +2905,20 @@ mod tests {
             keys
         };
 
-        let bal = Balance::new(date, "Assets:A", Amount::new(Decimal::ONE, "USD"));
+        let bal = Balance::new(date, "Assets:A", Amount::new(Number::ONE, "USD"));
         let json = serde_json::to_value(&bal).unwrap();
         assert_eq!(
             keys(&json),
             ["account", "amount", "date", "meta", "tolerance"]
         );
         assert_eq!(json["tolerance"], serde_json::Value::Null);
-        let tol = Decimal::new(1, 2);
-        let with_tol = bal.with_tolerance(tol);
+        let tol = Number::new(1, 2);
+        let with_tol = bal.with_tolerance(tol.clone());
         let json = serde_json::to_value(&with_tol).unwrap();
-        assert_eq!(json["tolerance"], serde_json::to_value(tol).unwrap());
+        assert_eq!(
+            json["tolerance"],
+            serde_json::to_value(tol.clone()).unwrap()
+        );
         let back: Balance = serde_json::from_value(json).unwrap();
         assert_eq!(back, with_tol);
         assert_eq!(back.tolerance(), Some(tol));
@@ -2980,8 +2957,8 @@ mod tests {
         assert!(meta.as_map_mut().is_none(), "the empty box was kept");
         assert_eq!(meta, MetaMap::default());
 
-        meta.insert("a", MetaValue::Int(1));
-        meta.insert("b", MetaValue::Int(2));
+        meta.insert("a", MetaValue::Number((1).into()));
+        meta.insert("b", MetaValue::Number((2).into()));
         meta.retain(|k, _| k == "a");
         assert_eq!(meta.len(), 1);
         meta.retain(|_, _| false);
@@ -2998,7 +2975,7 @@ mod tests {
         assert!(meta.is_empty());
         assert_eq!(meta, MetaMap::default());
     }
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
         crate::naive_date(year, month, day).unwrap()
@@ -3012,7 +2989,7 @@ mod tests {
     /// reorder or discriminant collision changes the on-disk bytes while
     /// `CostNumber` stays identical, so a stale cache would deserialize old bytes
     /// into the new layout. This pins that every variant archives non-empty and
-    /// PAIRWISE-DISTINCT — including same-payload pairs like `Number(42)`/`Int(42)`
+    /// Pairwise distinct even for equal text in different kinds of metadata.
     /// and `String("USD")`/`Currency("USD")` whose only difference is the
     /// discriminant. A collision or reorder trips here; the exact frozen bytes
     /// that also catch a *uniform* encoding shift live in `rustledger-loader::cache`.
@@ -3046,7 +3023,6 @@ mod tests {
             ("Bool", MetaValue::Bool(true)),
             ("Amount", MetaValue::Amount(Amount::new(dec!(10), "USD"))),
             ("None", MetaValue::None),
-            ("Int", MetaValue::Int(42)),
         ];
 
         let archived: Vec<(&str, Vec<u8>)> =
@@ -3496,11 +3472,12 @@ mod tests {
 
     #[test]
     fn parse_precision_meta_accepts_non_negative_integers() {
-        // `precision: 2` parses as `Int`; `precision: 2.0` as `Number`. Both
-        // must validate identically.
-        assert_eq!(parse_precision_meta(&MetaValue::Int(0)), Ok(0));
-        assert_eq!(parse_precision_meta(&MetaValue::Int(2)), Ok(2));
-        assert_eq!(parse_precision_meta(&MetaValue::Int(28)), Ok(28));
+        assert_eq!(parse_precision_meta(&MetaValue::Number((0).into())), Ok(0));
+        assert_eq!(parse_precision_meta(&MetaValue::Number((2).into())), Ok(2));
+        assert_eq!(
+            parse_precision_meta(&MetaValue::Number((28).into())),
+            Ok(28)
+        );
         assert_eq!(parse_precision_meta(&MetaValue::Number(dec!(0))), Ok(0));
         assert_eq!(parse_precision_meta(&MetaValue::Number(dec!(2))), Ok(2));
         assert_eq!(parse_precision_meta(&MetaValue::Number(dec!(28))), Ok(28));
@@ -3515,8 +3492,6 @@ mod tests {
     fn parse_precision_meta_rejects_negatives() {
         let err = parse_precision_meta(&MetaValue::Number(dec!(-1))).unwrap_err();
         assert!(err.contains("non-negative"), "got: {err}");
-        let err = parse_precision_meta(&MetaValue::Int(-1)).unwrap_err();
-        assert!(err.contains("non-negative"), "got: {err}");
     }
 
     #[test]
@@ -3527,25 +3502,28 @@ mod tests {
 
     #[test]
     fn parse_precision_meta_rejects_overflow() {
+        assert!(parse_precision_meta(&MetaValue::Number(dec!(1000001))).is_err());
+        assert_eq!(
+            parse_precision_meta(&MetaValue::Number(dec!(1000000))),
+            Ok(1_000_000)
+        );
         // 2^33 — out of u32 range.
         let err = parse_precision_meta(&MetaValue::Number(dec!(8589934592))).unwrap_err();
-        assert!(err.contains("exceeds"), "got: {err}");
-        let err = parse_precision_meta(&MetaValue::Int(8_589_934_592)).unwrap_err();
         assert!(err.contains("exceeds"), "got: {err}");
     }
 
     #[test]
-    fn meta_value_int_display_and_kind() {
-        assert_eq!(MetaValue::Int(42).to_string(), "42");
-        assert_eq!(MetaValue::Int(-7).to_string(), "-7");
+    fn whole_number_display_and_kind() {
+        assert_eq!(MetaValue::Number((42).into()).to_string(), "42");
+        assert_eq!(MetaValue::Number((-7).into()).to_string(), "-7");
         assert_eq!(
             crate::format::format_meta_value(
-                &MetaValue::Int(42),
+                &MetaValue::Number((42).into()),
                 &crate::format::FormatConfig::default()
             ),
             "42"
         );
-        assert_eq!(meta_value_kind(&MetaValue::Int(0)), "int");
+        assert_eq!(meta_value_kind(&MetaValue::Number((0).into())), "number");
     }
 
     #[test]
@@ -3555,7 +3533,7 @@ mod tests {
         // names the kind ("string value", "bool value", etc.) so users
         // see what they actually wrote.
         use crate::Amount;
-        use rust_decimal_macros::dec;
+        use rustledger_core::dec;
         let cases = [
             (MetaValue::String("2".into()), "string"),
             (MetaValue::Account("Assets:Cash".into()), "account"),
@@ -3592,7 +3570,7 @@ mod tests {
         let balance = Directive::Balance(Balance::new(
             day,
             "Assets:A",
-            crate::Amount::new(rust_decimal::Decimal::ONE, "USD"),
+            crate::Amount::new(rustledger_core::Number::ONE, "USD"),
         ));
         let close = Directive::Close(Close::new(day, "Assets:A"));
         assert!(booking_sort_key(&pad) < booking_sort_key(&note));

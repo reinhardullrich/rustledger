@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Inventory, Metadata, NaiveDate, Position, Transaction};
 
 /// Source location information for a directive.
@@ -110,14 +110,12 @@ pub enum DayCount {
 /// Heavy variants (Inventory, Position, Metadata, Object) are boxed to reduce
 /// the size of the enum from 120 bytes to 32 bytes, improving cache efficiency
 /// when processing large result sets.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub enum Value {
     /// String value.
     String(String),
     /// Numeric value.
-    Number(Decimal),
-    /// Integer value.
-    Integer(i64),
+    Number(Number),
     /// Date value.
     Date(NaiveDate),
     /// Boolean value.
@@ -149,14 +147,20 @@ pub enum Value {
 }
 
 impl Value {
+    /// Checked conversion for indexes and other whole-number arguments.
+    pub(super) fn whole_i64(&self) -> Option<i64> {
+        match self {
+            Self::Number(n) if n.is_integer() => n.to_i64(),
+            _ => None,
+        }
+    }
     /// The value's type in the names bean-query's `.describe` gives column
     /// types (`POSTING_COLUMNS` uses the same ones). `Null` has no type of
     /// its own and answers `object`, bean-query's name for an untyped column.
     pub(super) const fn type_name(&self) -> &'static str {
         match self {
             Self::String(_) => "str",
-            Self::Number(_) => "decimal",
-            Self::Integer(_) => "int",
+            Self::Number(_) => "number",
             Self::Date(_) => "date",
             Self::Boolean(_) => "bool",
             Self::Amount(_) => "amount",
@@ -179,12 +183,9 @@ impl Value {
     /// refused rather than truncated, which is what `DATE_ADD` used to do
     /// silently: `date_add(d, 0.5)` added no days at all and `1.9` added one.
     pub(crate) fn as_day_count(&self) -> DayCount {
-        use rust_decimal::prelude::ToPrimitive;
-
         match self {
-            Self::Integer(n) => DayCount::Whole(*n),
             Self::Number(n) => {
-                if n.fract() == Decimal::ZERO {
+                if n.fract() == Number::ZERO {
                     n.to_i64().map_or(DayCount::OutOfRange, DayCount::Whole)
                 } else {
                     DayCount::Fraction
@@ -193,70 +194,65 @@ impl Value {
             _ => DayCount::NotNumeric,
         }
     }
+}
 
-    /// Compute a hash for this value.
-    ///
-    /// Note: This is not the standard Hash trait because some contained types
-    /// (Decimal, Inventory) don't implement Hash. We use byte representations
-    /// for those types.
-    pub(crate) fn hash_value<H: Hasher>(&self, state: &mut H) {
+// Tags and links are sets even when a row source supplies them in a different order.
+fn string_set(values: &[String]) -> Vec<&str> {
+    let mut keys: Vec<_> = values.iter().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::StringSet(a), Self::StringSet(b)) => a == b || string_set(a) == string_set(b),
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Number(a), Self::Number(b)) => a == b,
+            (Self::Date(a), Self::Date(b)) => a == b,
+            (Self::Boolean(a), Self::Boolean(b)) => a == b,
+            (Self::Amount(a), Self::Amount(b)) => a == b,
+            (Self::Position(a), Self::Position(b)) => a == b,
+            (Self::Inventory(a), Self::Inventory(b)) => a == b,
+            (Self::Set(a), Self::Set(b)) => a == b,
+            (Self::Metadata(a), Self::Metadata(b)) => a == b,
+            (Self::Interval(a), Self::Interval(b)) => a == b,
+            (Self::Object(a), Self::Object(b)) => a == b,
+            (Self::Null, Self::Null) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Hash for Value {
+    fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
             Self::String(s) => s.hash(state),
-            Self::Number(d) => d.serialize().hash(state),
-            Self::Integer(i) => i.hash(state),
+            Self::Number(d) => d.hash(state),
             Self::Date(d) => {
                 d.year().hash(state);
                 d.month().hash(state);
                 d.day().hash(state);
             }
             Self::Boolean(b) => b.hash(state),
-            Self::Amount(a) => {
-                a.number.serialize().hash(state);
-                a.currency.as_str().hash(state);
-            }
-            Self::Position(p) => {
-                // Dereference boxed position
-                p.units.number.serialize().hash(state);
-                p.units.currency.as_str().hash(state);
-                if let Some(cost) = &p.cost {
-                    cost.number.serialize().hash(state);
-                    cost.currency.as_str().hash(state);
-                }
-            }
+            Self::Amount(a) => a.hash(state),
+            Self::Position(p) => p.hash(state),
             Self::Inventory(inv) => {
-                // Dereference boxed inventory
-                for pos in inv.positions() {
-                    pos.units.number.serialize().hash(state);
-                    pos.units.currency.as_str().hash(state);
-                    if let Some(cost) = &pos.cost {
-                        cost.number.serialize().hash(state);
-                        cost.currency.as_str().hash(state);
-                    }
+                for position in inv.positions() {
+                    position.hash(state);
                 }
             }
-            Self::StringSet(ss) => {
-                // Hash StringSet in a canonical, order-independent way by sorting first.
-                let mut sorted = ss.clone();
-                sorted.sort();
-                for s in &sorted {
-                    s.hash(state);
-                }
-            }
-            Self::Set(values) => {
-                // Hash each value in order (sets from literals maintain order)
-                for v in values {
-                    v.hash_value(state);
-                }
-            }
+            Self::StringSet(values) => string_set(values).hash(state),
+            Self::Set(values) => values.hash(state),
             Self::Metadata(meta) => {
                 // Hash metadata in canonical order by sorting keys (boxed)
                 let mut entries: Vec<_> = meta.iter().collect();
                 entries.sort_by(|a, b| a.0.cmp(b.0));
                 for (key, value) in entries {
                     key.hash(state);
-                    // Hash the debug representation of the value
-                    format!("{:?}", Some(value)).hash(state);
+                    value.hash(state);
                 }
             }
             Self::Interval(interval) => {
@@ -267,7 +263,7 @@ impl Value {
                 // BTreeMap is already sorted by key, so iteration order is deterministic (boxed)
                 for (k, v) in obj.as_ref() {
                     k.hash(state);
-                    v.hash_value(state);
+                    v.hash(state);
                 }
             }
             Self::Null => {}
@@ -297,6 +293,8 @@ pub type Row = Vec<Value>;
 /// expression other than the bare `position`.
 #[derive(Debug, Clone)]
 pub struct RowOrigin {
+    /// Position in the posting scan, before any presentation sort.
+    pub sequence: usize,
     /// The posting.
     pub posting: PostingSource,
     /// The row's columns holding the posting's `position` as it is, by
@@ -337,6 +335,19 @@ pub enum PostingSource {
     /// (units, cost, price) and drops the metadata and comments, which none
     /// of them reads (see `Executor::detach_source`).
     Detached(std::sync::Arc<rustledger_core::Posting>),
+    /// A stored pooled position must replay with its original transaction
+    /// and method, even if a different ledger is open when the table is read.
+    Pooled {
+        transaction: std::sync::Arc<Transaction>,
+        posting: usize,
+        method: rustledger_core::BookingMethod,
+    },
+}
+
+/// A bare position column can supply both a declared total and a pool to replay.
+pub(super) struct PostingRef<'a> {
+    pub posting: &'a rustledger_core::Posting,
+    pub pool: Option<(&'a Transaction, usize, rustledger_core::BookingMethod)>,
 }
 
 /// A table row and the posting it was read from, if any (see [`RowOrigin`]):
@@ -377,23 +388,17 @@ impl std::ops::Deref for TableRow<'_> {
     }
 }
 
-/// Compute a hash for a row (for DISTINCT deduplication).
-///
-/// Uses `FxHasher` (the same non-cryptographic hash backing every
-/// `FxHashMap` in the workspace). DISTINCT / GROUP BY keys are internal
-/// dedup tokens — they need speed, not DoS-resistance.
+#[cfg(test)]
 pub fn hash_row(row: &[Value]) -> u64 {
     let mut hasher = rustc_hash::FxHasher::default();
-    for value in row {
-        value.hash_value(&mut hasher);
-    }
+    row.hash(&mut hasher);
     hasher.finish()
 }
 
 /// Compute a hash for a single value (for PIVOT lookups).
 pub fn hash_single_value(value: &Value) -> u64 {
     let mut hasher = rustc_hash::FxHasher::default();
-    value.hash_value(&mut hasher);
+    value.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -428,6 +433,20 @@ pub struct QueryResult {
 }
 
 impl QueryResult {
+    /// Keep the first sorted row for each visible value tuple.
+    pub(super) fn distinct(&mut self) {
+        let mut seen = rustc_hash::FxHashSet::default();
+        let keep: Vec<bool> = self.rows.iter().map(|row| seen.insert(row)).collect();
+        drop(seen);
+        fn filter<T>(items: &mut Vec<T>, keep: &[bool]) {
+            let mut mask = keep.iter();
+            items.retain(|_| *mask.next().expect("query sidecar longer than rows"));
+        }
+        filter(&mut self.rows, &keep);
+        filter(&mut self.row_group_keys, &keep);
+        filter(&mut self.row_origins, &keep);
+    }
+
     /// Create a new empty result.
     pub const fn new(columns: Vec<String>) -> Self {
         Self {
@@ -494,7 +513,7 @@ impl QueryResult {
     /// No production consumer as of the #988/#1023 hint removal.
     ///
     /// The sidecar existed so the text renderer could quantize a `SUM` cell
-    /// by its GROUP BY currency. bean-query does not quantize a Decimal
+    /// by its GROUP BY currency. bean-query does not quantize a Number
     /// column at all, so that renderer path is gone and only tests read this
     /// now. It is kept rather than removed because dropping it is a public
     /// API change to `QueryResult` and would rewrite the sidecar-survival
@@ -731,6 +750,8 @@ pub struct AccountInfo {
     /// Stored raw to avoid coupling the query crate to the booking-method enum;
     /// used to realize AVERAGE accounts as one weighted-average pool per side.
     pub booking: Option<String>,
+    /// An explicit {*} pools lots even when the account normally uses FIFO.
+    pub merges_lots: bool,
 }
 
 /// An in-memory table created by CREATE TABLE.
@@ -914,7 +935,7 @@ impl CreatedTables {
     /// The columns of the table named `name` (in any case), each with its
     /// type, for `.describe`: the type it was declared with, else the type
     /// of its first non-NULL value, in the names bean-query's `.describe`
-    /// uses (`str`, `decimal`, `amount`, ...), `object` when every value is
+    /// uses (`str`, `number`, `amount`, ...), `object` when every value is
     /// NULL.
     #[must_use]
     pub fn describe(&self, name: &str) -> Option<Vec<(&str, String)>> {
@@ -1000,15 +1021,15 @@ mod tests {
     fn make_keyed_result() -> QueryResult {
         let mut r = QueryResult::new(vec!["currency".into(), "sum".into()]);
         r.add_aggregate_row(
-            vec![Value::String("USD".into()), Value::Integer(100)],
+            vec![Value::String("USD".into()), Value::Number(100.into())],
             vec![Value::String("USD".into())],
         );
         r.add_aggregate_row(
-            vec![Value::String("EUR".into()), Value::Integer(50)],
+            vec![Value::String("EUR".into()), Value::Number(50.into())],
             vec![Value::String("EUR".into())],
         );
         r.add_aggregate_row(
-            vec![Value::String("GBP".into()), Value::Integer(75)],
+            vec![Value::String("GBP".into()), Value::Number(75.into())],
             vec![Value::String("GBP".into())],
         );
         r
@@ -1020,7 +1041,7 @@ mod tests {
         let mut r = make_keyed_result();
         // Sort by the integer column ascending: 50 (EUR), 75 (GBP), 100 (USD).
         r.sort_by(|a, b| match (&a[1], &b[1]) {
-            (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
+            (Value::Number(x), Value::Number(y)) => x.cmp(y),
             _ => std::cmp::Ordering::Equal,
         });
 
@@ -1040,8 +1061,8 @@ mod tests {
         let amounts: Vec<i64> = r
             .rows
             .iter()
-            .map(|row| match row[1] {
-                Value::Integer(n) => n,
+            .map(|row| match &row[1] {
+                Value::Number(n) => n.to_i64().unwrap(),
                 _ => panic!("the fixture's second column is an integer"),
             })
             .collect();
@@ -1059,7 +1080,7 @@ mod tests {
     #[should_panic(expected = "QueryResult invariant violated")]
     fn test_sort_by_row_index_panics_on_lockstep_violation() {
         let mut r = QueryResult::new(vec!["x".into()]);
-        r.rows.push(vec![Value::Integer(1)]);
+        r.rows.push(vec![Value::Number(1.into())]);
         r.sort_by_row_index(|_, _| std::cmp::Ordering::Equal);
     }
 
@@ -1085,9 +1106,15 @@ mod tests {
     #[test]
     fn test_add_row_and_add_aggregate_row_mixed() {
         let mut r = QueryResult::new(vec!["x".into()]);
-        r.add_aggregate_row(vec![Value::Integer(1)], vec![Value::String("USD".into())]);
-        r.add_row(vec![Value::Integer(2)]);
-        r.add_aggregate_row(vec![Value::Integer(3)], vec![Value::String("EUR".into())]);
+        r.add_aggregate_row(
+            vec![Value::Number(1.into())],
+            vec![Value::String("USD".into())],
+        );
+        r.add_row(vec![Value::Number(2.into())]);
+        r.add_aggregate_row(
+            vec![Value::Number(3.into())],
+            vec![Value::String("EUR".into())],
+        );
 
         assert_eq!(r.rows.len(), 3);
         assert_eq!(r.row_group_keys.len(), 3);
@@ -1102,7 +1129,7 @@ mod tests {
     fn test_add_aggregate_row_empty_key_records_none() {
         let mut r = QueryResult::new(vec!["count".into()]);
         // Pure aggregate (e.g. SELECT COUNT(*)) has no GROUP BY at all.
-        r.add_aggregate_row(vec![Value::Integer(42)], vec![]);
+        r.add_aggregate_row(vec![Value::Number(42.into())], vec![]);
 
         assert_eq!(r.group_key(0), None);
     }
@@ -1120,7 +1147,7 @@ mod tests {
         // hit the assert without going through the helpers (which are
         // designed to make it impossible). Available because tests live
         // inside `rustledger-query` and `row_group_keys` is `pub(crate)`.
-        r.rows.push(vec![Value::Integer(1)]);
+        r.rows.push(vec![Value::Number(1.into())]);
         // Deliberately skip pushing to `row_group_keys`.
         r.sort_by(|_, _| std::cmp::Ordering::Equal);
     }
@@ -1131,6 +1158,7 @@ mod tests {
     #[test]
     fn row_origins_stay_with_their_rows() {
         let origin = |posting: usize| RowOrigin {
+            sequence: posting,
             posting: PostingSource::Ledger {
                 directive: 0,
                 posting,
@@ -1145,22 +1173,22 @@ mod tests {
             _ => None,
         };
         let mut r = QueryResult::new(vec!["x".into()]);
-        r.add_row(vec![Value::Integer(5)]);
-        r.add_row_with_origin(vec![Value::Integer(3)], Some(origin(3)));
-        r.add_row_with_origin(vec![Value::Integer(9)], Some(origin(9)));
-        r.add_row(vec![Value::Integer(1)]);
+        r.add_row(vec![Value::Number(5.into())]);
+        r.add_row_with_origin(vec![Value::Number(3.into())], Some(origin(3)));
+        r.add_row_with_origin(vec![Value::Number(9.into())], Some(origin(9)));
+        r.add_row(vec![Value::Number(1.into())]);
         // The row added before any origin is backfilled with none.
         assert_eq!(r.row_origins.len(), 4);
         assert_eq!(posting_of(&r, 0), None);
 
         r.sort_by(|a, b| match (&a[0], &b[0]) {
-            (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
+            (Value::Number(a), Value::Number(b)) => a.cmp(b),
             _ => std::cmp::Ordering::Equal,
         });
         let order: Vec<Value> = r.rows.iter().map(|row| row[0].clone()).collect();
         assert_eq!(
             order,
-            [1, 3, 5, 9].map(Value::Integer).to_vec(),
+            [1, 3, 5, 9].map(|n| Value::Number(n.into())).to_vec(),
             "sorted ascending"
         );
         assert_eq!(
@@ -1186,7 +1214,7 @@ mod tests {
     #[test]
     fn test_add_row_records_none_in_sidecar() {
         let mut r = QueryResult::new(vec!["x".into()]);
-        r.add_row(vec![Value::Integer(1)]);
+        r.add_row(vec![Value::Number(1.into())]);
 
         assert_eq!(r.rows.len(), 1);
         assert_eq!(r.row_group_keys.len(), 1);

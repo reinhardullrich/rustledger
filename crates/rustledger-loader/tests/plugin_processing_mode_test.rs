@@ -58,7 +58,7 @@ fn test_raw_mode_does_not_check_a_balance_with_a_tolerance() {
 2024-01-03 balance Assets:A 1.10 ~ 0.01 USD
 ";
     assert_eq!(codes(RAW, body), Vec::<String>::new());
-    assert_eq!(codes(DEFAULT, body), ["E2002"]);
+    assert_eq!(codes(DEFAULT, body), ["E2001"]);
 }
 
 /// A pad with no balance after it: `Unused Pad entry` in the default mode,

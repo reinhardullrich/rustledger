@@ -15,7 +15,7 @@
 //!
 //! 1. **Carries no spans** — implements `ShiftSpans` as a no-op via
 //!    the `impl_shift_spans_noop!` macro (for foreign leaf types
-//!    like `Decimal`, `NaiveDate`) or via an explicit empty body
+//!    like `Number`, `NaiveDate`) or via an explicit empty body
 //!    with exhaustive structural destructure (for variant enums
 //!    whose payloads currently have no spans, like `PriceKind`).
 //!
@@ -71,7 +71,7 @@ impl ShiftSpans for crate::Metadata {
 // free" set is easy to audit.
 
 crate::impl_shift_spans_noop!(
-    rust_decimal::Decimal,
+    rustledger_core::Number,
     jiff::civil::Date,
     char,
     f32,
@@ -200,7 +200,7 @@ impl ShiftSpans for MetaValue {
         //
         // Today every payload type is a no-span leaf (`String`,
         // `Account`, `Currency`, `Tag`, `Link`, `NaiveDate`,
-        // `Decimal`, `bool`, `Amount`), so each binding's dispatch
+        // `Number`, `bool`, `Amount`), so each binding's dispatch
         // resolves to a no-op impl and the body is still a runtime
         // no-op. Wrapping any payload in a `Spanned<T>` automatically
         // routes through the wrapper's recursing impl — no edit to
@@ -216,7 +216,6 @@ impl ShiftSpans for MetaValue {
             Self::Bool(b) => b.shift_spans(shift),
             Self::Amount(a) => a.shift_spans(shift),
             Self::None => {}
-            Self::Int(i) => i.shift_spans(shift),
         }
     }
 }
@@ -518,7 +517,7 @@ mod tests {
     #[test]
     fn directive_shift_spans_propagates_into_posting_spans() {
         use crate::Amount;
-        use rust_decimal_macros::dec;
+        use rustledger_core::dec;
 
         let posting = Spanned::new(
             Posting::new("Assets:Bank", Amount::new(dec!(100), "USD")),
@@ -558,7 +557,7 @@ mod tests {
     #[test]
     fn metadata_shift_spans_dispatches_via_value_impl() {
         use crate::Amount;
-        use rust_decimal_macros::dec;
+        use rustledger_core::dec;
 
         let mut meta = crate::Metadata::default();
         meta.insert(
@@ -569,7 +568,7 @@ mod tests {
         // The shift closure here panics if invoked — we want to
         // verify it is NOT called (because no payload carries a
         // span today), but the dispatch chain (HashMap → MetaValue
-        // → Amount → Currency/Decimal no-ops) must execute without
+        // → Amount → Currency/Number no-ops) must execute without
         // dispatching the shift on any leaf.
         let shift = |_: &mut Span| {
             // No-op; the test passes iff the dispatch tree resolves

@@ -23,8 +23,8 @@
 //! | WASM importer + `importers.toml` `[payees]` | `extract --wasm-importer x.wasm` | extract |
 //! | WASM + Python | an entry returned whole keeps its tags and links (notes and documents) | query |
 //! | Python compat layer | events, queries and prices (`@@` as per-unit) read as beancount presents them, and return unchanged | check, query |
-//! | native, WASM, Python | the ledger's tolerance options and booking's interpolation marks reach every kind, through every entry point; `sellgains` judges by them; the marks are gone from the ledger afterwards (#2653) | check, query, report |
-//! | WASM vs Python vs beancount | the tolerance options and interpolated postings a plugin reads agree, and are what beancount's `options_map` and `__automatic__` give | check |
+//! | native, WASM, Python | every plugin receives interpolation marks during booking. The final ledger drops the marks (#2653) | check, query, report |
+//! | WASM vs Python vs beancount | the same postings carry interpolation marks | check |
 //!
 //! And the LIMITS of each sandboxed kind (WASM plugin, Python plugin,
 //! WASM importer), through the same commands:
@@ -579,19 +579,13 @@ fn native_and_python_implementations_agree() {
         out.failed_cleanly();
     }
 
-    // The inputs both kinds read (#2653): the WASM guest, which decodes the
-    // `PluginInput` a native plugin is given, and a Python plugin read the
-    // same tolerance options and the same interpolated postings, in the
-    // ledger's order, and the Python plugin reads them exactly as it does
-    // under bean-check (`INTERPOLATED`, `python_inputs_report`). Native
-    // `sellgains` judging by them is held to bean-check in
-    // `native_plugins_without_a_python_twin_match_beancount`.
+    // The wire and Python bridges must mark the same postings in order.
     let wasm_list = guests().map(|guests| {
         let dir = tempfile::tempdir().unwrap();
         install_wasm_plugin(dir.path(), guests);
         write_inputs_ledger(dir.path(), "plugin \"conformance.wasm\"");
         let out = run(dir.path(), &["check", "ledger.beancount"]);
-        reported_list(&out, "conformance: WASM plugin options:")
+        reported_list(&out, "conformance: WASM interpolated:")
     });
     let python_list = python_ready().then(|| {
         let dir = tempfile::tempdir().unwrap();
@@ -599,7 +593,7 @@ fn native_and_python_implementations_agree() {
         write_inputs_ledger(dir.path(), "plugin \"inputs.py\"");
         let out = run(dir.path(), &["check", "ledger.beancount"]);
         out.has(&python_inputs_report(INTERPOLATED));
-        reported_list(&out, "conformance: Python plugin options:")
+        reported_list(&out, "conformance: Python interpolated:")
     });
     for list in [&wasm_list, &python_list].into_iter().flatten() {
         assert_eq!(list, INTERPOLATED);
@@ -609,22 +603,18 @@ fn native_and_python_implementations_agree() {
 /// The `interpolated:` list of the report line starting `prefix` in `out`.
 #[track_caller]
 fn reported_list(out: &Out, prefix: &str) -> String {
-    let line = out
-        .text
+    out.text
         .lines()
-        .find_map(|l| l.split_once(prefix).map(|(_, rest)| rest))
-        .unwrap_or_else(|| panic!("no {prefix:?} line in:\n{}", out.text));
-    let (_, list) = line
-        .split_once("interpolated: ")
-        .unwrap_or_else(|| panic!("no interpolated list in {line:?}"));
-    list.trim_end().to_string()
+        .find_map(|line| {
+            line.split_once(prefix)
+                .map(|(_, rest)| rest.trim().to_owned())
+        })
+        .unwrap_or_else(|| panic!("no {prefix:?} line in:\n{}", out.text))
 }
 
 /// The native plugins whose beancount modules the Python compat layer cannot
-/// run (they need `inventory`, `account_types`, `number` or `loader`), held to
-/// what beancount 3.2 gives for the same ledger (#2600): the validators to
-/// the text bean-check prints, the transformers to the rows bean-query
-/// returns for a query that shows their effect.
+/// run. The native checks report every nonzero difference, including
+/// those that beancount would tolerate or round away.
 ///
 /// Rows are compared with whitespace collapsed and sorted (the two tools
 /// align columns differently, and beancount emits `check_drained`'s balances
@@ -635,14 +625,13 @@ fn native_plugins_without_a_python_twin_match_beancount() {
     // blank line, what bean-check prints).
     let validators: [(&str, &str, &[&str]); 15] = [
         (
-            // Python's `abs()` rounds units of 29 digits before a total cost
-            // is divided by them.
+            // Keep every digit of the divisor.
             "check_average_cost",
             "2020-01-01 open Assets:S \"NONE\"\n2020-01-01 open Assets:C\n\
              2020-01-02 * \"buy\"\n  Assets:S  5 X {{100000 USD}}\n  Assets:C\n\
              2020-01-03 * \"sell\"\n  Assets:S  -110390.13178145679734909816645 X {{12345.67 USD}}\n  Assets:C\n",
             &[
-                "ledger.beancount:8: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost (0.1118367176555342324475625119 vs. 20000)",
+                "ledger.beancount:8: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost ((246913400000000000000000000 / 2207802635629135946981963329) vs. 20000)",
             ],
         ),
         (
@@ -664,7 +653,7 @@ fn native_plugins_without_a_python_twin_match_beancount() {
              2020-01-02 * \"buy\"\n  Assets:S  3 STK {{100 USD}}\n  Assets:S  1 STK {50 USD}\n  Assets:C\n\
              2020-01-03 * \"sell off\"\n  Assets:S  -1 STK {10 USD}\n  Assets:C\n",
             &[
-                "ledger.beancount:9: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost (10 vs. 37.5000000000000000000000000)",
+                "ledger.beancount:9: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost (10 vs. 37.5)",
             ],
         ),
         (
@@ -674,18 +663,18 @@ fn native_plugins_without_a_python_twin_match_beancount() {
              2020-01-02 * \"buy\"\n  Assets:S  10 STK {0.00000100 USD}\n  Assets:C\n\
              2020-01-03 * \"sell\"\n  Assets:S  -1 STK {0.0000001 USD}\n  Assets:C\n",
             &[
-                "ledger.beancount:8: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost (1E-7 vs. 0.00000100)",
+                "ledger.beancount:8: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost (0.0000001 vs. 0.00000100)",
             ],
         ),
         (
-            // A `{{total}}` cost prints at Python's 28 digits.
+            // A configured tolerance must be refused.
             "check_average_cost\" \"0.1",
             "2024-01-01 open Assets:Cash\n2024-01-01 open Assets:Stock \"NONE\"\n\
              2024-01-02 * \"buy\"\n  Assets:Stock  10 AAA {100 USD}\n  Assets:Cash\n\
              2024-01-03 * \"buy, total cost\"\n  Assets:Stock  3 AAA {{100 USD}}\n  Assets:Cash\n\
              2024-01-04 * \"sell, total cost\"\n  Assets:Stock  -3 AAA {{200 USD}}\n  Assets:Cash\n",
             &[
-                "ledger.beancount:11: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost (66.66666666666666666666666667 vs. 84.61538461538461538461538462)",
+                "<unknown>: error[PLUGIN]: check_average_cost requires exact costs and accepts no tolerance",
             ],
         ),
         (
@@ -713,7 +702,7 @@ fn native_plugins_without_a_python_twin_match_beancount() {
         ),
         (
             // The average is of what the account holds, each sale at its own
-            // cost: 16.67 after the first sale, as beancount computes it.
+            // cost. The first sale leaves an average unit cost of 50/3.
             "check_average_cost",
             "2024-01-01 open Assets:Cash\n2024-01-01 open Assets:Stock \"NONE\"\n\
              2024-01-02 * \"buy\"\n  Assets:Stock  10 AAA {10 USD}\n  Assets:Cash\n\
@@ -725,7 +714,8 @@ fn native_plugins_without_a_python_twin_match_beancount() {
              Assets:Cash  87 USD\n",
             &[
                 "ledger.beancount:11: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost (10 vs. 15)",
-                "ledger.beancount:14: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost (15 vs. 16.66666666666666666666666667)",
+                "ledger.beancount:14: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost (15 vs. (50 / 3))",
+                "ledger.beancount:17: error[PLUGIN]: Cost basis on reducing posting is too far from the average cost (17.4 vs. 17.5)",
             ],
         ),
         (
@@ -740,8 +730,7 @@ fn native_plugins_without_a_python_twin_match_beancount() {
             ],
         ),
         (
-            // Fees count toward the proceeds, a sale within twice the
-            // tolerance passes, a typo and proceeds in another currency fail.
+            // Include fees and report even a sub-cent discrepancy.
             "sellgains",
             "2024-01-01 open Assets:Cash\n2024-01-01 open Assets:Stock\n\
              2024-01-01 open Income:Gains\n2024-01-01 open Expenses:Fees\n\
@@ -757,13 +746,12 @@ fn native_plugins_without_a_python_twin_match_beancount() {
              Income:Gains  -1 EUR\n  Income:Gains\n",
             &[
                 "ledger.beancount:15: error[PLUGIN]: Invalid price vs. proceeds/gains: (26 USD) vs. (27.00 USD); difference: (-1.00 USD)",
+                "ledger.beancount:19: error[PLUGIN]: Invalid price vs. proceeds/gains: (39.999 USD) vs. (40.00 USD); difference: (-0.001 USD)",
                 "ledger.beancount:23: error[PLUGIN]: Invalid price vs. proceeds/gains: (13 USD) vs. (13 USD, 1 EUR); difference: (-1 EUR)",
             ],
         ),
         (
-            // The ledger's `tolerance_multiplier` decides (#2653): 5 lets
-            // proceeds 4 cents off pass and 11 cents off fail; the default
-            // 0.5 fails both.
+            // The former multiplier cannot hide either discrepancy.
             "sellgains",
             "option \"tolerance_multiplier\" \"5\"\n\
              2024-01-01 open Assets:Cash\n\
@@ -773,13 +761,12 @@ fn native_plugins_without_a_python_twin_match_beancount() {
              2024-01-05 * \"within five times the tolerance\"\n  Assets:Stock  -2 AAA {100 USD} @ 150 USD\n  Assets:Cash  300.04 USD\n  Income:Gains\n\
              2024-01-06 * \"beyond it\"\n  Assets:Stock  -2 AAA {100 USD} @ 150 USD\n  Assets:Cash  300.11 USD\n  Income:Gains\n",
             &[
+                "ledger.beancount:10: error[PLUGIN]: Invalid price vs. proceeds/gains: (300 USD) vs. (300.04 USD); difference: (-0.04 USD)",
                 "ledger.beancount:14: error[PLUGIN]: Invalid price vs. proceeds/gains: (300 USD) vs. (300.11 USD); difference: (-0.11 USD)",
             ],
         ),
         (
-            // A posting booking interpolated widens nothing (#2653): cash
-            // computed as `40.0` gives no slack, where the same cash written
-            // by hand allows 0.1.
+            // Inferred and written cash follow the same rule.
             "sellgains",
             "2024-01-01 open Assets:Cash\n\
              2024-01-01 open Assets:Stock\n\
@@ -788,13 +775,12 @@ fn native_plugins_without_a_python_twin_match_beancount() {
              2024-01-05 * \"interpolated cash\"\n  Assets:Stock  -3 AAA {10.0 USD} @ 13.33 USD\n  Assets:Cash\n  Income:Gains  -10 USD\n\
              2024-01-06 * \"written cash\"\n  Assets:Stock  -3 AAA {10.0 USD} @ 13.33 USD\n  Assets:Cash  40.0 USD\n  Income:Gains  -10 USD\n",
             &[
+                "ledger.beancount:13: error[PLUGIN]: Invalid price vs. proceeds/gains: (39.99 USD) vs. (40.0 USD); difference: (-0.01 USD)",
                 "ledger.beancount:9: error[PLUGIN]: Invalid price vs. proceeds/gains: (39.99 USD) vs. (40.0 USD); difference: (-0.01 USD)",
             ],
         ),
         (
-            // `inferred_tolerance_default` (#2653): a currency's default
-            // floors its tolerance, and `*` is the tolerance of a currency
-            // nothing else gives one; with no option all three fail.
+            // Both the wildcard and currency-specific defaults are inert.
             "sellgains",
             "option \"inferred_tolerance_default\" \"USD:0.05\"\n\
              option \"inferred_tolerance_default\" \"*:0.02\"\n\
@@ -808,12 +794,13 @@ fn native_plugins_without_a_python_twin_match_beancount() {
              2024-01-06 * \"within the default for the rest\"\n  Assets:Stock  -1 BBB {10 EUR} @ 13.03 EUR\n  Assets:Euro  13 EUR\n  Income:Gains\n\
              2024-01-07 * \"beyond it\"\n  Assets:Stock  -1 BBB {10 EUR} @ 13.05 EUR\n  Assets:Euro  13 EUR\n  Income:Gains\n",
             &[
+                "ledger.beancount:15: error[PLUGIN]: Invalid price vs. proceeds/gains: (300 USD) vs. (300.04 USD); difference: (-0.04 USD)",
+                "ledger.beancount:19: error[PLUGIN]: Invalid price vs. proceeds/gains: (13.03 EUR) vs. (13 EUR); difference: (0.03 EUR)",
                 "ledger.beancount:23: error[PLUGIN]: Invalid price vs. proceeds/gains: (13.05 EUR) vs. (13 EUR); difference: (0.05 EUR)",
             ],
         ),
         (
-            // `infer_tolerance_from_cost` (#2653): units written to one place
-            // imply a tolerance of 0.05 x 150 USD; whole units imply none.
+            // Writing trailing zeros on the units leaves the result unchanged.
             "sellgains",
             "option \"infer_tolerance_from_cost\" \"TRUE\"\n\
              2024-01-01 open Assets:Cash\n\
@@ -823,6 +810,7 @@ fn native_plugins_without_a_python_twin_match_beancount() {
              2024-01-05 * \"units to one place\"\n  Assets:Stock  -2.0 AAA {100 USD} @ 150 USD\n  Assets:Cash  300.04 USD\n  Income:Gains\n\
              2024-01-06 * \"whole units\"\n  Assets:Stock  -2 AAA {100 USD} @ 150 USD\n  Assets:Cash  300.04 USD\n  Income:Gains\n",
             &[
+                "ledger.beancount:10: error[PLUGIN]: Invalid price vs. proceeds/gains: (300.0 USD) vs. (300.04 USD); difference: (-0.04 USD)",
                 "ledger.beancount:14: error[PLUGIN]: Invalid price vs. proceeds/gains: (300 USD) vs. (300.04 USD); difference: (-0.04 USD)",
             ],
         ),
@@ -1236,7 +1224,7 @@ fn python_compat_reads_events_queries_and_prices() {
         .has(PYTHON_RAN)
         .has(
             "event location=Paris; query cash=SELECT account; price 5.00 USD; price 4 USD; \
-             price 3.333333333333333333333333333 USD",
+             price 10/3 USD",
         )
         .lacks("serialization error");
     // Returned unchanged, the entries are the ledger as written: the same
@@ -1572,7 +1560,7 @@ fn wasm_guests_cannot_import_host_functions() {
         (import "wasi_snapshot_preview1" "fd_read" (func (param i32 i32 i32 i32) (result i32)))
         (memory (export "memory") 1)
         (func (export "alloc") (param i32) (result i32) i32.const 0)
-        (func (export "__rustledger_abi_version") (result i32) i32.const 3)
+        (func (export "__rustledger_abi_version") (result i32) i32.const 4)
         (func (export "process") (param i32 i32) (result i64) i64.const 0)
         (func (export "identify") (param i32 i32) (result i64) i64.const 0)
         (func (export "extract") (param i32 i32) (result i64) i64.const 0)
@@ -1801,48 +1789,30 @@ PLUGINS
 const INTERPOLATED: &str =
     "units/Assets:Bank, price/Assets:Eur, cost/Assets:Stock, split/Equity:Open, split/Equity:Open";
 
-/// A Python plugin reporting the options and marks it reads, in beancount's
-/// shapes. Under bean-check (as module `inputs`) it reports
-/// [`python_inputs_report`] with [`INTERPOLATED`] word for word.
+/// Verify the retired options are absent and report interpolation marks.
 const INPUTS_PY: &str = "\
 import collections
 from beancount.core.data import Transaction, new_metadata
 Report = collections.namedtuple('Report', 'source message entry')
 __plugins__ = ['inputs']
 def inputs(entries, options_map):
-    tol = options_map['inferred_tolerance_default']
-    defaults = ', '.join(f'{c}={tol[c]!r}' for c in sorted(tol))
+    assert 'inferred_tolerance_default' not in options_map
+    assert 'tolerance_multiplier' not in options_map
+    assert 'infer_tolerance_from_cost' not in options_map
     marked = ', '.join(
         f'{e.narration}/{p.account}'
         for e in entries if isinstance(e, Transaction)
         for p in e.postings if p.meta and '__automatic__' in p.meta)
-    msg = (f\"conformance: Python plugin options: tolerance defaults {type(tol).__name__} [{defaults}], \"
-           f\"multiplier {options_map['tolerance_multiplier']!r}, \"
-           f\"deprecated multiplier {options_map['inferred_tolerance_multiplier']!r}, \"
-           f\"from cost {options_map['infer_tolerance_from_cost']!r}; interpolated: {marked}\")
+    msg = f\"conformance: Python interpolated: {marked}\"
     return entries, [Report(new_metadata('<inputs>', 0), msg, None)]
 ";
 
-/// What [`INPUTS_PY`] reports, with `interpolated` as its list. beancount's
-/// `options_map` holds `inferred_tolerance_default` as a dict of Decimals,
-/// and keeps the deprecated `inferred_tolerance_multiplier` at its default
-/// (setting it sets its alias `tolerance_multiplier`).
 fn python_inputs_report(interpolated: &str) -> String {
-    format!(
-        "conformance: Python plugin options: tolerance defaults dict \
-         [*=Decimal('0.5'), USD=Decimal('0.003')], multiplier Decimal('0.6'), \
-         deprecated multiplier Decimal('0.5'), from cost True; interpolated: {interpolated}"
-    )
+    format!("conformance: Python interpolated: {interpolated}")
 }
 
-/// What the WASM guest reports for [`INPUTS_LEDGER`], with `interpolated`
-/// as its list: the options as `PluginOptions` carries them, the marks as
-/// `PostingData::is_interpolated` reads them.
 fn wasm_inputs_report(interpolated: &str) -> String {
-    format!(
-        "conformance: WASM plugin options: tolerance defaults [*=0.5, USD=0.003], \
-         multiplier 0.6, from cost true; interpolated: {interpolated}"
-    )
+    format!("conformance: WASM interpolated: {interpolated}")
 }
 
 /// `dir/ledger.beancount` = [`INPUTS_LEDGER`] with `plugins` for its
@@ -1855,18 +1825,9 @@ fn write_inputs_ledger(dir: &Path, plugins: &str) {
     .unwrap();
 }
 
-/// `check`, `query` and `report` on a ledger whose plugins (the WASM guest,
-/// a Python plugin) report the tolerance options and interpolation marks
-/// they receive: every command gives each kind the ledger's options and
-/// booking's marks (#2653). Before, the options did not reach plugins at all
-/// (a WASM guest and a Python plugin had beancount's defaults, or no key)
-/// and no posting was marked.
-///
-/// `check --plugin x.wasm` runs its plugin on the finished ledger, after the
-/// loader has removed the marks: it gets the options and sees no posting
-/// interpolated, asserted here so a change to either is seen.
+/// Loader plugins see interpolation marks. A post-load plugin sees none.
 #[test]
-fn plugin_inputs_carry_tolerance_options_and_interpolation_marks() {
+fn plugin_inputs_omit_tolerances_and_keep_interpolation_marks() {
     if let Some(guests) = guests() {
         let dir = tempfile::tempdir().unwrap();
         install_wasm_plugin(dir.path(), guests);
@@ -1875,7 +1836,7 @@ fn plugin_inputs_carry_tolerance_options_and_interpolation_marks() {
             out.has(&wasm_inputs_report(INTERPOLATED))
                 .lacks("plugin execution failed");
             assert_eq!(
-                reported_list(&out, "conformance: WASM plugin options:"),
+                reported_list(&out, "conformance: WASM interpolated:"),
                 INTERPOLATED,
                 "{cmd}"
             );
@@ -1888,7 +1849,7 @@ fn plugin_inputs_carry_tolerance_options_and_interpolation_marks() {
         out.has(&wasm_inputs_report(""));
         // `has` matches a prefix, so compare the list itself: empty.
         assert_eq!(
-            reported_list(&out, "conformance: WASM plugin options:"),
+            reported_list(&out, "conformance: WASM interpolated:"),
             "",
             "{}",
             out.text
@@ -1902,7 +1863,7 @@ fn plugin_inputs_carry_tolerance_options_and_interpolation_marks() {
         for (cmd, out) in all_commands(dir.path()) {
             out.has(&python_inputs_report(INTERPOLATED));
             assert_eq!(
-                reported_list(&out, "conformance: Python plugin options:"),
+                reported_list(&out, "conformance: Python interpolated:"),
                 INTERPOLATED,
                 "{cmd}"
             );
@@ -2594,7 +2555,7 @@ fn wasm_module_text_in_load_errors_is_escaped() {
         (import "m\1b[2J\1b]0;pwned\07" "f" (func))
         (memory (export "memory") 1)
         (func (export "alloc") (param i32) (result i32) i32.const 0)
-        (func (export "__rustledger_abi_version") (result i32) i32.const 3)
+        (func (export "__rustledger_abi_version") (result i32) i32.const 4)
         (func (export "process") (param i32 i32) (result i64) i64.const 0)
         (func (export "identify") (param i32 i32) (result i64) i64.const 0)
         (func (export "extract") (param i32 i32) (result i64) i64.const 0)
@@ -2645,7 +2606,7 @@ fn wasm_importer_trap_and_decode_text_is_escaped() {
     let trap = r#"(module
         (memory (export "memory") 1)
         (func (export "alloc") (param i32) (result i32) i32.const 1024)
-        (func (export "__rustledger_abi_version") (result i32) i32.const 3)
+        (func (export "__rustledger_abi_version") (result i32) i32.const 4)
         (func (export "identify") (param i32 i32) (result i64) i64.const 0)
         (func (export "extract") (param i32 i32) (result i64) i64.const 0)
         (func (export "extract_enriched") (param i32 i32) (result i64) i64.const 0)
@@ -2658,7 +2619,7 @@ fn wasm_importer_trap_and_decode_text_is_escaped() {
   (data (i32.const 256) "\81\a7\6d\61\74\63\68\65\73\c3")
   (data (i32.const 512) "\83\aa\64\69\72\65\63\74\69\76\65\73\91\82\a4\64\61\74\65\aa\32\30\32\34\2d\30\31\2d\30\31\a4\74\79\70\65\ae\1b\5b\32\4a\1b\5d\30\3b\70\77\6e\65\64\07\a8\77\61\72\6e\69\6e\67\73\90\a6\65\72\72\6f\72\73\90")
   (func (export "alloc") (param i32) (result i32) i32.const 4096)
-  (func (export "__rustledger_abi_version") (result i32) i32.const 3)
+  (func (export "__rustledger_abi_version") (result i32) i32.const 4)
   (func (export "identify") (param i32 i32) (result i64) i64.const 1099511627786)
   (func (export "extract") (param i32 i32) (result i64) i64.const 2199023255620)
   (func (export "extract_enriched") (param i32 i32) (result i64) i64.const 2199023255620)

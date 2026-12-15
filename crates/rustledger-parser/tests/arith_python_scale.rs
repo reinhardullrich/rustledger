@@ -31,7 +31,6 @@ fn numbers_for(expr: &str) -> Vec<String> {
         match &d.value {
             Directive::Custom(c) => match &c.values[..] {
                 [MetaValue::Number(n)] => out.push(n.to_string()),
-                [MetaValue::Int(i)] => out.push(i.to_string()),
                 other => panic!("{expr}: custom values {other:?}"),
             },
             Directive::Transaction(t) => {
@@ -39,7 +38,7 @@ fn numbers_for(expr: &str) -> Vec<String> {
                 out.push(units.expect("units").number.to_string());
                 let price = t.postings[0].price.as_ref().and_then(|p| p.amount());
                 out.push(price.expect("price").number.to_string());
-                match t.postings[1].cost.as_ref().and_then(|c| c.number) {
+                match t.postings[1].cost.as_ref().and_then(|c| c.number.clone()) {
                     Some(CostNumber::PerUnit { value }) => out.push(value.to_string()),
                     other => panic!("{expr}: cost {other:?}"),
                 }
@@ -83,7 +82,7 @@ fn test_arith_expr_keeps_python_scale() {
 }
 
 /// A negated zero literal in a custom value is a positive zero: beancount
-/// 3.2.3 reads `custom "" -0.00` as `Decimal('0.00')`, `-0.00 USD` as
+/// 3.2.3 reads `custom "" -0.00` as `Number('0.00')`, `-0.00 USD` as
 /// `0.00 USD`.
 #[test]
 fn test_custom_negated_zero_is_unsigned() {

@@ -235,18 +235,14 @@ const TOLERANCE_PAD: &str = "2024-01-01 open Assets:A
 2024-01-10 balance Assets:A 100.00 USD
 ";
 
-/// The ledger's `tolerance_multiplier` reaches the pad rule, in the balance
-/// view and in validation alike (#2901). Verified with bean-check and
-/// bean-query 3.2.3: under `option "tolerance_multiplier" "2"` the 0.03
-/// difference is within 2 * 2 * 0.01, so nothing is padded and the pad is
-/// an `Unused Pad entry`; at the default 0.5 it pads 0.03.
+/// An explicit pad always posts the exact difference.
 #[test]
-fn test_balance_view_pads_with_the_ledgers_tolerance_multiplier() {
+fn test_balance_view_pad_ignores_legacy_multiplier() {
     let (padding, unused) = padding_and_unused(&format!(
         "option \"tolerance_multiplier\" \"2\"\n{TOLERANCE_PAD}"
     ));
-    assert!(padding.is_empty(), "nothing is padded: {padding:?}");
-    assert!(unused, "the pad is unused");
+    assert_eq!(padding, ["0.03 USD"]);
+    assert!(!unused);
 
     let (padding, unused) = padding_and_unused(TOLERANCE_PAD);
     assert_eq!(padding, ["0.03 USD"]);

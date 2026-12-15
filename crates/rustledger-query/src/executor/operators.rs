@@ -1,6 +1,6 @@
 //! Binary and unary operators, comparisons, and arithmetic operations.
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 
 use crate::ast::{BinaryOp, BinaryOperator, Expr, UnaryOp, UnaryOperator};
 use crate::error::QueryError;
@@ -162,8 +162,7 @@ impl Executor<'_> {
                 Ok(Value::Boolean(!b))
             }
             UnaryOperator::Neg => match val {
-                Value::Number(n) => Ok(Value::Number(-*n)),
-                Value::Integer(i) => Ok(Value::Integer(-*i)),
+                Value::Number(n) => Ok(Value::Number(-n.clone())),
                 _ => Err(QueryError::Type(
                     "negation requires numeric value".to_string(),
                 )),
@@ -180,9 +179,6 @@ impl Executor<'_> {
             (Value::Null, Value::Null) => true,
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Number(a), Value::Number(b)) => a == b,
-            (Value::Integer(a), Value::Integer(b)) => a == b,
-            (Value::Number(a), Value::Integer(b)) => *a == Decimal::from(*b),
-            (Value::Integer(a), Value::Number(b)) => Decimal::from(*a) == *b,
             (Value::Date(a), Value::Date(b)) => a == b,
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
             _ => false,
@@ -201,9 +197,6 @@ impl Executor<'_> {
     {
         let ord = match (left, right) {
             (Value::Number(a), Value::Number(b)) => a.cmp(b),
-            (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
-            (Value::Number(a), Value::Integer(b)) => a.cmp(&Decimal::from(*b)),
-            (Value::Integer(a), Value::Number(b)) => Decimal::from(*a).cmp(b),
             (Value::String(a), Value::String(b)) => a.cmp(b),
             (Value::Date(a), Value::Date(b)) => a.cmp(b),
             _ => return Err(QueryError::Type("cannot compare values".to_string())),
@@ -238,9 +231,6 @@ impl Executor<'_> {
     pub(super) fn value_less_than(&self, left: &Value, right: &Value) -> Result<bool, QueryError> {
         let ord = match (left, right) {
             (Value::Number(a), Value::Number(b)) => a.cmp(b),
-            (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
-            (Value::Number(a), Value::Integer(b)) => a.cmp(&Decimal::from(*b)),
-            (Value::Integer(a), Value::Number(b)) => Decimal::from(*a).cmp(b),
             (Value::String(a), Value::String(b)) => a.cmp(b),
             (Value::Date(a), Value::Date(b)) => a.cmp(b),
             // `false < true`, so `MAX` over booleans is `any` and `MIN` is
@@ -293,13 +283,10 @@ impl Executor<'_> {
         op: F,
     ) -> Result<Value, QueryError>
     where
-        F: FnOnce(Decimal, Decimal) -> Option<Decimal>,
+        F: FnOnce(Number, Number) -> Option<Number>,
     {
         let (a, b) = match (left, right) {
-            (Value::Number(a), Value::Number(b)) => (*a, *b),
-            (Value::Integer(a), Value::Integer(b)) => (Decimal::from(*a), Decimal::from(*b)),
-            (Value::Number(a), Value::Integer(b)) => (*a, Decimal::from(*b)),
-            (Value::Integer(a), Value::Number(b)) => (Decimal::from(*a), *b),
+            (Value::Number(a), Value::Number(b)) => (a.clone(), b.clone()),
             // NULL propagates through arithmetic (SQL/beanquery semantics) —
             // e.g. `safediv(...) * 100` where the division yielded NULL.
             (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
@@ -316,37 +303,9 @@ impl Executor<'_> {
         Ok(op(a, b).map_or(Value::Null, Value::Number))
     }
 
-    /// Modulo (`%`) matching beanquery/Python semantics.
-    ///
-    /// Integers use Python's FLOORED modulo (the result's sign follows the
-    /// divisor): `-5 % 3 == 1`, `5 % -3 == -1`. Decimal operands keep truncated
-    /// remainder, which matches Python's `Decimal.__mod__`. A zero divisor
-    /// yields NULL (consistent with division). The previous code applied
-    /// `Decimal::checked_rem` to integers too, giving the truncated (wrong) sign.
+    /// Exact truncated remainder for every numeric operand. A zero divisor yields NULL.
     pub(super) fn modulo_op(&self, left: &Value, right: &Value) -> Result<Value, QueryError> {
-        if let (Value::Integer(a), Value::Integer(b)) = (left, right) {
-            let (a, b) = (*a, *b);
-            if b == 0 {
-                return Ok(Value::Null);
-            }
-            // `i64::MIN % -1` overflows the truncated remainder but is
-            // mathematically 0 (every integer is divisible by -1), so map the
-            // overflow case to 0.
-            let Some(rem) = a.checked_rem(b) else {
-                return Ok(Value::Integer(0));
-            };
-            // Floored modulo: when the truncated remainder's sign differs from
-            // the divisor's, shift by the divisor. This `rem + b` cannot
-            // overflow — in the differing-sign branch `|rem| < |b|`, so the sum
-            // stays within range and takes the divisor's sign.
-            let result = if rem != 0 && (rem < 0) != (b < 0) {
-                rem + b
-            } else {
-                rem
-            };
-            return Ok(Value::Integer(result));
-        }
-        self.arithmetic_op(left, right, Decimal::checked_rem)
+        self.arithmetic_op(left, right, |a, b| a.checked_rem(b))
     }
 
     /// Convert a value to boolean using SQL/beanquery truthiness rules.
@@ -366,7 +325,6 @@ impl Executor<'_> {
             Value::Boolean(b) => *b,
             Value::Null => false,
             Value::String(s) => !s.is_empty(),
-            Value::Integer(i) => *i != 0,
             Value::Number(n) => !n.is_zero(),
             Value::StringSet(s) => !s.is_empty(),
             Value::Set(s) => !s.is_empty(),
@@ -566,22 +524,13 @@ impl Executor<'_> {
                     // give 2027-07-01, as bean-query does. `interval(365,
                     // 'day')` remains the explicit spelling of the same shift.
                     (Value::Date(d), other) | (other, Value::Date(d)) => {
-                        date_plus_days(*d, other, false).unwrap_or_else(|| {
-                            self.arithmetic_op(
-                                left,
-                                right,
-                                rustledger_core::checked_add_python_scale,
-                            )
-                        })
+                        date_plus_days(*d, other, false)
+                            .unwrap_or_else(|| self.arithmetic_op(left, right, |a, b| Some(a + b)))
                     }
-                    // Checked so a value-range overflow yields NULL (like
-                    // div-by-zero — see `arithmetic_op`) instead of panicking;
-                    // `rust_decimal` panics on raw `+`/`-`/`*` overflow.
-                    //
                     // Python scale semantics, so `0.00 + 1` is `1.00` as
                     // bean-query renders it, not `1` — the same rule SUM
-                    // accumulates by. See `rustledger_core::add_python_scale`.
-                    _ => self.arithmetic_op(left, right, rustledger_core::checked_add_python_scale),
+                    // accumulates by.
+                    _ => self.arithmetic_op(left, right, |a, b| Some(a + b)),
                 }
             }
             BinaryOperator::Sub => {
@@ -601,34 +550,16 @@ impl Executor<'_> {
                     // same answer `date_diff` gives, computed the same way so
                     // the two cannot drift -- and `date - n` shifts back
                     // (#2324). `n - date` stays an error, as in bean-query.
-                    (Value::Date(a), Value::Date(b)) => Ok(Value::Integer(i64::from(
+                    (Value::Date(a), Value::Date(b)) => Ok(Value::Number(Number::from(
                         a.since(*b).unwrap_or_default().get_days(),
                     ))),
-                    (Value::Date(d), other) => {
-                        date_plus_days(*d, other, true).unwrap_or_else(|| {
-                            self.arithmetic_op(
-                                left,
-                                right,
-                                rustledger_core::checked_sub_python_scale,
-                            )
-                        })
-                    }
-                    _ => self.arithmetic_op(left, right, rustledger_core::checked_sub_python_scale),
+                    (Value::Date(d), other) => date_plus_days(*d, other, true)
+                        .unwrap_or_else(|| self.arithmetic_op(left, right, |a, b| Some(a - b))),
+                    _ => self.arithmetic_op(left, right, |a, b| Some(a - b)),
                 }
             }
-            // Python's scale on a zero product, as `+` and `-` above: `0.00 * 2`
-            // is `0.00` in bean-query, where `checked_mul` gives `0`.
-            BinaryOperator::Mul => {
-                self.arithmetic_op(left, right, rustledger_core::checked_mul_python_scale)
-            }
-            // Python's ideal-exponent rule, same as AVG — see
-            // `rustledger_core::checked_div_python_scale`. Unlike `avg`, this
-            // operator DOES exist in bean-query, so the divergence was
-            // user-visible on both sides: `0.00 / 4` rendered `0` against its
-            // `0.00`, and `7 / 2` rendered `3.50` against its `3.5`.
-            BinaryOperator::Div => {
-                self.arithmetic_op(left, right, rustledger_core::checked_div_python_scale)
-            }
+            BinaryOperator::Mul => self.arithmetic_op(left, right, |a, b| Some(a * b)),
+            BinaryOperator::Div => self.arithmetic_op(left, right, |a, b| a.checked_div(b)),
             BinaryOperator::Mod => self.modulo_op(left, right),
         }
     }
@@ -653,10 +584,10 @@ impl Executor<'_> {
     /// cost: `GLD` and `VHT` lots mixed. Those sort alphabetically here, a
     /// deliberate divergence (#2445).
     pub(super) fn position_order(a: &Position, b: &Position) -> std::cmp::Ordering {
-        fn cost(p: &Position) -> (Decimal, &str) {
-            p.cost
-                .as_ref()
-                .map_or((Decimal::ZERO, ""), |c| (c.number, c.currency.as_str()))
+        fn cost(p: &Position) -> (Number, &str) {
+            p.cost.as_ref().map_or((Number::ZERO, ""), |c| {
+                (c.number.clone(), c.currency.as_str())
+            })
         }
         /// beancount's `CURRENCY_ORDER`, then the rest alphabetically.
         fn rank(currency: &str) -> (usize, &str) {
@@ -726,9 +657,6 @@ impl Executor<'_> {
             (Value::Null, _) => std::cmp::Ordering::Less,
             (_, Value::Null) => std::cmp::Ordering::Greater,
             (Value::Number(a), Value::Number(b)) => a.cmp(b),
-            (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
-            (Value::Number(a), Value::Integer(b)) => a.cmp(&Decimal::from(*b)),
-            (Value::Integer(a), Value::Number(b)) => Decimal::from(*a).cmp(b),
             (Value::String(a), Value::String(b)) => a.cmp(b),
             (Value::Date(a), Value::Date(b)) => a.cmp(b),
             (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),

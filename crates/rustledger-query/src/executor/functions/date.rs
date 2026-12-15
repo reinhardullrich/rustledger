@@ -39,9 +39,7 @@ impl Executor<'_> {
             }
             2 => {
                 let count = match args[0].clone() {
-                    Value::Integer(n) => n,
                     Value::Number(d) => {
-                        use rust_decimal::prelude::ToPrimitive;
                         // Reject decimals with fractional parts
                         if !d.fract().is_zero() {
                             return Err(QueryError::Type(
@@ -101,14 +99,9 @@ impl Executor<'_> {
             3 => {
                 // DATE(year, month, day)
                 let year = match args[0].clone() {
-                    Value::Integer(i) => i32::try_from(i)
-                        .map_err(|_| QueryError::Type("DATE: year out of range".to_string()))?,
-                    Value::Number(n) => {
-                        use rust_decimal::prelude::ToPrimitive;
-                        n.to_i32().ok_or_else(|| {
-                            QueryError::Type("DATE: year must be an integer".to_string())
-                        })?
-                    }
+                    Value::Number(n) if n.is_integer() => n.to_i32().ok_or_else(|| {
+                        QueryError::Type("DATE: year must be an integer".to_string())
+                    })?,
                     _ => {
                         return Err(QueryError::Type(
                             "DATE: year must be an integer".to_string(),
@@ -116,15 +109,9 @@ impl Executor<'_> {
                     }
                 };
                 let month = match args[1].clone() {
-                    Value::Integer(i) => u32::try_from(i).map_err(|_| {
-                        QueryError::Type("DATE: month must be a non-negative integer".to_string())
+                    Value::Number(n) if n.is_integer() => n.to_u32().ok_or_else(|| {
+                        QueryError::Type("DATE: month must be an integer".to_string())
                     })?,
-                    Value::Number(n) => {
-                        use rust_decimal::prelude::ToPrimitive;
-                        n.to_u32().ok_or_else(|| {
-                            QueryError::Type("DATE: month must be an integer".to_string())
-                        })?
-                    }
                     _ => {
                         return Err(QueryError::Type(
                             "DATE: month must be an integer".to_string(),
@@ -132,15 +119,9 @@ impl Executor<'_> {
                     }
                 };
                 let day = match args[2].clone() {
-                    Value::Integer(i) => u32::try_from(i).map_err(|_| {
-                        QueryError::Type("DATE: day must be a non-negative integer".to_string())
+                    Value::Number(n) if n.is_integer() => n.to_u32().ok_or_else(|| {
+                        QueryError::Type("DATE: day must be an integer".to_string())
                     })?,
-                    Value::Number(n) => {
-                        use rust_decimal::prelude::ToPrimitive;
-                        n.to_u32().ok_or_else(|| {
-                            QueryError::Type("DATE: day must be an integer".to_string())
-                        })?
-                    }
                     _ => return Err(QueryError::Type("DATE: day must be an integer".to_string())),
                 };
                 rustledger_core::naive_date(year, month, day)
@@ -177,7 +158,7 @@ impl Executor<'_> {
             // and the operator cannot answer one number two ways (#2324).
             other => match other.as_day_count() {
                 DayCount::Whole(days) => add_days(date, days)?,
-                // This used to run `Decimal::to_i64`, which TRUNCATES: a call
+                // This used to run `Number::to_i64`, which TRUNCATES: a call
                 // written `date_add(d, 0.5)` silently added no days at all,
                 // and `1.9` added one. bean-query refuses the call outright;
                 // saying why beats guessing which day the caller meant.
@@ -292,7 +273,7 @@ impl Executor<'_> {
             }
         };
 
-        Ok(Value::Integer(result))
+        Ok(Value::Number(result.into()))
     }
 
     /// Value-core for `PARSE_DATE` function (parse date with format).
@@ -358,7 +339,7 @@ impl Executor<'_> {
 
         let stride = match args[0].clone() {
             Value::String(s) => s,
-            Value::Integer(days) => format!("{days} days"),
+            Value::Number(days) if days.is_integer() => format!("{} days", days.normalize()),
             _ => {
                 return Err(QueryError::Type(
                     "DATE_BIN: first argument must be a stride string or integer days".to_string(),

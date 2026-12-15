@@ -1,16 +1,6 @@
-//! A per-unit number booking derives from a total is beancount's (#2652).
-//!
-//! beancount divides `total / |units|` with Python's `decimal` (28
-//! significant digits, half to even, the ideal exponent for an exact
-//! quotient); booking divided with `rust_decimal`, so `4 X {{10 USD}}` booked
-//! `2.50` where beancount books `2.5`, and `3 X {{10 USD}}` booked
-//! `3.3333333333333333333333333333` where beancount books
-//! `3.333333333333333333333333333`. Every expected string below is what
-//! `bean-query` (beancount 3.2.3) prints for `str(cost_number)` /
-//! `str(number(price))` on the same ledger, except where noted.
-//!
-//! What must NOT move is checked too: a lot's exact total, the sums its sales
-//! add up to, and lot matching, which compares by value (`2.5 == 2.50`).
+//! Total costs, compound costs and total prices must give exact unit values.
+//! Terminating results preserve written scale where applicable. Recurring
+//! results remain fractions through interpolation and reduction.
 
 use rustledger_core::{CostNumber, Directive, PriceKind, Transaction};
 use rustledger_loader::{Ledger, LoadOptions, load};
@@ -49,13 +39,16 @@ fn booked(ledger: &Ledger, narration: &str, currency: &str) -> (Option<String>, 
         .iter()
         .find(|p| p.amount().is_some_and(|a| a.currency.as_str() == currency))
         .unwrap_or_else(|| panic!("{narration}: no {currency} posting"));
-    let cost = posting.cost.as_deref().and_then(|c| match c.number? {
-        CostNumber::PerUnit { value } => Some(value.to_string()),
-        CostNumber::PerUnitFromTotal(b) => Some(b.per_unit.to_string()),
-        CostNumber::Total { .. } | CostNumber::Compound { .. } => {
-            panic!("{narration}: cost left unbooked: {c:?}")
-        }
-    });
+    let cost = posting
+        .cost
+        .as_deref()
+        .and_then(|c| match c.number.clone()? {
+            CostNumber::PerUnit { value } => Some(value.to_string()),
+            CostNumber::PerUnitFromTotal(b) => Some(b.per_unit.to_string()),
+            CostNumber::Total { .. } | CostNumber::Compound { .. } => {
+                panic!("{narration}: cost left unbooked: {c:?}")
+            }
+        });
     let price = posting.price.as_deref().map(|p| {
         assert_eq!(
             p.kind,
@@ -146,7 +139,7 @@ const LEDGER: &str = r#"
 "#;
 
 #[test]
-fn per_unit_numbers_derived_from_totals_are_beancounts() {
+fn per_unit_numbers_from_totals_are_exact() {
     let ledger = load_source(LEDGER);
     no_errors(&ledger);
     let cost = |n, c| booked(&ledger, n, c).0;
@@ -157,53 +150,39 @@ fn per_unit_numbers_derived_from_totals_are_beancounts() {
     // fractional divisor.
     assert_eq!(cost("t1", "AAA"), s("2.5"));
     assert_eq!(cost("t2", "BBB"), s("2.50"));
-    assert_eq!(cost("t3", "CCC"), s("3.333333333333333333333333333"));
+    assert_eq!(cost("t3", "CCC"), s("(10 / 3)"));
     assert_eq!(cost("t4", "DDD"), s("2.5"));
     assert_eq!(cost("t5", "EEE"), s("20"));
-    assert_eq!(cost("t6", "FFF"), s("14.28571428571428571428571429"));
-    // `{per # total}`: `(total + per × N) / N`, each step rounded in turn.
-    assert_eq!(cost("c1", "HHH"), s("1.333333333333333333333333333"));
+    assert_eq!(cost("t6", "FFF"), s("(100 / 7)"));
+    // Compound cost equals per-unit plus the lump sum divided by units.
+    assert_eq!(cost("c1", "HHH"), s("(4 / 3)"));
     assert_eq!(cost("c2", "III"), s("2.00"));
     assert_eq!(cost("c4", "KKK"), s("2.5"));
-    assert_eq!(cost("c6", "MMM"), s("4.433333333333333333333333333"));
-    // `@@`. p4 is beancount's `2E+1`: `Decimal` has no exponent, same value.
+    assert_eq!(cost("c6", "MMM"), s("(133 / 30)"));
+    // Total price divided by absolute units, including a short position.
     assert_eq!(price("p1", "NNN"), s("2.5"));
-    assert_eq!(price("p2", "OOO"), s("3.333333333333333333333333333"));
+    assert_eq!(price("p2", "OOO"), s("(10 / 3)"));
     assert_eq!(price("p3", "PPP"), s("2.50"));
     assert_eq!(price("p4", "QQQ"), s("20"));
-    assert_eq!(price("p5", "RRR"), s("3.333333333333333333333333333"));
+    assert_eq!(price("p5", "RRR"), s("(10 / 3)"));
     // An interpolated `{}` cost.
     assert_eq!(cost("i1", "TTT"), s("2.50"));
-    assert_eq!(cost("i2", "UUU"), s("3.333333333333333333333333333"));
-    // An interpolated `@` price: Python's scale when exact...
+    assert_eq!(cost("i2", "UUU"), s("(10 / 3)"));
+    // Interpolated unit prices retain the exact quotient.
     assert_eq!(price("i3", "VVV"), s("2.50"));
     assert_eq!(price("i5", "XXX"), s("2.5"));
-    // ...but deliberately NOT Python's 28 digits when inexact: beancount's
-    // `3.333333333333333333333333333` weighs 9.999999999999999999999999999
-    // and beancount reports its own interpolation as unbalanced. This one
-    // balances (`no_errors` above).
-    assert_eq!(price("i4", "WWW"), s("3.3333333333333333333333333333"));
+    assert_eq!(price("i4", "WWW"), s("(10 / 3)"));
     // A reduction of a `{{T}}` lot names the lot's per-unit cost, and a sale's
     // `@@` is the sale's per-unit price.
-    assert_eq!(cost("s1", "CCC"), s("3.333333333333333333333333333"));
+    assert_eq!(cost("s1", "CCC"), s("(10 / 3)"));
     assert_eq!(cost("s2", "AAA"), s("2.5"));
     assert_eq!(price("s2", "AAA"), s("3.25"));
 }
 
-/// What a `{{T}}` or compound lot cost, and what the sale that empties it
-/// takes, is the total written, whatever the per-unit cost rounds to (#2427).
-///
-/// The buys keep their total beside the per-unit cost (`PerUnitFromTotal`),
-/// as before #2652, and print it as written. The sale is compared by VALUE.
-/// Before #2652 it held only a per-unit cost, because
-/// `3 × 3.3333333333333333333333333333` (exactly 9.9999999999999999999999999999)
-/// is rounded to `10.000000000000000000000000000` by `checked_mul`, which the
-/// booker took for "the per-unit reproduces the total"; its exact total was
-/// then not 10 (`total_for` gave `None`). Now `3 × 3.333333333333333333333333333`
-/// visibly falls short, so the sale carries the lot's exact total, 10.
+/// Purchases and sales recover the exact cost, including recurring unit prices.
 #[test]
 fn lot_totals_stay_exact() {
-    use rustledger_core::Decimal;
+    use rustledger_core::Number;
     use std::str::FromStr;
     let ledger = load_source(LEDGER);
     no_errors(&ledger);
@@ -223,16 +202,16 @@ fn lot_totals_stay_exact() {
             .iter()
             .find(|p| p.amount().is_some_and(|a| a.currency.as_str() == currency))
             .expect("the posting");
-        let units = posting.amount().expect("booked units").number;
+        let units = posting.amount().expect("booked units").number.clone();
         let cost = posting
             .cost
             .as_deref()
-            .and_then(|c| c.number)
+            .and_then(|c| c.number.clone())
             .expect("a booked cost");
-        let got = cost.total_for(units).expect("a representable total");
+        let got = cost.total_for(units);
         assert_eq!(
             got,
-            Decimal::from_str(total).unwrap(),
+            Number::from_str(total).unwrap(),
             "{narration}: {cost:?}"
         );
         if written {

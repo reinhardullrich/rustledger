@@ -67,7 +67,7 @@ fn test_load_display_context_still_samples_a_discarded_transaction() {
     assert!(transactions(&ledger).is_empty());
     let shown = ledger
         .display_context
-        .format(rust_decimal::Decimal::new(1, 0), "USD");
+        .format(rustledger_core::Number::new(1, 0), "USD");
     assert_eq!(shown, "1.00000");
 }
 

@@ -13,7 +13,7 @@
 //! — so the order is defined for the aggregate path only. Measured against
 //! beanquery 0.2.0 / beancount 3.2.3.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 

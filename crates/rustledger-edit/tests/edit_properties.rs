@@ -51,19 +51,19 @@ fn meta_value(pick: u8) -> MetaValue {
     match pick % 7 {
         0 => MetaValue::String("plain".into()),
         1 => MetaValue::String("quote \" back \\ new\nline".into()),
-        2 => MetaValue::Number(rust_decimal::Decimal::new(-12345, 3)),
+        2 => MetaValue::Number(rustledger_core::Number::new(-12345, 3)),
         3 => MetaValue::Bool(true),
         4 => MetaValue::Date(NaiveDate::new(2024, 7, 4).expect("date")),
         5 => MetaValue::Account("Assets:Bank:Checking".into()),
-        _ => MetaValue::Amount(Amount::new(rust_decimal::Decimal::new(1050, 2), "EUR")),
+        _ => MetaValue::Amount(Amount::new(rustledger_core::Number::new(1050, 2), "EUR")),
     }
 }
 
 fn amount(pick: u8) -> Amount {
     match pick % 3 {
-        0 => Amount::new(rust_decimal::Decimal::new(-4200, 2), "USD"),
-        1 => Amount::new(rust_decimal::Decimal::new(7, 0), "HOOL"),
-        _ => Amount::new(rust_decimal::Decimal::new(123_456_789, 4), "BTC.X"),
+        0 => Amount::new(rustledger_core::Number::new(-4200, 2), "USD"),
+        1 => Amount::new(rustledger_core::Number::new(7, 0), "HOOL"),
+        _ => Amount::new(rustledger_core::Number::new(123_456_789, 4), "BTC.X"),
     }
 }
 

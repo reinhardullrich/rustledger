@@ -78,7 +78,7 @@ Assets:Business:Savings  DOES NOT VERIFY
   ^stmt-bizsavings-2026-11  2026-11-01..2026-11-30  statements/bizsavings-2026-11.json  1 line  would NOT settle
     matched: 1
     extra:     2026-11-14     3157.00 USD  WIRE IN CLIENT EXAMPLE LLC  ledger.beancount:355
-    balance: statement 1200.00 USD, ledger 4357.00 USD, difference 3157.00 USD (tolerance 0.010)
+    balance: statement 1200.00 USD, ledger 4357.00 USD, difference 3157.00 USD
     account id: ACT-SAVINGS agrees with `simplefin-id:`
   feed: account not in the feed
 
@@ -124,7 +124,7 @@ Liabilities:Card:Inverted  DOES NOT VERIFY
     missing:   2026-11-09      200.00 USD  PAYMENT THANK YOU (statement line 2)
     extra:     2026-11-03       75.20 USD  ACME HARDWARE #4  ledger.beancount:271
     extra:     2026-11-09     -200.00 USD  PAYMENT THANK YOU  ledger.beancount:290
-    balance: statement -124.80 USD, ledger -374.40 USD, difference -249.60 USD (tolerance 0.010)
+    balance: statement -124.80 USD, ledger -374.40 USD, difference -249.60 USD
     account id: ACT-CC agrees with `simplefin-id:`
   feed: account not in the feed
 
@@ -147,7 +147,7 @@ Liabilities:Card:Rewards  DOES NOT VERIFY
       line   2026-11-18       -2.90 USD  METRO TRANSIT (statement line 3)
       entry  2026-11-18       -2.90 USD  Metro Transit  ledger.beancount:400
       entry  2026-11-18       -2.90 USD  Metro Transit  ledger.beancount:405
-    balance: statement -223.32 USD, ledger -226.22 USD, difference -2.90 USD (tolerance 0.010)
+    balance: statement -223.32 USD, ledger -226.22 USD, difference -2.90 USD
     account id: ACT-b8ab95d1-096e-4854-8c3d-589dae58bd91 agrees with `simplefin-id:`
   feed: reaches the last statement (window from 2026-11-12, inferred from this account's earliest transaction)
 
@@ -157,7 +157,7 @@ Liabilities:Card:Travel  DOES NOT VERIFY
     matched: 4
     missing:   2026-11-24     -312.40 USD  SKYWAY AIRLINES (statement line 5)
     extra:     2026-11-14     -200.00 USD  Grand Hotel  ledger.beancount:339
-    balance: statement -1054.67 USD, ledger -942.27 USD, difference 112.40 USD (tolerance 0.010)
+    balance: statement -1054.67 USD, ledger -942.27 USD, difference 112.40 USD
     account id: ACT-33353f1f-dabf-4ac0-a445-c9175b11f9c3 agrees with `simplefin-id:`
   feed: reaches the last statement (window from 2026-11-13, inferred from this account's earliest transaction)
 
@@ -169,7 +169,7 @@ Liabilities:Loan:Auto  DOES NOT VERIFY
     account id: ACT-b3a66a14-1cde-4717-9dc4-4011c01a9060 agrees with `simplefin-id:`
   ^stmt-loan-2026-11  2026-11-01..2026-11-30  statements/loan-2026-11.json  2 lines  would NOT settle
     matched: 2
-    balance: statement -8224.64 USD, ledger -8249.64 USD, difference -25.00 USD (tolerance 0.010)
+    balance: statement -8224.64 USD, ledger -8249.64 USD, difference -25.00 USD
     account id: ACT-b3a66a14-1cde-4717-9dc4-4011c01a9060 agrees with `simplefin-id:`
     issue: the ledger opens at -8625.12 USD, the statement at -8600.12 USD
   chain: ^stmt-loan-2026-11 opens at -8600.12 USD, ^stmt-loan-2026-10 closed at -8625.12 USD (difference 25.00)

@@ -21,7 +21,7 @@
 //!
 //! Measured against beanquery 0.2.0.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, parse};
 

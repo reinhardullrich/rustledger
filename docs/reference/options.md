@@ -75,75 +75,10 @@ The values are case-sensitive, as in beancount and as an `open` directive's book
 
 ### use_total_cost_lot_matching
 
-> **Experimental.** This option comes from a beancount pull request that has not
-> been merged, [beancount#1055](https://github.com/beancount/beancount/pull/1055).
-> Until it is, `bean-check` and every other beancount tool reject a ledger that
-> sets it as an unknown option, so a ledger that turns it on can no longer be
-> checked by beancount. Its name, default and behavior follow #1055 and may
-> change with it.
+When enabled, a sale from one lot keeps the stated total in the booked cost.
+The unit cost times the number of units sold must always equal that total exactly.
+A rounded figure cannot select a lot. Use its date or label to identify it.
 
-Match a total-cost reduction (<span v-pre>`{{...}}`</span>) to its lot at the precision the total is
-written to, rather than by its exact per-unit value.
-
-```beancount
-option "use_total_cost_lot_matching" "TRUE"
-```
-
-A brokerage statement reports a lot's basis to the cent. Divide that total over
-fractional units and you get a per-unit value no lot was bought at, so a sale
-written with the statement's rounded total finds no lot, or finds two when two
-lots round to it:
-
-```beancount
-2015-10-01 * "Dividend reinvestment"
-  Assets:Account1      1.234 HOOL {{123.45 USD}}   ; 100.0405186… USD a share
-  Assets:Other       -123.45 USD
-
-2015-10-02 * "Sell one share"
-  Assets:Account1         -1 HOOL {{100.04 USD}}   ; no lot is at 100.04
-  Assets:Other        100.04 USD
-```
-
-Without the option this sale fails with "No matching lot" (`E4001`). With it:
-
-- **Matching.** A lot matches when its per-unit cost times the units sold comes
-  to within one unit in the last decimal place of the stated total, edge
-  included: `|per-unit × units − T| ≤ 10^−(T's decimal places)`. The purchase's
-  total and the sale's were each rounded to the statement's precision, by up to
-  half a unit apiece, so together they can be a whole unit apart: two shares
-  bought for <span v-pre>`{{200.00 USD}}`</span> can sell one as <span v-pre>`{{100.01 USD}}`</span>, but not as
-  <span v-pre>`{{100.02 USD}}`</span>. `100.04` is read to the cent, `100` to the unit and `100.010` to
-  the tenth of a cent; no precision is assumed. The product is computed
-  exactly, not rounded to 28 significant digits first, so a lot a hair more
-  than one unit away does not match.
-- **The closest lot.** When several lots match, only those whose per-unit cost
-  is closest to the total divided by the units are kept. A tie, two lots equally
-  far on either side, goes to the booking method: `STRICT` reports an ambiguous
-  match (`E4003`), `FIFO` takes the oldest lot, and so on.
-- **Weight.** A sale that takes a single lot weighs the total as written
-  (`-100.04 USD` above), not the lot's per-unit cost times the units.
-- **Lot identity.** The sale keeps the lot's own per-unit cost, date and label,
-  so it reduces that lot. The stated total is never part of a lot's identity.
-
-It applies to a reduction written with a total and nothing per unit (<span v-pre>`{{T}}`</span>, or
-`{# T}`) on an account booked `STRICT`, `STRICT_WITH_SIZE`, `FIFO`, `LIFO` or
-`HIFO`. A per-unit cost (`{100.04 USD}`) still names its lot exactly, and
-`AVERAGE`, `NONE` and `{*}` are unchanged. Like `booking_method`, it is read
-from the top-level file only. It is off by default, and then booking is exactly
-what it was without the option.
-
-Plugins (`implicit_prices`, `sell_gains`, and any plugin that rewrites the sale)
-see and return such a sale's booked cost under the option, and so do the
-plugins the FFI component runs for a host (`load-file`'s and `session.from-file`'s
-`plugins`). The component reports the option as `ledger-options.use-total-cost-lot-matching`
-(contract `rustledger:ledger@5.x`). Its functions that take directives back from
-the host accept such a sale when told the ledger sets it: `session.from-entries-with-options`
-and that session's `dedup` read the field of the options they hold (a session
-loaded from source or a file holds the ledger's own), and `builder.create`,
-`create-batch`, `clamp`, `query-entries` and `format.format-entry`, `format-entries`
-and `format-loaded` take a `use-total-cost-lot-matching` parameter. Pass the value
-the load reported. Without it they check a booked cost as strictly as a ledger
-without the option, and refuse or skip a sale booked this way.
 
 ### Account-name options
 
@@ -296,26 +231,35 @@ Groups are three digits, which is all the parser accepts. Other conventions
 (Indian lakh grouping, for instance) would need a grammar change first — the
 formatter must never emit text its own parser rejects.
 
-### inferred_tolerance_default
+### Exact balances and broker rounding
 
-Default tolerance for a transaction's balance check, per currency. Repeat the option for several currencies.
-
-```beancount
-option "inferred_tolerance_default" "USD:0.01"
-option "inferred_tolerance_default" "*:0.005"
-```
-
-A named currency's value is a minimum: a transaction mentioning `USD` balances within at least 0.01 USD, or more if its amounts' precision allows more. The `*` value is a fallback, as in beancount: it applies only to a currency the transaction gives no tolerance at all, for example one whose amounts are all integers. It does not loosen a currency whose tolerance is inferred from its amounts.
-
-The value is `CURRENCY:NUMBER`, split at the last colon followed by a number, so `A:B:0.01` sets currency `A:B`. A sign is invalid, and so is text after the number ([E7002](errors.md#e7002-invalid-option-value)). `display_precision` reads its value the same way.
-
-### inferred_tolerance_multiplier
-
-Multiplier for inferred tolerances. This name is deprecated (warning `E7004`); use `tolerance_multiplier` instead.
+Every transaction must balance exactly in each weight currency. Check a statement
+difference for a missing fee, a wrong price or a missing transaction. If the broker
+rounded the cash amount, open a rounding account once and add a blank posting on
+the specific transaction.
 
 ```beancount
-option "tolerance_multiplier" "1.1"
+2025-01-01 open Assets:Broker XYZ
+2025-01-01 open Assets:Cash EUR
+2025-01-01 open Expenses:Rounding EUR
+
+2025-01-02 * "Broker statement"
+  Assets:Broker  3 XYZ {3.333 EUR}
+  Assets:Cash  -10.00 EUR
+  Expenses:Rounding
 ```
+
+The cost is 9.999 EUR. The blank posting receives 0.001 EUR. Without that
+posting the transaction fails with E3001. A blank posting accepts the entire
+difference, so only add one after checking the cause. Specify a currency on
+each blank posting if different currencies have separate differences.
+Only one unknown amount can be solved per currency. If a sale has both a
+gain and a rounding difference, supply one of the two amounts.
+
+The parser still recognizes legacy tolerance options and `~` annotations.
+They never relax a check or change an inferred number. A balance mismatch
+always uses E2001. The `account_rounding` option never inserts postings.
+
 
 ## Plugin Options
 
@@ -330,7 +274,7 @@ option "plugin_processing_mode" "raw"
 Values:
 
 - `default`: Normal processing. Pads are padded, `balance` assertions are checked, `document` files are looked for, `option "documents"` directories are searched, and `check --auto` adds its plugins.
-- `raw`: Only the plugins the file declares run, as in beancount. A `pad` pads nothing and is never reported unused (`E2003`) or padding a lot held at cost (`E2005`). A `balance` is not checked (`E2001`, `E2002`). A `document`'s file is not looked for (`E8001`). No documents are discovered, and `--auto` adds nothing. The rest of validation still runs: the accounts these directives name, a balance's currency, and duplicate balance assertions (`E2006`).
+- `raw`: Only the plugins the file declares run, as in beancount. A `pad` pads nothing and is never reported unused (`E2003`) or padding a lot held at cost (`E2005`). A `balance` is not checked (`E2001`). A `document`'s file is not looked for (`E8001`). No documents are discovered, and `--auto` adds nothing. The rest of validation still runs: the accounts these directives name, a balance's currency, and duplicate balance assertions (`E2006`).
 
   Every surface follows `raw`: `check`, `query`, `report`, `lint`, the LSP, and the WASM and FFI validation and queries. None of them adds a pad's padding to its account, as `bean-query` adds none in `raw` mode. The one exception is the FFI's queries over entries the host hands in (`query-entries`, `session.from-entries-with-options`): the WIT options carry no mode, so they pad as the default mode does.
 
@@ -376,7 +320,7 @@ directory below the filesystem root.
 | `title` | string | - | Ledger title |
 | `operating_currency` | string | - | Primary currency (can specify multiple) |
 | `booking_method` | string | STRICT | Lot booking method |
-| `use_total_cost_lot_matching` | bool | FALSE | **Experimental** (beancount#1055, unknown to bean-check): match <span v-pre>`{{...}}`</span> reductions at the total's precision |
+| `use_total_cost_lot_matching` | bool | FALSE | Keep an exact stated total on a single-lot sale |
 | `render_commas` | bool | FALSE | Thousand separators |
 | `name_assets` | string | Assets | Assets root name |
 | `name_liabilities` | string | Liabilities | Liabilities root name |
@@ -391,11 +335,11 @@ directory below the filesystem root.
 | `account_unrealized_gains` | string | - | Unrealized gains account |
 | `account_rounding` | string | - | Rounding errors account (accepted; inert, as in beancount 3) |
 | `conversion_currency` | string | - | Currency for conversions |
-| `inferred_tolerance_default` | string | - | Balance tolerance |
-| `inferred_tolerance_multiplier` | decimal | 0.5 | Tolerance multiplier (deprecated; renamed to `tolerance_multiplier`) |
-| `tolerance_multiplier` | decimal | 0.5 | Tolerance multiplier |
-| `infer_tolerance_from_cost` | bool | FALSE | Infer tolerance from cost and price (each contribution capped at 0.5, as in beancount) |
-| `use_precise_interpolation` | bool | FALSE | Accepted; rustledger always interpolates precisely |
+| `inferred_tolerance_default` | string | inactive | Legacy currency example, checked for syntax and ignored |
+| `tolerance_multiplier` | number | inactive | Checked for numeric syntax and ignored |
+| `inferred_tolerance_multiplier` | number | inactive | Deprecated and ignored after syntax checking |
+| `infer_tolerance_from_cost` | bool | inactive | Ignored because every cost must match exactly |
+| `use_precise_interpolation` | bool | inactive | Ignored because interpolation is exact |
 | `insert_pythonpath` | bool | FALSE | Accepted for compatibility; no effect in rledger |
 | `display_precision` | string | - | Per-currency display precision (e.g. `USD:0.01`) |
 | `allow_pipe_separator` | bool | FALSE | Allow pipe separator (deprecated) |

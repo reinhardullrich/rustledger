@@ -1,6 +1,28 @@
-# Decimal Arithmetic and Precision Specification
+# Exact ledger numbers
 
-This document specifies decimal number handling, precision rules, and tolerance calculations.
+The Rust application uses `rustledger_core::Number` for amounts, prices,
+costs, rates and intermediate calculations. Only its private implementation
+chooses between compact decimals, wide decimals and reduced fractions.
+Callers use the same operations for every value. The former `Decimal` alias
+has been removed.
+
+```rust
+use rustledger_core::Number;
+
+let per_share = Number::from(100) / 3;
+let saved = per_share.to_string();
+assert_eq!(saved.parse::<Number>().unwrap() * 3, Number::from(100));
+```
+
+A nonzero residual fails validation. To record a confirmed statement
+difference, include an explicit blank rounding posting on that transaction.
+Keep the exact result in the journal and round a copy for display.
+See the [current arithmetic and serialization rules](../../docs/reference/compatibility.md#p10-numbers-beyond-28-digits).
+
+## Historical fixed-decimal design
+
+The remainder of this document describes the former implementation.
+Its limits, tolerance rules and examples do not apply to this fork.
 
 ## Why Decimals, Not Floats
 

@@ -59,15 +59,15 @@ impl Executor<'_> {
                 // column (1-based), matching beanquery / SQL. Without this the
                 // integer is treated as a constant expression and silently
                 // no-ops the sort.
-                Expr::Literal(Literal::Integer(n)) => {
-                    let n = *n;
-                    if n < 1 || (n as usize) > visible_cols {
-                        return Err(QueryError::Evaluation(format!(
+                Expr::Literal(Literal::Number(n)) if n.is_integer() => n
+                    .to_usize()
+                    .and_then(|p| p.checked_sub(1))
+                    .filter(|&idx| idx < visible_cols)
+                    .ok_or_else(|| {
+                        QueryError::Evaluation(format!(
                             "ORDER BY position {n} is out of range (1..={visible_cols})"
-                        )));
-                    }
-                    (n as usize) - 1
-                }
+                        ))
+                    })?,
                 // Case-insensitive fallback: result headers are the column's
                 // own (lowercase) name since #2164, so `ORDER BY DATE` must
                 // still find the `date` column. bean-query accepts this.
@@ -300,7 +300,7 @@ impl Executor<'_> {
         // Collect unique pivot values. Linear-scan dedup via structural
         // PartialEq — pivot values are typically small (handful of
         // currencies), and `Value` doesn't implement `Hash` because
-        // some inner types (Decimal, Inventory) don't, so a pure
+        // some inner types (Number, Inventory) don't, so a pure
         // hash-based dedup either risks 2⁻⁶⁴ collisions (false-merging
         // distinct values) or requires a wrapper type. Structural eq
         // sidesteps both.
@@ -472,29 +472,13 @@ impl Executor<'_> {
                         ))
                     })
             }
-            Expr::Literal(Literal::Integer(n)) => {
-                let idx = (*n as usize).saturating_sub(1);
-                if idx < result.columns.len() {
-                    Ok(idx)
-                } else {
-                    Err(QueryError::Evaluation(format!(
-                        "PIVOT BY column index {n} out of range"
-                    )))
-                }
-            }
-            Expr::Literal(Literal::Number(n)) => {
-                // Defensive: literal whole numbers parse as Integer (issue #938),
-                // so this arm is only reachable for fractional literals like `1.0`.
-                use rust_decimal::prelude::ToPrimitive;
-                let idx = n.to_usize().unwrap_or(0).saturating_sub(1);
-                if idx < result.columns.len() {
-                    Ok(idx)
-                } else {
-                    Err(QueryError::Evaluation(format!(
-                        "PIVOT BY column index {n} out of range"
-                    )))
-                }
-            }
+            Expr::Literal(Literal::Number(n)) if n.is_integer() => n
+                .to_usize()
+                .and_then(|p| p.checked_sub(1))
+                .filter(|&idx| idx < result.columns.len())
+                .ok_or_else(|| {
+                    QueryError::Evaluation(format!("PIVOT BY column index {n} out of range"))
+                }),
             Expr::Function(func) => {
                 // Two-tier resolution matching `sort_results`'s ORDER BY
                 // logic: try the bare function name first (e.g.
@@ -541,7 +525,6 @@ impl Executor<'_> {
         match val {
             Value::String(s) => s.clone(),
             Value::Number(n) => n.to_string(),
-            Value::Integer(i) => i.to_string(),
             Value::Date(d) => d.to_string(),
             Value::Boolean(b) => b.to_string(),
             Value::Amount(a) => format!("{} {}", a.number, a.currency),

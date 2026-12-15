@@ -10,7 +10,7 @@
 //! # Why these tests assert on the message, not just the exit code
 //!
 //! The obvious fix — saturate instead of panicking — was implemented and
-//! REJECTED (PR #1890). `Decimal::MIN == -Decimal::MAX` exactly, so a clamped
+//! REJECTED (PR #1890). `Number::MIN == -Number::MAX` exactly, so a clamped
 //! debit and a clamped credit cancel to a residual of *precisely zero*: a
 //! ledger off by 1e40 passed `check` with exit 0. Asserting only "doesn't
 //! panic" would have passed that build. Every test here therefore pins WHAT is
@@ -123,7 +123,7 @@ fn oversized_sum_reports_the_exact_residual() {
     assert_reported_not_panicked(code, &out, "oversized sum");
     assert!(
         out.contains("80000000000000000000000000000"),
-        "the residual must be reported exactly (8e28, past the Decimal \
+        "the residual must be reported exactly (8e28, past the Number \
          ceiling) — a clamped one would read 7.92...e28 or zero:\n{out}"
     );
 }
@@ -162,30 +162,18 @@ fn unbalanced_reports_the_exact_residual_like_beancount() {
     );
 }
 
-/// An elided posting whose amount cannot be represented.
-///
-/// Here there is no correct number to report — the amount would be WRITTEN
-/// INTO the posting and thereafter indistinguishable from user input — so this
-/// is the case that must be refused rather than escalated.
+/// Verify the interpolated leg against an independent balance assertion.
 #[test]
-fn unrepresentable_interpolation_is_refused() {
+fn wide_interpolation_is_exact() {
     let (code, out) = check(
         "2024-01-01 open Assets:Stock\n\
          2024-01-01 open Assets:Cash\n\
          2024-02-01 * \"elided counter-posting\"\n\
         \x20 Assets:Stock  10000000000000000 HOOL {10000000000000.00 USD}\n\
-        \x20 Assets:Cash\n",
+         \x20 Assets:Cash\n\
+         2024-02-02 balance Assets:Cash -100000000000000000000000000000 USD\n",
     );
-    assert_reported_not_panicked(code, &out, "unrepresentable interpolation");
-    assert!(
-        out.contains("representable range") || out.contains("cannot be computed"),
-        "expected an out-of-range diagnostic naming the limit:\n{out}"
-    );
-    assert!(
-        !out.contains("79228162514264337593543950335"),
-        "a clamped Decimal::MAX must never reach the user as a posting \
-         amount:\n{out}"
-    );
+    assert_eq!(code, 0, "{out}");
 }
 
 /// Selling a lot whose cost basis (`units × cost`) leaves the range.
@@ -194,24 +182,21 @@ fn unrepresentable_interpolation_is_refused() {
 /// attempt left panicking, because its integration test used these very
 /// numbers but only exercised `at_cost`, never the sell side.
 #[test]
-fn oversized_cost_basis_on_reduction_is_reported() {
+fn wide_reduction_reports_the_actual_residual() {
     let (code, out) = check(
         "2024-01-01 open Assets:Stock\n\
          2024-01-01 open Assets:Cash\n\
          2024-02-01 * \"buy\"\n\
         \x20 Assets:Stock  10000000000000000 HOOL {10000000000000.00 USD}\n\
-        \x20 Assets:Cash  -10000000000000000 CASHU\n\
+         \x20 Assets:Cash  -100000000000000000000000000000 USD\n\
          2024-03-01 * \"sell\"\n\
         \x20 Assets:Stock -10000000000000000 HOOL {}\n\
         \x20 Assets:Cash   10000000000000000 USD\n",
     );
-    // The sale's cash is in the lot's cost currency: beside cash in another
-    // one, the `{}` takes that currency and matches no lot before the reduce
-    // path is reached (#2571).
-    assert_reported_not_panicked(code, &out, "oversized cost basis");
+    assert_reported_not_panicked(code, &out, "wide sale imbalance");
     assert!(
-        out.contains("representable range"),
-        "expected the out-of-range diagnostic from the reduce path:\n{out}"
+        out.contains("residual -99999999999990000000000000000.00 USD"),
+        "{out}"
     );
 }
 
@@ -246,16 +231,9 @@ fn ordinary_amounts_are_untouched() {
     );
 }
 
-/// A pad that cannot be applied must leave NEITHER account changed.
-///
-/// A pad is two halves of one entry. When the source half overflows after the
-/// target half succeeded, an earlier version left the target credited, emitted
-/// no synthetic transaction, and reported the error — so a LATER assertion on
-/// the target passed off a pad that never happened. Sabotage-verified: dropping
-/// the undo makes the final assertion report
-/// `expected 0 USD, got 40000000000000000000000000000 USD`.
+/// The pad crosses the former limit on the source side. Check both balances.
 #[test]
-fn a_failed_pad_credits_neither_account() {
+fn wide_pad_updates_both_accounts() {
     let (code, out) = check(
         "2024-01-01 open Assets:A\n\
          2024-01-01 open Assets:Big\n\
@@ -265,18 +243,10 @@ fn a_failed_pad_credits_neither_account() {
         \x20 Equity:O    -70000000000000000000000000000 USD\n\
          2024-02-01 pad Assets:A Equity:O\n\
          2024-03-01 balance Assets:A  40000000000000000000000000000 USD\n\
-         2024-04-01 balance Assets:A  0 USD\n",
+         2024-04-01 balance Assets:A  40000000000000000000000000000 USD\n\
+         2024-04-01 balance Equity:O -110000000000000000000000000000 USD\n",
     );
-    assert_reported_not_panicked(code, &out, "unappliable pad");
-    assert!(
-        out.contains("E4004"),
-        "the pad that could not be applied must be reported:\n{out}"
-    );
-    assert!(
-        !out.contains("E2001") && !out.contains("Balance failed"),
-        "the target must not keep a credit from a pad that was never emitted — \
-         the closing `balance Assets:A 0 USD` proves it was undone:\n{out}"
-    );
+    assert_eq!(code, 0, "{out}");
 }
 
 /// A transaction that BALANCES but whose running sum overflows partway.
@@ -315,23 +285,18 @@ fn intermediate_overflow_in_a_balanced_transaction_is_clean() {
     );
 }
 
-/// A compound cost `{a # b}`, whose `N*a + b` normalization multiplies two
-/// user-supplied numbers.
-///
-/// Found only after the panic sweep was rebuilt: the first sweep assigned its
-/// binary path with `BIN=$(cargo build ...; echo path)`, which captured the
-/// build banner, so every invocation failed with "command not found" and the
-/// run reported zero panics while testing nothing.
+/// Compound cost adds 4e28 to the 1e29 product.
 #[test]
-fn compound_cost_normalization_is_reported() {
+fn wide_compound_cost_preserves_the_total() {
     let (code, out) = check(
         "2024-01-01 open Assets:S\n\
          2024-01-01 open Assets:C\n\
          2024-02-01 * \"compound cost\"\n\
         \x20 Assets:S  10000000000000000 HOOL {10000000000000.00 # 40000000000000000000000000000 USD}\n\
-        \x20 Assets:C\n",
+         \x20 Assets:C\n\
+         2024-02-02 balance Assets:C -140000000000000000000000000000 USD\n",
     );
-    assert_reported_not_panicked(code, &out, "compound cost");
+    assert_eq!(code, 0, "{out}");
 }
 
 /// BQL surfaces are reachable from ledger input too, and a query cell showing
@@ -361,12 +326,9 @@ fn bql_cost_and_value_report_instead_of_panicking() {
     }
 }
 
-/// The register's running total is its own accumulator (#2741): two legs the
-/// loader is happy with (each account holds 4e28) sum past the ceiling in the
-/// unfiltered total, because it walks every posting. `Decimal`'s `+` would
-/// PANIC there; the report must be refused instead.
+/// Two separate asset accounts take the running total beyond the compact range.
 #[test]
-fn a_running_total_past_the_ceiling_is_reported_not_panicked() {
+fn wide_running_total_prints_in_full() {
     let (code, out) = report(
         "2024-01-01 open Assets:A\n\
          2024-01-01 open Assets:B\n\
@@ -379,11 +341,8 @@ fn a_running_total_past_the_ceiling_is_reported_not_panicked() {
         \x20 Equity:E2  -40000000000000000000000000000 USD\n",
         &["register"],
     );
-    assert_reported_not_panicked(code, &out, "running total past the ceiling");
-    assert!(
-        out.contains("exceeds the representable range"),
-        "expected the range diagnostic naming the limit:\n{out}"
-    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("| 80000000000000000000000000000 USD"), "{out}");
 }
 
 /// The same ledger, but the total walks only the postings `--account`

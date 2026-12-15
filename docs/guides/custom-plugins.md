@@ -33,9 +33,8 @@ the ~50 lines of boilerplate the long-form walkthrough below covers.
 Build against the `rustledger-plugin-types` release that matches the
 `rledger` you run it under: the host checks the plugin's ABI version when it
 loads it and refuses a plugin built for another one. The current ABI is
-version 3 (`rustledger-plugin-types` 0.25), which gives plugins the ledger's
-tolerance options and lets them tell which postings booking interpolated
-(`PostingData::is_interpolated`).
+version 3 (`rustledger-plugin-types` 0.25). The field `PostingData::is_interpolated`
+identifies an inferred amount. The old tolerance fields are inert.
 
 ```toml
 # Cargo.toml
@@ -266,10 +265,7 @@ struct Options {
     operating_currencies: Vec<String>,
     title: Option<String>,
     account_types: AccountTypes,
-    // The ledger's tolerance options: `(currency, number)` pairs sorted by
-    // currency (`*` is the default for every currency), the multiplier as
-    // a decimal string ("0.5" unless the ledger sets one), and whether
-    // costs and prices widen the tolerance.
+    // The host sends empty defaults, a zero multiplier and false.
     inferred_tolerance_default: Vec<(String, String)>,
     tolerance_multiplier: String,
     infer_tolerance_from_cost: bool,
@@ -545,7 +541,7 @@ fn process_directives(input: PluginInput) -> PluginOutput {
 | Field | Type | Description |
 |-------|------|-------------|
 | `directives` | `Vec<Directive>` | All directives from the ledger |
-| `options` | `Options` | Ledger options: operating currencies, title, account roots, tolerance options |
+| `options` | `Options` | Ledger options: operating currencies, title, account roots, legacy fields |
 | `config` | `Option<String>` | Configuration string from plugin directive |
 
 A posting booking interpolated (its units, cost or price number solved
@@ -613,7 +609,7 @@ mod tests {
                     expenses: "Expenses".to_string(),
                 },
                 inferred_tolerance_default: vec![],
-                tolerance_multiplier: "0.5".to_string(),
+                tolerance_multiplier: "0".to_string(),
                 infer_tolerance_from_cost: false,
             },
             config: None,

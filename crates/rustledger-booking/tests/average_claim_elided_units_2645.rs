@@ -8,11 +8,11 @@
 //! never booked. Both booking entry points now check it once its units are
 //! known, against the pool `apply` reduces, by the rule `book` uses.
 
-use rust_decimal_macros::dec;
 use rustledger_booking::{BookingEngine, BookingError};
+use rustledger_core::dec;
 use rustledger_core::{
-    Amount, BookingError as CoreError, BookingMethod, CostNumber, CostSpec, Decimal,
-    IncompleteAmount, Posting, Transaction,
+    Amount, BookingError as CoreError, BookingMethod, CostNumber, CostSpec, IncompleteAmount,
+    Number, Posting, Transaction,
 };
 
 fn date(d: u32) -> rustledger_core::NaiveDate {
@@ -39,7 +39,7 @@ fn engine(method: BookingMethod) -> BookingEngine {
 }
 
 /// `Assets:B  X {<cost> <currency>}`, units elided, against `cash` USD.
-fn elided_sale(cost: Decimal, currency: &str, cash: Decimal) -> Transaction {
+fn elided_sale(cost: Number, currency: &str, cash: Number) -> Transaction {
     let mut sale = Posting::new("Assets:B", Amount::new(dec!(0), "X")).with_cost(
         CostSpec::empty()
             .with_number(CostNumber::PerUnit { value: cost })
@@ -78,34 +78,34 @@ fn the_issue_case_is_refused() {
         BookingMethod::Average,
         &elided_sale(dec!(999.00), "USD", dec!(999.00)),
     )
-    .expect_err("999.00 is not the pool's 106.67");
+    .expect_err("999.00 differs from the exact pool cost");
     assert_eq!(
         err,
         CoreError::AverageSpecMismatch {
             currency: "X".into(),
             stated: Amount::new(dec!(999.00), "USD"),
-            pool: Amount::new(dec!(106.67), "USD"),
+            pool: Amount::new(dec!(320) / dec!(3), "USD"),
             total: false,
         }
     );
 }
 
-/// The rule is #2603's: a correct rounding of the exact pool at the
-/// precision written holds, anything else is refused.
+/// An inferred quantity must satisfy the same exact cost claim as a written one.
 #[test]
-fn a_correct_rounding_holds_and_nothing_else_does() {
+fn only_the_exact_average_cost_holds() {
     for (claim, holds) in [
-        (dec!(106.67), true),
-        (dec!(107), true),
-        (dec!(106.7), true),
-        (dec!(106.666667), true),
+        (dec!(320) / dec!(3), true),
+        (dec!(106.67), false),
+        (dec!(107), false),
+        (dec!(106.7), false),
+        (dec!(106.666667), false),
         (dec!(106.66), false),
         (dec!(106.6), false),
         (dec!(106), false),
     ] {
         let got = verdict(
             BookingMethod::Average,
-            &elided_sale(claim, "USD", claim * dec!(2)),
+            &elided_sale(claim.clone(), "USD", claim.clone() * dec!(2)),
         );
         assert_eq!(got.is_ok(), holds, "{claim}: {got:?}");
     }
@@ -117,7 +117,7 @@ fn a_correct_rounding_holds_and_nothing_else_does() {
 fn a_currency_the_pool_is_not_held_in_is_refused() {
     let err = verdict(
         BookingMethod::Average,
-        &elided_sale(dec!(106.67), "EUR", dec!(106.67)),
+        &elided_sale(dec!(320) / dec!(3), "EUR", dec!(320) / dec!(3)),
     )
     .expect_err("the pool is held in USD");
     assert!(matches!(err, CoreError::NoMatchingLot { .. }), "{err:?}");

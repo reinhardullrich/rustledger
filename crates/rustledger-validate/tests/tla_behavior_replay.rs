@@ -20,7 +20,7 @@
 
 mod common;
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{
     Amount, Close, Directive, IncompleteAmount, NaiveDate, Open, Posting, Spanned, Transaction,
     naive_date,
@@ -64,7 +64,7 @@ fn acct(model: &str) -> String {
 
 fn units(number: i64) -> Option<IncompleteAmount> {
     Some(IncompleteAmount::Complete(Amount::new(
-        Decimal::from(number),
+        Number::from(number),
         "USD",
     )))
 }

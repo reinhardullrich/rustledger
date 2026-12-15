@@ -77,7 +77,6 @@ expression: "account_json(\"Assets:Business:Savings\", &[], 1)"
               "expected": "1200.00",
               "actual": "4357.00",
               "difference": "3157.00",
-              "tolerance": "0.010",
               "holds": false
             }
           ],

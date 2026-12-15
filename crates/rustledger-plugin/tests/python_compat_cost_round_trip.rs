@@ -12,16 +12,19 @@
 //! shape drifts again. The test is skipped when host `python3` isn't
 //! available so it doesn't break developers on minimal systems; the
 //! `python-gated-cargo-tests` CI job (compat.yml) provides `python3`, runs
-//! this suite, and fails if [`SKIP_MARKER`] appears in its output. Gated
-//! behind the `python-plugins` feature so it only runs when the
-//! relevant code is compiled in.
-
-#![cfg(feature = "python-plugins")]
+//! this suite, and fails if the skip marker appears in its output.
+//! Test the same embedded source even without the optional WASM runtime.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[cfg(feature = "python-plugins")]
 use rustledger_plugin::python::BEANCOUNT_COMPAT_PY;
+#[cfg(not(feature = "python-plugins"))]
+#[path = "../src/python/compat.rs"]
+mod compat;
+#[cfg(not(feature = "python-plugins"))]
+use compat::BEANCOUNT_COMPAT_PY;
 
 /// Printed when host `python3` is missing. The `python-gated-cargo-tests`
 /// job greps for `Skipping: python3 not available` and fails on it, so keep
@@ -279,4 +282,36 @@ print(json.dumps(result))
         parsed["per_was_read"], false,
         "Python compat must NOT silently accept legacy `number_per`; it's the regression vector"
     );
+}
+
+#[test]
+fn exact_amounts_prices_and_metadata_through_python() {
+    if !host_python_available() {
+        eprintln!("{SKIP_MARKER}");
+        return;
+    }
+    let out = run_python(
+        r"
+from decimal import getcontext, InvalidOperation
+getcontext().prec = 3
+units = _parse_amount({'number': '3', 'currency': 'ABC'})
+price = _parse_price({'is_total': True, 'number': '100.00', 'currency': 'EUR'}, units)
+assert price.number * units.number == 100
+assert _parse_decimal('(100 / 3)') == price.number
+assert _serialize_price(price, units)['number'] == '100.00'
+assert _serialize_meta_value(price.number)['value'] == '(100 / 3)'
+assert _parse_meta_value(_serialize_meta_value(price.number)) == price.number
+wide = '123456789012345678901234567890.00000000000000000000000000001'
+assert _serialize_decimal(_parse_decimal(wide)) == wide
+assert _parse_decimal(wide) - 123456789012345678901234567890 == Fraction(1, 10**29)
+for invalid in ['bogus', '(1 / 0)', 0.1]:
+    try:
+        _serialize_decimal(invalid)
+    except (InvalidOperation, ValueError, ZeroDivisionError, TypeError):
+        continue
+    raise AssertionError(invalid)
+print(_serialize_decimal(price.number / 100))
+",
+    );
+    assert_eq!(out.trim(), "(1 / 3)");
 }

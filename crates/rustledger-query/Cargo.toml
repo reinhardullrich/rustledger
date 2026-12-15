@@ -22,7 +22,6 @@ rustledger-parser.workspace = true
 rustledger-loader.workspace = true
 rustledger-returns.workspace = true
 unicode-ident = "1"
-rust_decimal.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
 regex = "1"
@@ -33,7 +32,6 @@ parking_lot.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-rust_decimal_macros.workspace = true
 insta.workspace = true
 criterion.workspace = true
 proptest.workspace = true

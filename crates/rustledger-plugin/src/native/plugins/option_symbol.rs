@@ -9,7 +9,7 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 
 /// OCC option symbol with spaces removed: root, `YYMMDD`, `C`/`P`, 8-digit strike.
 /// `[0-9]`, not `\d`, so it accepts exactly what the Python counterpart accepts.
@@ -37,7 +37,7 @@ pub struct OccSymbol {
     /// Put or call.
     pub right: OptionRight,
     /// Strike price per share.
-    pub strike: Decimal,
+    pub strike: Number,
 }
 
 /// Parse `symbol` as an OCC option symbol. Returns `None` for anything that
@@ -54,7 +54,7 @@ pub fn parse_occ(symbol: &str) -> Option<OccSymbol> {
     } else {
         OptionRight::Put
     };
-    let strike = Decimal::from_str(&caps[6]).ok()? / Decimal::from(1000);
+    let strike = Number::from_str(&caps[6]).ok()? / Number::from(1000);
     Some(OccSymbol {
         root: caps[1].to_string(),
         expiry: date.to_string(),
@@ -82,12 +82,12 @@ mod tests {
         assert_eq!(put.root, "AAPL");
         assert_eq!(put.expiry, "2026-10-16");
         assert_eq!(put.right, OptionRight::Put);
-        assert_eq!(put.strike, Decimal::from_str("232.5").unwrap());
+        assert_eq!(put.strike, Number::from_str("232.5").unwrap());
 
         let call = parse_occ("SPXW261030C06800000").unwrap();
         assert_eq!(call.root, "SPXW");
         assert_eq!(call.right, OptionRight::Call);
-        assert_eq!(call.strike, Decimal::from(6800));
+        assert_eq!(call.strike, Number::from(6800));
     }
 
     #[test]

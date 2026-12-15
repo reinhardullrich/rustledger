@@ -45,17 +45,17 @@ impl NativePlugin for UnrealizedPlugin {
     }
 
     fn process(&self, input: PluginInput) -> PluginOutput {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
         use std::collections::{BTreeMap, HashMap};
         use std::str::FromStr;
 
         // Build price database from Price directives
-        let mut prices: HashMap<(String, String), (String, Decimal)> = HashMap::new(); // (base, quote) -> (date, price)
+        let mut prices: HashMap<(String, String), (String, Number)> = HashMap::new(); // (base, quote) -> (date, price)
 
         for wrapper in &input.directives {
             if let DirectiveData::Price(price) = &wrapper.data {
                 let key = (price.currency.clone(), price.amount.currency.clone());
-                let price_val = Decimal::from_str(&price.amount.number).unwrap_or_default();
+                let price_val = Number::from_str(&price.amount.number).unwrap_or_default();
 
                 // Keep the most recent price
                 if let Some((existing_date, _)) = prices.get(&key) {
@@ -72,7 +72,7 @@ impl NativePlugin for UnrealizedPlugin {
         // account -> currency -> (units, cost_basis). Sorted, so the warnings
         // come out by account, then currency, on every run; over `HashMap`s
         // they came out in hash order (#2625).
-        let mut positions: BTreeMap<String, BTreeMap<String, (Decimal, Decimal)>> = BTreeMap::new();
+        let mut positions: BTreeMap<String, BTreeMap<String, (Number, Number)>> = BTreeMap::new();
 
         let mut errors = Vec::new();
 
@@ -80,7 +80,7 @@ impl NativePlugin for UnrealizedPlugin {
             if let DirectiveData::Transaction(txn) = &wrapper.data {
                 for posting in &txn.postings {
                     if let Some(units) = &posting.units {
-                        let units_num = Decimal::from_str(&units.number).unwrap_or_default();
+                        let units_num = Number::from_str(&units.number).unwrap_or_default();
 
                         // Unrealized-gains operates on post-booking
                         // transactions. Prefer the preserved total
@@ -91,12 +91,12 @@ impl NativePlugin for UnrealizedPlugin {
                             .cost
                             .as_ref()
                             .and_then(|c| c.number.as_ref())
-                            .map_or(Decimal::ZERO, |cn| match cn.total() {
-                                Some(s) => Decimal::from_str(s).unwrap_or_default(),
+                            .map_or(Number::ZERO, |cn| match cn.total() {
+                                Some(s) => Number::from_str(s).unwrap_or_default(),
                                 None => cn
                                     .per_unit()
                                     .map(|s| {
-                                        Decimal::from_str(s).unwrap_or_default() * units_num.abs()
+                                        Number::from_str(s).unwrap_or_default() * units_num.abs()
                                     })
                                     .unwrap_or_default(),
                             });
@@ -106,7 +106,7 @@ impl NativePlugin for UnrealizedPlugin {
 
                         let (existing_units, existing_cost) = account_positions
                             .entry(units.currency.clone())
-                            .or_insert((Decimal::ZERO, Decimal::ZERO));
+                            .or_insert((Number::ZERO, Number::ZERO));
 
                         *existing_units += units_num;
                         *existing_cost += cost_basis;
@@ -118,17 +118,17 @@ impl NativePlugin for UnrealizedPlugin {
         // Calculate unrealized gains for positions with known prices
         for (account, currencies) in &positions {
             for (currency, (units, cost_basis)) in currencies {
-                if *units == Decimal::ZERO {
+                if *units == Number::ZERO {
                     continue;
                 }
 
                 // Look for a price to the operating currency (assume USD for now)
                 if let Some((_, market_price)) = prices.get(&(currency.clone(), "USD".to_string()))
                 {
-                    let market_value = *units * market_price;
+                    let market_value = units.clone() * market_price;
                     let unrealized_gain = market_value - cost_basis;
 
-                    if unrealized_gain.abs() > Decimal::new(1, 2) {
+                    if unrealized_gain.abs() > Number::new(1, 2) {
                         // More than $0.01
                         errors.push(PluginError::warning(format!(
                             "Unrealized gain on {units} {currency} in {account}: {unrealized_gain} USD"

@@ -5,9 +5,9 @@
 use super::types::{hash_row, hash_single_value};
 use super::*;
 use crate::parse;
-use rust_decimal_macros::dec;
 use rustledger_core::Metadata;
 use rustledger_core::Posting;
+use rustledger_core::dec;
 
 fn date(year: i32, month: u32, day: u32) -> NaiveDate {
     rustledger_core::naive_date(year, month, day).unwrap()
@@ -208,7 +208,7 @@ fn test_hash_value_all_variants() {
     let values = vec![
         Value::String("test".to_string()),
         Value::Number(dec!(123.45)),
-        Value::Integer(42),
+        Value::Number(42.into()),
         Value::Date(date(2024, 1, 15)),
         Value::Boolean(true),
         Value::Boolean(false),
@@ -235,17 +235,17 @@ fn test_hash_value_all_variants() {
     assert_ne!(hash1, hash2);
 
     // Test that same values produce same hashes
-    let hash3 = hash_single_value(&Value::Integer(42));
-    let hash4 = hash_single_value(&Value::Integer(42));
+    let hash3 = hash_single_value(&Value::Number(42.into()));
+    let hash4 = hash_single_value(&Value::Number(42.into()));
     assert_eq!(hash3, hash4);
 }
 
 #[test]
 fn test_hash_row_distinct() {
     // Test hash_row for DISTINCT deduplication
-    let row1 = vec![Value::String("a".to_string()), Value::Integer(1)];
-    let row2 = vec![Value::String("a".to_string()), Value::Integer(1)];
-    let row3 = vec![Value::String("b".to_string()), Value::Integer(1)];
+    let row1 = vec![Value::String("a".to_string()), Value::Number(1.into())];
+    let row2 = vec![Value::String("a".to_string()), Value::Number(1.into())];
+    let row3 = vec![Value::String("b".to_string()), Value::Number(1.into())];
 
     assert_eq!(hash_row(&row1), hash_row(&row2));
     assert_ne!(hash_row(&row1), hash_row(&row3));
@@ -258,6 +258,8 @@ fn test_string_set_hash_order_independent() {
     let set2 = Value::StringSet(vec!["c".to_string(), "a".to_string(), "b".to_string()]);
     let set3 = Value::StringSet(vec!["b".to_string(), "c".to_string(), "a".to_string()]);
 
+    assert_eq!(set1, set2);
+    assert_eq!(set2, set3);
     let hash1 = hash_single_value(&set1);
     let hash2 = hash_single_value(&set2);
     let hash3 = hash_single_value(&set3);
@@ -275,15 +277,13 @@ fn test_inventory_hash_includes_cost() {
     inv1.add(Position::with_cost(
         Amount::new(dec!(10), "AAPL"),
         Cost::new(dec!(100), "USD"),
-    ))
-    .expect("fixture fits in Decimal");
+    ));
 
     let mut inv2 = Inventory::new();
     inv2.add(Position::with_cost(
         Amount::new(dec!(10), "AAPL"),
         Cost::new(dec!(200), "USD"),
-    ))
-    .expect("fixture fits in Decimal");
+    ));
 
     let hash1 = hash_single_value(&Value::Inventory(std::sync::Arc::new(inv1)));
     let hash2 = hash_single_value(&Value::Inventory(std::sync::Arc::new(inv2)));
@@ -352,7 +352,7 @@ fn test_count_aggregate() {
     let result = executor.execute(&query).unwrap();
 
     assert_eq!(result.len(), 1);
-    assert_eq!(result.rows[0][0], Value::Integer(4));
+    assert_eq!(result.rows[0][0], Value::Number(4.into()));
 
     // Count with GROUP BY
     let query = parse("SELECT ROOT(account), COUNT(account) GROUP BY ROOT(account)").unwrap();
@@ -370,7 +370,7 @@ fn test_count_wildcard_direct() {
     let query = parse("SELECT count(*)").unwrap();
     let result = executor.execute(&query).unwrap();
     assert_eq!(result.len(), 1);
-    assert_eq!(result.rows[0][0], Value::Integer(4)); // 4 postings total
+    assert_eq!(result.rows[0][0], Value::Number(4.into())); // 4 postings total
 
     // count(*) with GROUP BY in direct mode
     // Sample: Expenses:Food:Coffee (1), Assets:Bank:Checking (2), Expenses:Food:Groceries (1)
@@ -403,7 +403,7 @@ fn test_count_wildcard_from_entries_table() {
     // Only transactions in the sample data
     assert_eq!(result.len(), 1);
     assert_eq!(result.rows[0][0], Value::String("transaction".to_string()));
-    assert_eq!(result.rows[0][1], Value::Integer(2));
+    assert_eq!(result.rows[0][1], Value::Number(2.into()));
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn test_count_wildcard_having() {
         result.rows[0][0],
         Value::String("Assets:Bank:Checking".to_string())
     );
-    assert_eq!(result.rows[0][1], Value::Integer(2));
+    assert_eq!(result.rows[0][1], Value::Number(2.into()));
 }
 
 #[test]
@@ -527,31 +527,36 @@ fn test_arithmetic_expressions() {
     assert_eq!(result.len(), 2);
     // Day 15 negated should be -15
     for row in &result.rows {
-        if let Value::Integer(n) = &row[0] {
-            assert_eq!(*n, -15);
+        if let Value::Number(n) = &row[0] {
+            assert_eq!(*n, dec!(-15));
         }
     }
 }
 
 #[test]
-fn test_arithmetic_overflow_yields_null_not_panic() {
-    // Regression (found by the `fuzz_query_execute` fuzzer): BQL `+`/`-`/`*` on
-    // values exceeding rust_decimal's 96-bit range used to panic
-    // ("Multiplication overflowed") instead of yielding NULL like div-by-zero.
-    // `arithmetic_op` now uses the checked operators, so overflow → NULL.
+fn test_wide_arithmetic_returns_a_number() {
     let directives = sample_directives();
     let mut executor = Executor::new(&directives);
     // A single overflowing operation yields NULL (like div-by-zero).
-    for q in [
-        "SELECT 59999999999000999999990009 * 9999999",
-        "SELECT 79228162514264337593543950335 + 79228162514264337593543950335",
-        "SELECT 0 - 79228162514264337593543950335 - 79228162514264337593543950335",
+    for (q, expected) in [
+        (
+            "SELECT 59999999999000999999990009 * 9999999",
+            "599999939990010000998900090009991",
+        ),
+        (
+            "SELECT 79228162514264337593543950335 + 79228162514264337593543950335",
+            "158456325028528675187087900670",
+        ),
+        (
+            "SELECT 0 - 79228162514264337593543950335 - 79228162514264337593543950335",
+            "-158456325028528675187087900670",
+        ),
     ] {
         let result = executor.execute(&parse(q).unwrap()).unwrap();
-        assert!(
-            result.rows.iter().all(|r| r[0] == Value::Null),
-            "overflow should yield NULL, not panic, for: {q}"
-        );
+        assert!(!result.rows.is_empty());
+        for r in &result.rows {
+            assert_eq!(r[0], Value::Number(expected.parse().unwrap()), "{q}");
+        }
     }
     // The exact crash input the fuzzer minimized. Here the overflowing `*`
     // yields NULL which then propagates into further arithmetic, producing a
@@ -627,11 +632,17 @@ fn test_query_result_methods() {
     assert_eq!(result.len(), 0);
 
     // Add rows
-    result.add_row(vec![Value::Integer(1), Value::String("a".to_string())]);
+    result.add_row(vec![
+        Value::Number(1.into()),
+        Value::String("a".to_string()),
+    ]);
     assert!(!result.is_empty());
     assert_eq!(result.len(), 1);
 
-    result.add_row(vec![Value::Integer(2), Value::String("b".to_string())]);
+    result.add_row(vec![
+        Value::Number(2.into()),
+        Value::String("b".to_string()),
+    ]);
     assert_eq!(result.len(), 2);
 }
 
@@ -643,7 +654,7 @@ fn test_type_cast_functions() {
     // Test INT function
     let query = parse("SELECT int(5.7)").unwrap();
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.rows[0][0], Value::Integer(5));
+    assert_eq!(result.rows[0][0], Value::Number(5.into()));
 
     // Test DECIMAL function
     let query = parse("SELECT decimal(42)").unwrap();
@@ -700,8 +711,8 @@ fn test_type_casting_in_aggregate_context() {
     let query =
         parse("SELECT account, int(sum(number(units))) GROUP BY account ORDER BY account").unwrap();
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.rows[0][1], Value::Integer(-30));
-    assert_eq!(result.rows[1][1], Value::Integer(30));
+    assert_eq!(result.rows[0][1], Value::Number((-30).into()));
+    assert_eq!(result.rows[1][1], Value::Number(30.into()));
 
     // Test DECIMAL in aggregate context - verify count conversion
     let query =
@@ -726,15 +737,15 @@ fn test_int_truncation() {
     // Test INT truncates toward zero (not floor/ceil)
     let query = parse("SELECT int(5.7)").unwrap();
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.rows[0][0], Value::Integer(5));
+    assert_eq!(result.rows[0][0], Value::Number(5.into()));
 
     let query = parse("SELECT int(-5.7)").unwrap();
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.rows[0][0], Value::Integer(-5));
+    assert_eq!(result.rows[0][0], Value::Number((-5).into()));
 
     let query = parse("SELECT int(0.999)").unwrap();
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.rows[0][0], Value::Integer(0));
+    assert_eq!(result.rows[0][0], Value::Number(0.into()));
 }
 
 /// Test type casting error cases.
@@ -912,26 +923,25 @@ fn test_unified_registry_reaches_postings_subquery_path() {
 }
 
 #[test]
-fn test_integer_modulo_floored_sign() {
-    // Integer `%` uses Python floored modulo (sign follows the divisor);
-    // decimal `%` stays truncated (matching Python `Decimal`).
+fn numeric_remainder_is_independent_of_literal_spelling() {
     let directives = vec![Directive::Transaction(
         Transaction::new(date(2024, 1, 1), "x")
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(1), "USD"))),
     )];
     let mut executor = Executor::new(&directives);
     for (q, expected) in [
-        ("-5 % 3", 1i64),
-        ("5 % -3", -1),
-        ("-7 % 4", 1),
-        ("7 % -4", -1),
+        ("-5 % 3", -2),
+        ("(-5+0) % 3", -2),
+        ("(-5/1) % 3", -2),
+        ("5 % -3", 2),
+        ("-7 % 4", -3),
+        ("7 % -4", 3),
     ] {
         let r = executor
             .execute(&parse(&format!("SELECT {q}")).unwrap())
             .unwrap();
-        assert_eq!(r.rows[0][0], Value::Integer(expected), "for {q}");
+        assert_eq!(r.rows[0][0], Value::Number(expected.into()), "for {q}");
     }
-    // Decimal modulo is unchanged (truncated).
     let r = executor
         .execute(&parse("SELECT -5.0 % 3").unwrap())
         .unwrap();
@@ -1000,7 +1010,7 @@ fn test_date_day_arithmetic_operators() {
         // The same answer `date_diff` gives, by construction.
         (
             "SELECT date('2026-07-01') - date('2026-06-01')",
-            Value::Integer(30),
+            Value::Number(30.into()),
         ),
     ] {
         let query = parse(q).unwrap();
@@ -1069,7 +1079,7 @@ fn test_date_functions() {
     // Test DATE_DIFF
     let query = parse("SELECT date_diff(date('2024-01-20'), date('2024-01-15'))").unwrap();
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.rows[0][0], Value::Integer(5));
+    assert_eq!(result.rows[0][0], Value::Number(5.into()));
 
     // Test DATE_ADD
     let query = parse("SELECT date_add(date('2024-01-15'), 10)").unwrap();
@@ -1089,7 +1099,7 @@ fn test_date_functions() {
     // Test DATE_PART
     let query = parse("SELECT date_part('month', date('2024-06-15'))").unwrap();
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.rows[0][0], Value::Integer(6));
+    assert_eq!(result.rows[0][0], Value::Number(6.into()));
 
     // Test PARSE_DATE with custom format
     let query = parse("SELECT parse_date('15/06/2024', '%d/%m/%Y')").unwrap();
@@ -1191,7 +1201,7 @@ fn test_inventory_functions() {
     let result = executor.execute(&query).unwrap();
     assert_eq!(
         result.rows[0][0],
-        Value::Number(rust_decimal::Decimal::from(100))
+        Value::Number(rustledger_core::Number::from(100))
     );
 
     // Test POSSIGN with credit account (Income) - sign is negated
@@ -1199,7 +1209,7 @@ fn test_inventory_functions() {
     let result = executor.execute(&query).unwrap();
     assert_eq!(
         result.rows[0][0],
-        Value::Number(rust_decimal::Decimal::from(-100))
+        Value::Number(rustledger_core::Number::from(-100))
     );
 
     // Test POSSIGN with Expenses (debit normal) - no sign change
@@ -1207,7 +1217,7 @@ fn test_inventory_functions() {
     let result = executor.execute(&query).unwrap();
     assert_eq!(
         result.rows[0][0],
-        Value::Number(rust_decimal::Decimal::from(50))
+        Value::Number(rustledger_core::Number::from(50))
     );
 
     // Test POSSIGN with Liabilities (credit normal) - sign is negated
@@ -1215,7 +1225,7 @@ fn test_inventory_functions() {
     let result = executor.execute(&query).unwrap();
     assert_eq!(
         result.rows[0][0],
-        Value::Number(rust_decimal::Decimal::from(-200))
+        Value::Number(rustledger_core::Number::from(-200))
     );
 
     // Test POSSIGN with Equity (credit normal) - sign is negated
@@ -1223,7 +1233,7 @@ fn test_inventory_functions() {
     let result = executor.execute(&query).unwrap();
     assert_eq!(
         result.rows[0][0],
-        Value::Number(rust_decimal::Decimal::from(-300))
+        Value::Number(rustledger_core::Number::from(-300))
     );
 }
 
@@ -1386,7 +1396,7 @@ fn test_source_location_columns_with_sources() {
     // Test lineno column returns line number
     let query = parse("SELECT lineno").unwrap();
     let result = executor.execute(&query).unwrap();
-    assert_eq!(result.rows[0][0], Value::Integer(1));
+    assert_eq!(result.rows[0][0], Value::Number(1.into()));
 
     // `location` is `filename:lineno:`, with the trailing colon bean-query
     // prints (#2825).
@@ -1544,15 +1554,15 @@ fn test_per_posting_source_location() {
     let result = executor
         .execute(&parse("SELECT lineno, account").unwrap())
         .unwrap();
-    assert_eq!(result.rows[0][0], Value::Integer(2));
-    assert_eq!(result.rows[1][0], Value::Integer(3));
+    assert_eq!(result.rows[0][0], Value::Number(2.into()));
+    assert_eq!(result.rows[1][0], Value::Number(3.into()));
 
     // `#postings` table path resolves per-posting too.
     let result = executor
         .execute(&parse("SELECT lineno FROM #postings").unwrap())
         .unwrap();
-    assert_eq!(result.rows[0][0], Value::Integer(2));
-    assert_eq!(result.rows[1][0], Value::Integer(3));
+    assert_eq!(result.rows[0][0], Value::Number(2.into()));
+    assert_eq!(result.rows[1][0], Value::Number(3.into()));
 }
 
 #[test]
@@ -1612,20 +1622,20 @@ fn test_meta_includes_source_location() {
     let mut executor = Executor::new_with_sources(&spanned, &source_map);
 
     // meta() exposes synthetic filename/lineno per posting. (lineno is a
-    // true Integer — matching the dedicated `lineno` column and beanquery's
+    // Number matching the dedicated `lineno` column and beanquery's
     // integer lineno.)
     let r = executor
         .execute(&parse("SELECT meta('filename'), meta('lineno')").unwrap())
         .unwrap();
     assert_eq!(r.rows[0][0], Value::String("test.beancount".to_string()));
-    assert_eq!(r.rows[0][1], Value::Integer(2));
-    assert_eq!(r.rows[1][1], Value::Integer(3));
+    assert_eq!(r.rows[0][1], Value::Number(2.into()));
+    assert_eq!(r.rows[1][1], Value::Number(3.into()));
 
     // entry_meta uses the ENTRY (directive) line, not the posting's.
     let r = executor
         .execute(&parse("SELECT entry_meta('lineno')").unwrap())
         .unwrap();
-    assert_eq!(r.rows[0][0], Value::Integer(1));
+    assert_eq!(r.rows[0][0], Value::Number(1.into()));
 
     // A user meta key still resolves and takes precedence.
     let r = executor
@@ -1638,8 +1648,8 @@ fn test_meta_includes_source_location() {
     let r = executor
         .execute(&parse("SELECT getitem(meta, 'lineno') FROM #postings").unwrap())
         .unwrap();
-    assert_eq!(r.rows[0][0], Value::Integer(2));
-    assert_eq!(r.rows[1][0], Value::Integer(3));
+    assert_eq!(r.rows[0][0], Value::Number(2.into()));
+    assert_eq!(r.rows[1][0], Value::Number(3.into()));
 }
 
 #[test]
@@ -2166,7 +2176,7 @@ fn the_division_operator_matches_bean_query_scale() {
         ("0.000 / 3", "0.000"),
         ("7 / 2", "3.5"),
         ("1.00 / 2", "0.50"),
-        ("1 / 3", "0.3333333333333333333333333333"),
+        ("1 / 3", "(1 / 3)"),
     ] {
         let mut executor = Executor::new(&directives);
         let query = parse(&format!("SELECT {expr}")).unwrap();
@@ -2216,7 +2226,7 @@ fn the_multiplication_operator_matches_bean_query_scale() {
 /// implementation at all.
 ///
 /// `REPR` is deliberately NOT here: beanquery's `repr` returns Python's own
-/// object syntax (`Decimal('10.00')`, `datetime.date(2024, 2, 1)`,
+/// object syntax (`Number('10.00')`, `datetime.date(2024, 2, 1)`,
 /// `frozenset({'t1'})`), which describes the `CPython` runtime rather
 /// than the ledger. See the PR for why matching it was rejected.
 #[test]
@@ -2599,9 +2609,9 @@ fn entries_table_matches_bean_query_columns() {
         parts.rows[0],
         vec![
             Value::String("open".to_string()),
-            Value::Integer(2024),
-            Value::Integer(1),
-            Value::Integer(1),
+            Value::Number(2024.into()),
+            Value::Number(1.into()),
+            Value::Number(1.into()),
         ],
     );
 
@@ -2703,7 +2713,7 @@ fn entry_meta_fallback_does_not_disturb_postings() {
 /// ledger, where the sale is its own lot. Replayed under STRICT, the sale is a
 /// reduction that names no lot and the replay refuses it.
 fn none_booked_sale_at_a_new_cost() -> Vec<Directive> {
-    let cost = |n: rust_decimal::Decimal| {
+    let cost = |n: rustledger_core::Number| {
         rustledger_core::CostSpec::empty()
             .with_number(rustledger_core::CostNumber::PerUnit { value: n })
             .with_currency("USD")
@@ -2829,8 +2839,7 @@ fn inventory_sort_paths_agree() {
     let inventory = |amounts: &[(i64, &str)]| {
         let mut inv = Inventory::new();
         for (n, c) in amounts {
-            inv.add(Position::simple(Amount::new((*n).into(), *c)))
-                .expect("fixture fits in Decimal");
+            inv.add(Position::simple(Amount::new((*n).into(), *c)));
         }
         Value::Inventory(std::sync::Arc::new(inv))
     };
@@ -3143,7 +3152,11 @@ fn account_set_membership_materializes_no_set() {
         ),
     ] {
         let (n, result) = run(sql);
-        assert_eq!(result.rows, vec![vec![Value::Integer(count)]], "{sql}");
+        assert_eq!(
+            result.rows,
+            vec![vec![Value::Number(count.into())]],
+            "{sql}"
+        );
         built.push((sql, n));
     }
     assert!(
@@ -3283,13 +3296,13 @@ fn posting_columns_match_the_evaluator() {
     // integer here and a hash string there), and in its order.
     let bean_query = [
         ("type", "str"),
-        ("id", "int"),
+        ("id", "number"),
         ("date", "date"),
-        ("year", "int"),
-        ("month", "int"),
-        ("day", "int"),
+        ("year", "number"),
+        ("month", "number"),
+        ("day", "number"),
         ("filename", "str"),
-        ("lineno", "int"),
+        ("lineno", "number"),
         ("location", "str"),
         ("flag", "str"),
         ("payee", "str"),
@@ -3300,9 +3313,9 @@ fn posting_columns_match_the_evaluator() {
         ("posting_flag", "str"),
         ("account", "str"),
         ("other_accounts", "set"),
-        ("number", "decimal"),
+        ("number", "number"),
         ("currency", "str"),
-        ("cost_number", "decimal"),
+        ("cost_number", "number"),
         ("cost_currency", "str"),
         ("cost_date", "date"),
         ("cost_label", "str"),

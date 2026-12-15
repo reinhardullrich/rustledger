@@ -137,7 +137,6 @@ expression: "account_json(\"Liabilities:Card:Cashback\", &[], 0)"
               "expected": "-123.65",
               "actual": "-123.65",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],
@@ -396,7 +395,6 @@ expression: "account_json(\"Liabilities:Card:Cashback\", &[], 0)"
               "expected": "-215.70",
               "actual": "-215.70",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],

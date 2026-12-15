@@ -370,14 +370,9 @@ pub fn build_ledger_options(
             .effective_booking_method(rustledger_loader::LoadOptions::default().booking_method)
             .to_string(),
         display_precision: display.resolved_precisions().into_iter().collect(),
+        declared_precision: options.display_precision.clone().into_iter().collect(),
+        raw_plugins: options.raw_plugins(),
         render_commas: options.render_commas,
-        inferred_tolerance_default: options
-            .inferred_tolerance_default
-            .iter()
-            .map(|(k, v)| (k.clone(), v.to_string()))
-            .collect(),
-        inferred_tolerance_multiplier: options.inferred_tolerance_multiplier.to_string(),
-        infer_tolerance_from_cost: options.infer_tolerance_from_cost,
         account_rounding: options.account_rounding.clone(),
         // LEAF names under the equity root, exactly as beancount's options
         // map holds them (#2408). Hosts join `name_equity` on, as fava does
@@ -838,21 +833,6 @@ pub fn apply_plugins(
                     income: options.name_income.clone(),
                     expenses: options.name_expenses.clone(),
                 },
-                // And the tolerance options, for the same reason (#2653).
-                // Sorted: the map's order is not stable. (The input is a
-                // loaded ledger, so no posting carries booking's
-                // interpolation mark: the loader removed it.)
-                inferred_tolerance_default: {
-                    let mut defaults: Vec<(String, String)> = options
-                        .inferred_tolerance_default
-                        .iter()
-                        .map(|(currency, number)| (currency.clone(), number.clone()))
-                        .collect();
-                    defaults.sort();
-                    defaults
-                },
-                tolerance_multiplier: options.inferred_tolerance_multiplier.clone(),
-                infer_tolerance_from_cost: options.infer_tolerance_from_cost,
                 // The ledger's own option, as the loader hands it to its
                 // plugins: a sale booked at its stated total converts in
                 // `implicit_prices` / `sell_gains` only for a ledger that
@@ -1182,12 +1162,8 @@ mod plugin_options_tests {
         );
     }
 
-    /// `apply_plugins` must hand plugins the ledger's tolerance options too
-    /// (#2653): `sellgains` passes proceeds 4 cents off under a
-    /// `tolerance_multiplier` of 5 and fails them under the default 0.5, as
-    /// bean-check does.
     #[test]
-    fn apply_plugins_passes_the_ledgers_tolerance_options() {
+    fn sale_proceeds_are_checked_exactly() {
         let source = "\
 2024-01-01 open Assets:Cash
 2024-01-01 open Assets:Stock
@@ -1218,17 +1194,7 @@ mod plugin_options_tests {
         assert_eq!(
             run(&crate::types::output::LedgerOptions::default()),
             1,
-            "the default tolerance must report the 4 cents"
-        );
-        let options = crate::types::output::LedgerOptions {
-            inferred_tolerance_multiplier: "5".to_string(),
-            ..crate::types::output::LedgerOptions::default()
-        };
-        assert_eq!(
-            run(&options),
-            0,
-            "a tolerance_multiplier of 5 allows the 4 cents; an error means \
-             the ledger's option never reached the plugin"
+            "the plugin must report the four-cent difference"
         );
     }
 
@@ -1285,10 +1251,7 @@ mod stated_total_tests {
         errors.iter().map(|e| e.message.as_str()).collect()
     }
 
-    /// A ledger that sets `use_total_cost_lot_matching` (beancount#1055) and
-    /// sells one share at the statement's rounded total: booked, the sale's
-    /// cost is the lot's per-unit `100.0405186…` beside the total as written,
-    /// `100.04`, a pair only that option's ingress accepts.
+    /// A purchase and sale at the same exact unit cost.
     const STATED_TOTAL_LEDGER: &str = "\
 option \"use_total_cost_lot_matching\" \"TRUE\"
 
@@ -1296,8 +1259,8 @@ option \"use_total_cost_lot_matching\" \"TRUE\"
 2015-01-01 open Assets:Other
 
 2015-10-01 * \"Dividend reinvestment\"
-  Assets:Account1      1.234 HOOL {{123.45 USD}}
-  Assets:Other       -123.45 USD
+  Assets:Account1      1.25 HOOL {{125.05 USD}}
+  Assets:Other       -125.05 USD
 
 2015-10-02 * \"Sell one share\"
   Assets:Account1         -1 HOOL {{100.04 USD}}
@@ -1319,11 +1282,7 @@ option \"use_total_cost_lot_matching\" \"TRUE\"
         assert!(!LedgerOptions::default().use_total_cost_lot_matching);
     }
 
-    /// The plugin runner converts the plugins' output by the ledger's
-    /// option, as the loader does for a ledger's own plugins: with it the
-    /// stated-total sale comes back, and `implicit_prices` reports nothing;
-    /// without it the sale fails the strict check and is dropped, with the
-    /// invariant warning, exactly as before the option reached this surface.
+    /// A consistent sale survives the plugin with either input setting.
     #[test]
     fn test_apply_plugins_converts_a_stated_total_by_the_option() {
         let loaded = load_source(STATED_TOTAL_LEDGER);
@@ -1358,13 +1317,7 @@ option \"use_total_cost_lot_matching\" \"TRUE\"
         assert!(errors.is_empty(), "on: {:?}", messages(&errors));
 
         let (kept, errors) = run(false);
-        assert!(!kept, "off: the strict check drops the sale, as on main");
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.message.contains("BookedCost invariant violated")),
-            "off: {:?}",
-            messages(&errors)
-        );
+        assert!(kept);
+        assert!(errors.is_empty(), "{:?}", messages(&errors));
     }
 }

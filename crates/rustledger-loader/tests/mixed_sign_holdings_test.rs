@@ -9,7 +9,7 @@
 //! lot's older acquisition date. Here they are a new lot at the transaction
 //! date, with the same units and cost.
 
-use rustledger_core::{Decimal, Directive, Inventory, NaiveDate, Position};
+use rustledger_core::{Directive, Inventory, NaiveDate, Number, Position};
 use rustledger_loader::{LoadOptions, load};
 use std::io::Write;
 
@@ -24,7 +24,7 @@ fn load_source(source: &str) -> rustledger_loader::Ledger {
 }
 
 /// `Assets:Stock` lots as `(units, per-unit cost, acquisition date)`, sorted.
-fn stock(ledger: &rustledger_loader::Ledger) -> Vec<(Decimal, Decimal, Option<NaiveDate>)> {
+fn stock(ledger: &rustledger_loader::Ledger) -> Vec<(Number, Number, Option<NaiveDate>)> {
     let mut inv = Inventory::new();
     for d in &ledger.directives {
         if let Directive::Transaction(txn) = &d.value {
@@ -37,8 +37,7 @@ fn stock(ledger: &rustledger_loader::Ledger) -> Vec<(Decimal, Decimal, Option<Na
                     p.amount().expect("booked"),
                     p.cost.as_deref(),
                     txn.date,
-                ))
-                .expect("fits");
+                ));
             }
         }
     }
@@ -47,7 +46,7 @@ fn stock(ledger: &rustledger_loader::Ledger) -> Vec<(Decimal, Decimal, Option<Na
         .filter(|p| !p.units.number.is_zero())
         .map(|p| {
             let c = p.cost.as_ref().expect("cost");
-            (p.units.number, c.number, c.date)
+            (p.units.number.clone(), c.number.clone(), c.date)
         })
         .collect();
     lots.sort();
@@ -81,9 +80,9 @@ fn a_buy_at_the_long_side_cost_opens_a_new_lot() {
     assert_eq!(
         stock(&ledger),
         vec![
-            (Decimal::from(-2), Decimal::from(101), day(1)),
-            (Decimal::from(3), Decimal::from(102), day(5)),
-            (Decimal::from(5), Decimal::from(102), day(1)),
+            (Number::from(-2), Number::from(101), day(1)),
+            (Number::from(3), Number::from(102), day(5)),
+            (Number::from(5), Number::from(102), day(1)),
         ],
         "a new lot at the transaction date, not beancount's 8 X {{102, 2020-01-01}}",
     );
@@ -107,9 +106,9 @@ fn a_sale_at_the_short_side_cost_opens_a_new_lot() {
     assert_eq!(
         stock(&ledger),
         vec![
-            (Decimal::from(-2), Decimal::from(101), day(1)),
-            (Decimal::from(-1), Decimal::from(101), day(5)),
-            (Decimal::from(5), Decimal::from(102), day(1)),
+            (Number::from(-2), Number::from(101), day(1)),
+            (Number::from(-1), Number::from(101), day(5)),
+            (Number::from(5), Number::from(102), day(1)),
         ],
     );
 }

@@ -198,8 +198,7 @@ mod tests {
 
     /// One year of every kind of transaction the two halves of booking
     /// treat differently: interpolated with no running balance read (the
-    /// pre-booked fast path), failing to interpolate, failing to apply
-    /// (overflow, rolled back after the pre-booked interpolation), cost
+    /// pre-booked fast path), failing to interpolate, large sums, cost
     /// buys and reductions (FIFO and STRICT, with elided amounts and an
     /// elided-units sale), a reduction that matches nothing, a units number
     /// written without its currency, and a `{}` cost written without one.
@@ -213,6 +212,9 @@ mod tests {
 {y}-01-01 open Expenses:Food
 {y}-01-01 open Income:Gains
 {y}-01-01 open Equity:Open
+{y}-01-02 * "explicitly balanced"
+  Expenses:Food   10.005 USD
+  Assets:Cash    -10.005 USD
 {y}-01-02 * "fast path"
   Expenses:Food   10.005 USD
   Assets:Cash
@@ -248,7 +250,7 @@ mod tests {
 {y}-01-10 * "huge"
   Assets:Big      50000000000000000000000000000 USD
   Equity:Open
-{y}-01-11 * "huge again: overflows on apply"
+{y}-01-11 * "huge again: promotes on apply"
   Assets:Big      50000000000000000000000000000 USD
   Equity:Open
 {y}-01-12 * "fast path after"

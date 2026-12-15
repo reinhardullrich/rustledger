@@ -142,7 +142,7 @@ fn txn_with_postings(
         .map(|(account, units)| {
             let mut p = rustledger_core::directive::Posting::new(
                 *account,
-                rustledger_core::Amount::new(rustledger_core::Decimal::ZERO, "USD"),
+                rustledger_core::Amount::new(rustledger_core::Number::ZERO, "USD"),
             );
             p.units = units.map(|(number, currency)| {
                 let n = number.parse().expect("a decimal");
@@ -239,7 +239,7 @@ fn units_presence_is_part_of_the_posting_boundary() {
     ) -> rustledger_core::Spanned<rustledger_core::directive::Posting> {
         let mut p = rustledger_core::directive::Posting::new(
             account,
-            rustledger_core::Amount::new(rustledger_core::Decimal::ZERO, "USD"),
+            rustledger_core::Amount::new(rustledger_core::Number::ZERO, "USD"),
         );
         p.units = units;
         rustledger_core::Spanned::new(p, rustledger_core::Span::new(0, 0))
@@ -253,12 +253,12 @@ fn units_presence_is_part_of_the_posting_boundary() {
         t.postings = postings;
         Directive::Transaction(t)
     }
-    let one = rustledger_core::Decimal::ONE;
+    let one = rustledger_core::Number::ONE;
     let left = with(vec![
         posting(
             "Assets:A",
             Some(rustledger_core::IncompleteAmount::complete(
-                one,
+                one.clone(),
                 "USD".to_owned(),
             )),
         ),
@@ -292,7 +292,7 @@ fn units_presence_is_part_of_the_posting_boundary() {
 /// at different prices were the same object to every consumer of `meta.hash`.
 #[test]
 fn cost_price_and_flag_are_part_of_posting_identity() {
-    use rustledger_core::{CostNumber, CostSpec, Decimal, IncompleteAmount, PriceKind};
+    use rustledger_core::{CostNumber, CostSpec, IncompleteAmount, Number, PriceKind};
 
     fn cost(number: Option<CostNumber>) -> CostSpec {
         CostSpec {
@@ -303,13 +303,13 @@ fn cost_price_and_flag_are_part_of_posting_identity() {
     }
     fn per_unit(v: i64) -> Option<CostNumber> {
         Some(CostNumber::PerUnit {
-            value: Decimal::from(v),
+            value: Number::from(v),
         })
     }
     let build = |mutate: &dyn Fn(&mut rustledger_core::directive::Posting)| {
         let mut p = rustledger_core::directive::Posting::new(
             "Assets:A",
-            rustledger_core::Amount::new(Decimal::ONE, "HOOL"),
+            rustledger_core::Amount::new(Number::ONE, "HOOL"),
         );
         mutate(&mut p);
         let Directive::Transaction(mut t) = txn(None, "n", &[], &[]) else {
@@ -327,7 +327,7 @@ fn cost_price_and_flag_are_part_of_posting_identity() {
     let cost_200 = build(&|p| p.cost = Some(Box::new(cost(per_unit(200)))));
     let cost_total = build(&|p| {
         p.cost = Some(Box::new(cost(Some(CostNumber::Total {
-            value: Decimal::from(100),
+            value: Number::from(100),
         }))));
     });
     let cost_labelled = build(&|p| {
@@ -340,7 +340,7 @@ fn cost_price_and_flag_are_part_of_posting_identity() {
         p.price = Some(Box::new(rustledger_core::PriceAnnotation {
             kind: PriceKind::Unit,
             amount: Some(IncompleteAmount::complete(
-                Decimal::from(100),
+                Number::from(100),
                 "USD".to_owned(),
             )),
         }));
@@ -349,7 +349,7 @@ fn cost_price_and_flag_are_part_of_posting_identity() {
         p.price = Some(Box::new(rustledger_core::PriceAnnotation {
             kind: PriceKind::Total,
             amount: Some(IncompleteAmount::complete(
-                Decimal::from(100),
+                Number::from(100),
                 "USD".to_owned(),
             )),
         }));
@@ -448,16 +448,14 @@ fn metadata_is_part_of_the_identity() {
 fn metadata_value_types_do_not_collide() {
     use rustledger_core::MetaValue as V;
 
-    let int = txn_with_meta(meta(&[("k", V::Int(42))]));
     let number = txn_with_meta(meta(&[("k", V::Number(42.into()))]));
     let string = txn_with_meta(meta(&[("k", V::String("42".into()))]));
     let null = txn_with_meta(meta(&[("k", V::None)]));
     let bool_true = txn_with_meta(meta(&[("k", V::Bool(true))]));
     let bool_false = txn_with_meta(meta(&[("k", V::Bool(false))]));
 
-    let cases: [(&Directive, &Directive, &str); 4] = [
-        (&int, &number, "Int(42) vs Number(42) — both render `42`"),
-        (&int, &string, "Int(42) vs String(\"42\")"),
+    let cases: [(&Directive, &Directive, &str); 3] = [
+        (&number, &string, "Number(42) vs String(\"42\")"),
         (&null, &bool_false, "None vs Bool(false)"),
         (&bool_true, &bool_false, "Bool(true) vs Bool(false)"),
     ];
@@ -487,7 +485,7 @@ fn metadata_hashing_does_not_depend_on_map_order() {
 
     let pairs = [
         ("alpha", V::String("1".into())),
-        ("beta", V::Int(2)),
+        ("beta", V::Number(2.into())),
         ("gamma", V::Bool(true)),
         ("delta", V::None),
     ];
@@ -566,7 +564,7 @@ fn every_directive_field_reaches_the_digest() {
     use rustledger_core::directive::{Balance, Custom, Document, Open};
 
     let d = naive_date(2024, 1, 1).unwrap();
-    let amount = rustledger_core::Amount::new(rustledger_core::Decimal::ONE, "USD");
+    let amount = rustledger_core::Amount::new(rustledger_core::Number::ONE, "USD");
 
     let mut open_fifo = Open::new(d, "Assets:A");
     open_fifo.booking = Some("FIFO".into());

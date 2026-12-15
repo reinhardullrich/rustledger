@@ -128,7 +128,7 @@ pub(super) fn apply_ml_suggestions_with_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal::Decimal;
+    use rustledger_core::Number;
     use rustledger_core::{Amount, Posting, Transaction, naive_date};
 
     fn txn(payee: &str, narration: &str, contra_account: &str, amount: i64) -> Transaction {
@@ -136,7 +136,7 @@ mod tests {
         t.payee = Some(payee.into());
         t.with_synthesized_posting(Posting::new(
             "Assets:Bank",
-            Amount::new(Decimal::from(-amount), "USD"),
+            Amount::new(Number::from(-amount), "USD"),
         ))
         .with_synthesized_posting(Posting::auto(contra_account))
     }

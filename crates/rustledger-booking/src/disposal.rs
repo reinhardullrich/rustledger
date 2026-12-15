@@ -25,7 +25,8 @@
 //!   [`AccountTypes`], its weight by the canonical
 //!   [`crate::posting_weight`]) records, negated; its proceeds are that gain
 //!   plus the cost basis (the mirror for covering a short), shared among the
-//!   lots by units, as a per-unit `@` price would share them.
+//!   lots by units, as a per-unit `@` price would share them. If interpolation
+//!   removes a zero gain, a single cash settlement exactly at basis also suffices.
 //! - **Unclassified**: anything else that cannot be attributed without a
 //!   guess. It is returned as an [`UnclassifiedDisposal`] so a report can say
 //!   how many sales it left out, and its total can never silently differ from
@@ -36,7 +37,7 @@
 //! fee booked to an expense from the proceeds, as a priced sale's `@` does.
 
 use crate::book::CapitalGain;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Account, AccountTypeKind, AccountTypes, Amount, Currency, Transaction};
 
 /// One lot reduced without a sale price, as `book` matched it.
@@ -47,7 +48,7 @@ pub struct UnpricedLot {
     /// The lot's commodity.
     pub currency: Currency,
     /// Units of the lot reduced (always positive).
-    pub units: Decimal,
+    pub units: Number,
     /// The lot's cost value (units × per-unit cost, or the exact basis core
     /// keeps), in the cost currency.
     pub lot_value: Amount,
@@ -75,7 +76,7 @@ pub struct UnclassifiedDisposal {
     /// The lot's commodity.
     pub currency: Currency,
     /// Units of the lot reduced (always positive).
-    pub units: Decimal,
+    pub units: Number,
     /// The date of the transaction.
     pub sale_date: rustledger_core::NaiveDate,
 }
@@ -138,7 +139,7 @@ pub fn classify(
         }
         return out;
     }
-    match sale_gains(txn, &sold, priced_gains, &income) {
+    match sale_gains(txn, &sold, priced_gains, &income, account_types) {
         Some(gains) => out.gains = gains,
         None => out.unclassified = unclassified(sold),
     }
@@ -152,7 +153,7 @@ struct IncomeWeights {
     by_currency: Vec<Amount>,
     /// Number of possible gain legs.
     count: usize,
-    /// Whether a weight was unknown or left `Decimal`'s range.
+    /// Whether a weight was unknown.
     unknown: bool,
 }
 
@@ -177,10 +178,7 @@ impl IncomeWeights {
                 .iter_mut()
                 .find(|a| a.currency == weight.currency)
             {
-                Some(sum) => match rustledger_core::checked_add_exact(sum.number, weight.number) {
-                    Some(n) => sum.number = n,
-                    None => out.unknown = true,
-                },
+                Some(sum) => sum.number += weight.number,
                 None => out.by_currency.push(weight),
             }
         }
@@ -195,14 +193,14 @@ impl IncomeWeights {
     /// The realized gain in `currency`, when every Income weight is in it (or
     /// zero) and only one Income posting could explain it. Multiple credits
     /// may include a dividend or other income unrelated to the sale.
-    fn gain_in(&self, currency: &Currency) -> Option<Decimal> {
+    fn gain_in(&self, currency: &Currency) -> Option<Number> {
         if self.count != 1 || self.unknown {
             return None;
         }
-        let mut gain = Decimal::ZERO;
+        let mut gain = Number::ZERO;
         for sum in &self.by_currency {
             if sum.currency == *currency {
-                gain = -sum.number;
+                gain = -sum.number.clone();
             } else if !sum.number.is_zero() {
                 return None;
             }
@@ -218,6 +216,7 @@ fn sale_gains(
     sold: &[UnpricedLot],
     priced_gains: bool,
     income: &IncomeWeights,
+    types: &AccountTypes,
 ) -> Option<Vec<CapitalGain>> {
     let first = sold.first()?;
     let cost_currency = &first.lot_value.currency;
@@ -230,32 +229,58 @@ fn sale_gains(
     {
         return None;
     }
-    let gain = income.gain_in(cost_currency)?;
-    let mut basis = Decimal::ZERO;
-    let mut total_units = Decimal::ZERO;
+    let mut basis = Number::ZERO;
+    let mut total_units = Number::ZERO;
     for lot in sold {
-        basis = basis.checked_add(lot.lot_value.number)?;
-        total_units = total_units.checked_add(lot.units)?;
+        basis += &lot.lot_value.number;
+        total_units += &lot.units;
     }
+    let gain = if income.count == 0 {
+        // Interpolation prunes a zero gain. Require the exact signed cash
+        // counterpart and reject transfers, fees and other adjustments.
+        let mut cash = None;
+        for posting in &txn.postings {
+            let units = posting.amount()?;
+            if posting.price.is_some() {
+                return None;
+            }
+            if posting.cost.is_some() {
+                if posting.booking != rustledger_core::BookingDecision::Reduce
+                    || posting.account != first.account
+                    || units.currency != first.currency
+                {
+                    return None;
+                }
+            } else if cash.is_none()
+                && units.currency == *cost_currency
+                && units.currency != first.currency
+                && types.kind(&posting.account) == Some(AccountTypeKind::Assets)
+            {
+                cash = Some(&units.number);
+            } else {
+                return None;
+            }
+        }
+        let paid = cash?;
+        if paid.is_zero() || paid.is_sign_negative() != first.short_sale || paid.abs() != basis {
+            return None;
+        }
+        Number::ZERO
+    } else {
+        income.gain_in(cost_currency)?
+    };
     // What the sale traded at in total: the proceeds of a long sale (basis
     // plus gain), the cost to cover a short (its proceeds, the lot value,
     // less the gain).
     let traded = if first.short_sale {
-        basis.checked_sub(gain)?
+        basis - gain
     } else {
-        basis.checked_add(gain)?
+        basis + gain
     };
-    // Shared among the lots by units, as a per-unit `@` price would share it,
-    // the last lot taking the remainder so the lots sum to the total exactly.
+    let price = traded.checked_div(total_units)?;
     let mut gains = Vec::with_capacity(sold.len());
-    let mut allotted = Decimal::ZERO;
-    for (i, lot) in sold.iter().enumerate() {
-        let share = if i + 1 == sold.len() {
-            traded.checked_sub(allotted)?
-        } else {
-            crate::prorate(traded, lot.units, total_units)?
-        };
-        allotted = allotted.checked_add(share)?;
+    for lot in sold {
+        let share = &price * &lot.units;
         let lot_value = lot.lot_value.clone();
         let share = Amount::new(share, cost_currency.clone());
         let (proceeds, cost_basis) = if lot.short_sale {
@@ -266,7 +291,7 @@ fn sale_gains(
         gains.push(CapitalGain {
             account: lot.account.clone(),
             currency: lot.currency.clone(),
-            units: lot.units,
+            units: lot.units.clone(),
             cost_basis,
             proceeds,
             sale_date: txn.date,

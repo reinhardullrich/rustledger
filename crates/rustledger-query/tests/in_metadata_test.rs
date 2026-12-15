@@ -9,7 +9,7 @@
 //! `entry.meta` and the system tables' `meta` columns (`Value::Object`).
 //! Expected rows are bean-query's (beanquery 0.2.0 on beancount 3.2.3).
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{
     Amount, Balance, Commodity, Directive, Document, Event, MetaValue, NaiveDate, Note, Open,
     Posting, Transaction,

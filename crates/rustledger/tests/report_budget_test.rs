@@ -1007,11 +1007,8 @@ fn a_budget_in_a_currency_the_account_never_posts_warns() {
     );
 }
 
-/// An accrual too large to represent is reported as `n/a`, never as a clamped
-/// number: saturating made a one-month and a two-month window print the same
-/// figure, each looking authoritative.
 #[test]
-fn an_unrepresentable_accrual_reports_na_not_a_clamped_number() {
+fn an_accrual_beyond_compact_range_is_exact_in_all_formats() {
     let bin = common::rledger_binary();
     let f = write_fixture(
         "2024-01-01 open Expenses:Food\n\
@@ -1033,12 +1030,10 @@ fn an_unrepresentable_accrual_reports_na_not_a_clamped_number() {
             "--no-pager",
         ],
     );
-    // Machine output reports an absent number the way the other reports do — an
-    // empty CSV cell and a JSON `null` — so a consumer parsing decimals is never
-    // handed the literal "n/a". Only the text report says `n/a`.
+    let twice_max = "158456325028528675187087900670";
     assert!(
-        csv.contains("Expenses:Food,USD,,"),
-        "two months of a MAX budget is not representable: {csv}"
+        csv.contains(&format!("Expenses:Food,USD,{twice_max},0,{twice_max},")),
+        "{csv}"
     );
     let json = run(
         &bin,
@@ -1055,7 +1050,8 @@ fn an_unrepresentable_accrual_reports_na_not_a_clamped_number() {
             "--no-pager",
         ],
     );
-    assert!(json.contains(r#""budgeted": null"#), "{json}");
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(report["budgets"][0]["budgeted"], twice_max);
     let txt = run(
         &bin,
         &[
@@ -1069,7 +1065,7 @@ fn an_unrepresentable_accrual_reports_na_not_a_clamped_number() {
             "--no-pager",
         ],
     );
-    assert!(txt.contains("n/a"), "{txt}");
+    assert!(txt.contains(twice_max), "{txt}");
 }
 
 /// Machine consumers must be able to tell "no budgets" from "all budgets
@@ -1735,9 +1731,44 @@ fn text_columns_never_truncate_or_fuse() {
     }
 }
 
-/// The four numeric fields of a row must be mutually consistent. Computing the
-/// percentage from unrounded figures while showing rounded ones printed
-/// `budgeted 0, actual 0, remaining 0, used_pct 2033.3`.
+#[test]
+fn usage_and_remaining_use_unrounded_accruals_for_rows_and_totals() {
+    let bin = common::rledger_binary();
+    let f = write_fixture(
+        r#"option "display_precision" "EUR:0.01"
+2024-01-01 open Expenses:Food
+2024-01-01 open Assets:Cash
+2024-01-01 custom "budget" Expenses:Food "monthly" 1.00 EUR
+2024-01-01 * "Expense"
+  Expenses:Food 0.006 EUR
+  Assets:Cash
+"#,
+    );
+    let json = run(
+        &bin,
+        &[
+            "report",
+            f.path().to_str().unwrap(),
+            "budget",
+            "--from",
+            "2024-01-01",
+            "--to",
+            "2024-01-02",
+            "--format",
+            "json",
+        ],
+    );
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for key in ["budgets", "totals"] {
+        let row = &report[key][0];
+        assert_eq!(row["used_pct"], 18.6, "{row}");
+        assert_eq!(row["budgeted"], "(1 / 31)", "{row}");
+        assert_eq!(row["actual"], "0.006", "{row}");
+        assert_eq!(row["remaining"], "(407 / 15500)", "{row}");
+    }
+}
+
+/// A small, nonzero budget still has a defined usage percentage.
 #[test]
 fn a_rows_fields_agree_with_each_other() {
     let bin = common::rledger_binary();
@@ -1766,11 +1797,7 @@ fn a_rows_fields_agree_with_each_other() {
     );
     let row = csv.lines().nth(1).expect("a row");
     let f: Vec<&str> = row.split(',').collect();
-    assert_eq!(f[2], "0", "budgeted rounds to zero: {row}");
-    assert_eq!(
-        f[5], "",
-        "a percentage of a zero budget is undefined, not a finite number: {row}"
-    );
+    assert_eq!(&f[2..6], &["0", "0", "-0", "2033.3"], "{row}");
 }
 
 /// `--account` is user input echoed into a fixed-width table that does no
@@ -1843,11 +1870,8 @@ fn a_wide_percentage_does_not_fuse_with_remaining() {
     );
 }
 
-/// A TOTAL can overflow even when every row it sums is representable, so the
-/// in-band error must cover totals too — otherwise a consumer sees a null total
-/// with an empty `errors` array and cannot tell an overflow from its own bug.
 #[test]
-fn an_unrepresentable_total_is_reported_in_band() {
+fn a_total_beyond_compact_range_stays_exact() {
     let bin = common::rledger_binary();
     let f = write_fixture(
         "2024-01-01 open Expenses:A\n\
@@ -1871,11 +1895,12 @@ fn an_unrepresentable_total_is_reported_in_band() {
             "--no-pager",
         ],
     );
-    assert!(json.contains(r#""budgeted": null"#), "{json}");
-    assert!(
-        json.contains("too large to represent"),
-        "the null total must be explained in `errors`: {json}"
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        report["totals"][0]["budgeted"],
+        "100000000000000000000000000000"
     );
+    assert_eq!(report["errors"], serde_json::json!([]));
 }
 
 /// `close` means no further postings are possible, so a budget still accruing
@@ -1964,12 +1989,8 @@ fn a_budget_declared_after_a_close_is_reported() {
     );
 }
 
-/// stderr and the JSON `errors` array must report the same set. The
-/// un-representable-figure errors are discovered only once rows and totals
-/// exist, and emitting warnings before that sent them to JSON alone — so a text
-/// or CSV user saw `n/a` cells with nothing explaining them.
 #[test]
-fn an_overflow_is_explained_on_stderr_not_only_in_json() {
+fn a_wide_amount_is_printed_without_an_overflow_warning() {
     let bin = common::rledger_binary();
     let f = write_fixture(
         "2024-01-01 open Expenses:Food\n\
@@ -1992,10 +2013,9 @@ fn an_overflow_is_explained_on_stderr_not_only_in_json() {
             ])
             .output()
             .expect("run");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("too large to represent"),
-            "{fmt} output must explain its n/a cells on stderr"
-        );
+        assert!(out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("too large to represent"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("396140812571321687967719751675"));
     }
 }
 
@@ -2081,11 +2101,8 @@ fn a_closed_child_reports_against_the_parent_budget() {
     );
 }
 
-/// A total whose component is unknown is itself unknown. It must say WHY, rather
-/// than reusing the per-budget phrasing, so a consumer can tell an overflowing
-/// aggregate from an overflowing single budget.
 #[test]
-fn an_absent_total_explains_that_a_component_overflowed() {
+fn a_small_component_survives_addition_to_a_wide_total() {
     let bin = common::rledger_binary();
     let f = write_fixture(
         "2024-01-01 open Expenses:Food\n\
@@ -2108,10 +2125,12 @@ fn an_absent_total_explains_that_a_component_overflowed() {
             "--no-pager",
         ],
     );
-    assert!(
-        json.contains("is absent because at least one budget in it"),
-        "the absent total must name its cause: {json}"
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        report["totals"][0]["budgeted"],
+        "84000000000000000000000001200.00"
     );
+    assert_eq!(report["errors"], serde_json::json!([]));
     // The well-formed row is still reported in full.
     assert!(json.contains(r#""account": "Expenses:Gas""#), "{json}");
 }
@@ -2305,17 +2324,9 @@ fn an_account_closed_on_the_windows_exclusive_end_is_not_warned_about() {
     );
 }
 
-/// The un-representable-figure warning fires when EITHER side is absent, not
-/// only when both are. An overflowing budget beside ordinary spending is the
-/// common shape and must still be explained.
 #[test]
-fn one_absent_figure_is_enough_to_explain_itself() {
+fn subtracting_ordinary_spending_from_a_wide_budget_is_exact() {
     let bin = common::rledger_binary();
-    // A budget large enough to overflow `Decimal` when pro-rated, against an
-    // account with perfectly ordinary (representable) spending.
-    // A single interval always fits (the accrual is at most the declared
-    // amount), so the overflow has to come from SUMMING intervals: 1e28 a month
-    // for twelve months is 1.2e29, past `Decimal`'s ~7.9e28 ceiling.
     let f = write_fixture(
         "2024-01-01 open Expenses:Huge USD\n\
          2024-01-01 open Assets:Cash USD\n\
@@ -2341,17 +2352,12 @@ fn one_absent_figure_is_enough_to_explain_itself() {
         .output()
         .expect("run rledger");
     let json = String::from_utf8_lossy(&out.stdout);
-    // Exactly one side is absent: the budget overflowed, the actual did not.
-    assert!(json.contains(r#""budgeted": null"#), "{json}");
-    assert!(json.contains(r#""actual": "25.00""#), "{json}");
-    // The ROW's own message, not the substring it shares with the TOTAL's.
-    // `too large to represent` appears in both, so asserting it alone was
-    // satisfied by the totals warning even with the row check disabled — a
-    // proxy that could not fail on the defect it names.
-    assert!(
-        json.contains("budget for Expenses:Huge in USD is too large to represent"),
-        "an absent figure must be explained even when its neighbor is fine: {json}"
-    );
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let row = &report["budgets"][0];
+    assert_eq!(row["budgeted"], "120000000000000000000000000000");
+    assert_eq!(row["actual"], "25.00");
+    assert_eq!(row["remaining"], "119999999999999999999999999975.00");
+    assert_eq!(report["errors"], serde_json::json!([]));
 }
 
 /// Numeric columns are content-width PLUS EXACTLY TWO — one space of gutter and

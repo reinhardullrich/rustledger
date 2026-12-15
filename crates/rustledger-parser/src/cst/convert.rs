@@ -44,7 +44,7 @@ pub use parallel::{
     PARALLEL_REGIONS_PER_FILE, parallel_parse_stats, parallel_region_bytes,
     parse_streamed_parallel, parse_streamed_parallel_with,
 };
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::cost::{CostNumber, CostSpec};
 use rustledger_core::directive::{PriceAnnotation, PriceKind};
 use rustledger_core::fast_paths::{self, FastPath};
@@ -1946,18 +1946,6 @@ fn convert_query(
     Some(Spanned::new(Directive::Query(q), span))
 }
 
-/// The first `NUMBER` of a `price` or `balance` directive's value (before a
-/// `~ tolerance`) that is [beyond precision](number_beyond_precision), alone
-/// or in an expression: the directive's value has no value, and that number
-/// is the reason. Asked before [`malformed_directive_value`], which would
-/// call an expression holding it malformed.
-fn directive_value_beyond_precision(node: &crate::SyntaxNode) -> Option<crate::SyntaxToken> {
-    node.children_with_tokens()
-        .filter_map(rowan::NodeOrToken::into_token)
-        .take_while(|t| t.kind() != crate::SyntaxKind::TILDE)
-        .find(|t| t.kind() == crate::SyntaxKind::NUMBER && number_beyond_precision(t.text()))
-}
-
 /// The span of a `balance` / `price` value that holds MORE than the single
 /// signed number those directives can represent — extra `NUMBER` tokens, or a
 /// misplaced `,`.
@@ -2036,14 +2024,6 @@ fn convert_price(
     // directive's value can use `+`, `-`, `*`, `/`, and parens.
     let number =
         directive_arithmetic_value(node.syntax(), ToleranceForm::Forbidden).or_else(|| {
-            // A number rledger's decimals cannot hold has no value (P10).
-            if let Some(token) = directive_value_beyond_precision(node.syntax()) {
-                errors.push(beyond_precision_error(
-                    "amount",
-                    token_span(&token, bom_offset),
-                ));
-                return None;
-            }
             // The fallback keeps only the first NUMBER, so refuse a value that
             // carries more than one — see `malformed_directive_value`.
             if let Some(range) = malformed_directive_value(node.syntax()) {
@@ -2066,7 +2046,7 @@ fn convert_price(
                 // Python's rule: negating a zero yields a POSITIVE zero, so a
                 // literal `-0.00` loads as `0.00` exactly as beancount parses it.
                 // A bare `-n` would keep the sign bit and render `-0.00`.
-                n = rustledger_core::negate_python(n);
+                n = -n;
             }
             Some(n)
         })?;
@@ -2099,14 +2079,6 @@ fn convert_balance(
     // can't be evaluated, with the legacy sign-flip behavior.
     let number =
         directive_arithmetic_value(node.syntax(), ToleranceForm::Allowed).or_else(|| {
-            // A number rledger's decimals cannot hold has no value (P10).
-            if let Some(token) = directive_value_beyond_precision(node.syntax()) {
-                errors.push(beyond_precision_error(
-                    "amount",
-                    token_span(&token, bom_offset),
-                ));
-                return None;
-            }
             // The fallback keeps only the first NUMBER, so refuse a value that
             // carries more than one — see `malformed_directive_value`.
             if let Some(range) = malformed_directive_value(node.syntax()) {
@@ -2129,7 +2101,7 @@ fn convert_balance(
                 // Python's rule: negating a zero yields a POSITIVE zero, so a
                 // literal `-0.00` loads as `0.00` exactly as beancount parses it.
                 // A bare `-n` would keep the sign bit and render `-0.00`.
-                n = rustledger_core::negate_python(n);
+                n = -n;
             }
             Some(n)
         })?;
@@ -2169,7 +2141,7 @@ fn check_balance_tolerance(
     node: &crate::SyntaxNode,
     bom_offset: u32,
     errors: &mut Vec<crate::ParseError>,
-) -> Option<Decimal> {
+) -> Option<Number> {
     // Validate AND extract in one walk. Splitting them cost a second full
     // token scan per `balance`, which measured +5.8% on a 56,000-balance
     // ledger -- small in a real ledger, where most directives are
@@ -2277,15 +2249,6 @@ fn check_balance_tolerance(
         ));
         return None;
     }
-    // A tolerance rledger's decimals cannot hold is reported, not dropped in
-    // silence (P10).
-    if let Some(t) = region
-        .iter()
-        .find(|t| t.kind() == crate::SyntaxKind::NUMBER && number_beyond_precision(t.text()))
-    {
-        errors.push(beyond_precision_error("amount", token_span(t, bom_offset)));
-        return None;
-    }
     // Stay quiet unless the region is made only of things an expression can
     // contain. On `~ .005 + .005` the lexer already reports the real problem
     // (a number with no integer part, which we reject and beancount accepts)
@@ -2336,7 +2299,7 @@ fn check_balance_tolerance(
 /// -- and the E2002 message printed the truncated figure, so the diagnostic
 /// advertised the bug (#1944). Same root cause as the cost-spec truncation in
 /// #1939: a number-bearing position that never reached the shared evaluator.
-fn tolerance_value(region: &[crate::SyntaxToken]) -> Option<Decimal> {
+fn tolerance_value(region: &[crate::SyntaxToken]) -> Option<Number> {
     if region.is_empty() {
         return None;
     }
@@ -2875,7 +2838,16 @@ fn convert_posting(
     let units = first_amount
         .and_then(ast::Amount::cast)
         .and_then(|amt| convert_amount_to_incomplete(&amt, errors, bom_offset, strings));
-    let cost = node.cost_spec().map(|cs| convert_cost_spec(&cs, strings));
+    let cost = node.cost_spec().map(|cs| {
+        let (cost, failed) = convert_cost_spec(&cs, strings);
+        if failed {
+            errors.push(unevaluable_value_error(
+                "cost",
+                node_span(cs.syntax(), bom_offset),
+            ));
+        }
+        cost
+    });
     let price = node
         .price_annotation()
         .map(|pa| convert_price_annotation(&pa, errors, bom_offset, strings));
@@ -2929,12 +2901,8 @@ fn flag_char_from_posting(flag: &ast::PostingFlag) -> char {
 /// shouldn't happen for a well-formed AMOUNT, but matches the
 /// lossless CST contract). Sign is folded into the number.
 ///
-/// **Arithmetic limitation**: when the AMOUNT contains an
-/// arithmetic expression (`100+5 USD`), only the FIRST `NUMBER`
-/// is used. A proper expression evaluator is deferred - none of
-/// the directive types we currently handle outside of postings
-/// use AMOUNT shapes that the legacy parser would have evaluated
-/// differently.
+/// Evaluate expressions before constructing the amount. An operation that
+/// cannot preserve its digits must produce a diagnostic.
 fn convert_amount_to_incomplete(
     amt: &ast::Amount,
     errors: &mut Vec<crate::ParseError>,
@@ -2947,33 +2915,8 @@ fn convert_amount_to_incomplete(
     // the common case allocation-free.
     let number = if amt.is_arithmetic() {
         let evaluated = evaluate_amount_expression(amt);
-        // A number rledger's decimals cannot hold is the reason an expression
-        // holding it has no value (P10), reported at the number.
-        let beyond = evaluated
-            .is_none()
-            .then(|| {
-                amt.syntax()
-                    .descendants_with_tokens()
-                    .filter_map(rowan::NodeOrToken::into_token)
-                    .find(|t| {
-                        t.kind() == crate::SyntaxKind::NUMBER && number_beyond_precision(t.text())
-                    })
-            })
-            .flatten();
-        if let Some(token) = beyond {
-            errors.push(beyond_precision_error(
-                "amount",
-                token_span(&token, bom_offset),
-            ));
-        } else if evaluated.is_none() {
-            // `is_arithmetic` was true but the evaluator gave up
-            // (decimal overflow, division by zero, malformed
-            // expression, unbalanced parens). Without this
-            // emission the amount silently degrades to
-            // `CurrencyOnly` and the user only sees a downstream
-            // "transaction doesn't balance" - masking the actual
-            // root cause. Pin the span to the AMOUNT node so the
-            // diagnostic underlines the offending expression.
+        if evaluated.is_none() {
+            // Report the expression before it can degrade into a currency-only amount.
             let range = amt.syntax().text_range();
             let start: u32 = range.start().into();
             let end: u32 = range.end().into();
@@ -2981,8 +2924,7 @@ fn convert_amount_to_incomplete(
             errors.push(
                 crate::ParseError::new(
                     crate::ParseErrorKind::SyntaxError(
-                        "invalid arithmetic expression in amount (overflow, division by zero, \
-                         an inexact quotient below 1e-28, or malformed)"
+                        "invalid arithmetic expression in amount (division by zero or malformed)"
                             .to_string(),
                     ),
                     span,
@@ -2995,16 +2937,7 @@ fn convert_amount_to_incomplete(
         amt.number().and_then(|n| {
             let parsed = parse_decimal_token(n.text());
             if parsed.is_none() {
-                // Symmetry with the arithmetic-failure path: when
-                // a plain NUMBER token in an AMOUNT can't be
-                // turned into a Decimal (e.g., 30+ digits - the
-                // lexer's NUMBER regex has no max length but
-                // `rust_decimal`'s 28-digit ceiling rejects it),
-                // surface a diagnostic instead of silently
-                // degrading to `CurrencyOnly`. Without this the
-                // user only sees "transaction doesn't balance"
-                // and never learns the parser dropped a number.
-                errors.push(beyond_precision_error(
+                errors.push(invalid_number_error(
                     "amount",
                     token_span(n.syntax(), bom_offset),
                 ));
@@ -3013,9 +2946,9 @@ fn convert_amount_to_incomplete(
             if let Some(sign) = amt.sign()
                 && sign.is_minus()
             {
-                // See the sign note above — `negate_python` keeps a zero
+                // See the sign note above — `Number` negation keeps a zero
                 // unsigned, matching beancount's parse of `-0.00`.
-                value = rustledger_core::negate_python(value);
+                value = -value;
             }
             Some(value)
         })
@@ -3045,7 +2978,7 @@ fn convert_amount_to_incomplete(
 /// Operator precedence and unary handling match Python beancount:
 /// `*` and `/` bind tighter than `+` and `-`; a leading or post-
 /// operator `-` is unary negation.
-fn evaluate_amount_expression(amt: &ast::Amount) -> Option<Decimal> {
+fn evaluate_amount_expression(amt: &ast::Amount) -> Option<Number> {
     let tokens = amount_expression_tokens(amt);
     let mut cursor = 0usize;
     let value = parse_arith_expr(&tokens, &mut cursor)?;
@@ -3122,7 +3055,7 @@ enum ToleranceForm {
 fn directive_arithmetic_value(
     node: &crate::SyntaxNode,
     tolerance: ToleranceForm,
-) -> Option<Decimal> {
+) -> Option<Number> {
     let raw: Vec<crate::SyntaxToken> = node
         .children_with_tokens()
         .filter_map(rowan::NodeOrToken::into_token)
@@ -3233,7 +3166,7 @@ fn amount_expression_tokens(amt: &ast::Amount) -> Vec<crate::SyntaxToken> {
 ///
 /// The value of the expression at `cursor`, or `None` when it is malformed or
 /// does not evaluate. [`read_arith_expr`] tells those two apart.
-fn parse_arith_expr<T: TokenView>(tokens: &[T], cursor: &mut usize) -> Option<Decimal> {
+fn parse_arith_expr<T: TokenView>(tokens: &[T], cursor: &mut usize) -> Option<Number> {
     match read_arith_expr(tokens, cursor) {
         ArithRead::Value(value) => Some(value),
         ArithRead::Malformed | ArithRead::NoValue => None,
@@ -3241,7 +3174,7 @@ fn parse_arith_expr<T: TokenView>(tokens: &[T], cursor: &mut usize) -> Option<De
 }
 
 /// The result of reading an arithmetic expression with [`read_arith_expr`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ArithRead {
     /// Malformed (a dangling operator, an unclosed parenthesis): the cursor
     /// stops where the expression breaks off.
@@ -3250,7 +3183,7 @@ pub(super) enum ArithRead {
     /// cursor is past the expression.
     NoValue,
     /// Evaluates to this value.
-    Value(Decimal),
+    Value(Number),
 }
 
 /// The error side of [`read_arith_steps`], so it can use `?`.
@@ -3268,17 +3201,17 @@ fn read_arith_expr<T: TokenView>(tokens: &[T], cursor: &mut usize) -> ArithRead 
 }
 
 /// One nesting level of [`read_arith_steps`]: the top level, or one
-/// parenthesized group. `Option<Decimal>` is a well-formed operand with no
+/// parenthesized group. `Option<Number>` is a well-formed operand with no
 /// value (`None`: division by zero, overflow), which absorbs every operation
 /// it takes part in.
 #[derive(Default)]
 struct ArithLevel {
     /// The left operand and operator of a `+` / `-` still waiting for its
     /// right-hand term.
-    sum: Option<(Option<Decimal>, crate::SyntaxKind)>,
+    sum: Option<(Option<Number>, crate::SyntaxKind)>,
     /// The left operand and operator of a `*` / `/` still waiting for its
     /// right-hand primary.
-    term: Option<(Option<Decimal>, crate::SyntaxKind)>,
+    term: Option<(Option<Number>, crate::SyntaxKind)>,
 }
 
 /// An open parenthesized group of [`read_arith_steps`]: the level it
@@ -3292,11 +3225,11 @@ struct ArithGroup {
 /// Negates `value` when `negate` is set. One negation per `-` sign, applied
 /// in turn, is the same as negating once per odd count: negation flips a
 /// nonzero value's sign and nothing else, and leaves a zero unsigned either
-/// way. `negate_python`, not a bare `-v`: Python negates a zero to a POSITIVE
+/// way. Number negates a zero to a POSITIVE
 /// zero (`-(0.00)` is `0.00`), as the parser's plain `-0.00` path does.
-fn negated_if(value: Option<Decimal>, negate: bool) -> Option<Decimal> {
+fn negated_if(value: Option<Number>, negate: bool) -> Option<Number> {
     if negate {
-        value.map(rustledger_core::negate_python)
+        value.map(std::ops::Neg::neg)
     } else {
         value
     }
@@ -3320,7 +3253,7 @@ fn negated_if(value: Option<Decimal>, negate: bool) -> Option<Decimal> {
 fn read_arith_steps<T: TokenView>(
     tokens: &[T],
     cursor: &mut usize,
-) -> Result<Option<Decimal>, Malformed> {
+) -> Result<Option<Number>, Malformed> {
     use crate::SyntaxKind as K;
     let mut groups: Vec<ArithGroup> = Vec::new();
     let mut level = ArithLevel::default();
@@ -3351,20 +3284,8 @@ fn read_arith_steps<T: TokenView>(
         loop {
             let term = match level.term.take() {
                 None => primary,
-                // Python's scale on `*`, `+` and `-` (`0.000 * 1.10` is
-                // `0.00000`, `1.10 + 0.000` is `1.100`), where `rust_decimal`'s
-                // own operators drop a zero operand's scale. The scale is what
-                // display precision and the inferred tolerance read.
-                Some((lhs, K::STAR)) => lhs
-                    .zip(primary)
-                    .and_then(|(a, b)| rustledger_core::checked_mul_python_scale(a, b)),
-                // Python's division, as beancount's grammar computes it:
-                // the ideal exponent on an exact quotient (`10/4` is `2.5`,
-                // where `checked_div` gave `2.50`), 28 significant digits on
-                // an inexact one (#2813). `None` on a zero divisor.
-                Some((lhs, _)) => lhs
-                    .zip(primary)
-                    .and_then(|(a, b)| rustledger_core::py_div(a, b)),
+                Some((lhs, K::STAR)) => lhs.zip(primary).map(|(a, b)| a * b),
+                Some((lhs, _)) => lhs.zip(primary).and_then(|(a, b)| a.checked_div(b)),
             };
             let next = tokens.get(*cursor).map(TokenView::kind);
             if let Some(op @ (K::STAR | K::SLASH)) = next {
@@ -3374,12 +3295,8 @@ fn read_arith_steps<T: TokenView>(
             }
             let sum = match level.sum.take() {
                 None => term,
-                Some((lhs, K::PLUS)) => lhs
-                    .zip(term)
-                    .and_then(|(a, b)| rustledger_core::checked_add_python_scale(a, b)),
-                Some((lhs, _)) => lhs
-                    .zip(term)
-                    .and_then(|(a, b)| rustledger_core::checked_sub_python_scale(a, b)),
+                Some((lhs, K::PLUS)) => lhs.zip(term).map(|(a, b)| a + b),
+                Some((lhs, _)) => lhs.zip(term).map(|(a, b)| a - b),
             };
             if let Some(op @ (K::PLUS | K::MINUS)) = next {
                 *cursor += 1;
@@ -3460,7 +3377,7 @@ fn cost_number_region<T: TokenView>(seg: &[T]) -> &[T] {
 /// implementations, nothing asserting agreement — the exact drift shape
 /// AGENTS.md's Canonical-Function Discipline describes. The fix is to share the
 /// evaluator, not to teach this path its own arithmetic (#1939).
-fn cost_region_value<T: TokenView>(seg: &[T]) -> Option<Decimal> {
+fn cost_region_value<T: TokenView>(seg: &[T]) -> Option<Number> {
     match cost_region_read(seg)? {
         ArithRead::Value(value) => Some(value),
         ArithRead::Malformed | ArithRead::NoValue => None,
@@ -3506,7 +3423,10 @@ fn cost_region_read<T: TokenView>(seg: &[T]) -> Option<ArithRead> {
     Some(read)
 }
 
-fn convert_cost_spec(cs: &ast::CostSpec, strings: &mut super::green::ParseStrings) -> CostSpec {
+fn convert_cost_spec(
+    cs: &ast::CostSpec,
+    strings: &mut super::green::ParseStrings,
+) -> (CostSpec, bool) {
     cost_spec_from_tokens(
         cs.syntax()
             .children_with_tokens()
@@ -3652,21 +3572,23 @@ impl MergeFlag {
 ///
 /// `make_currency` builds the currency's [`Currency`]: the green walker hands
 /// out its parse's shared copy (`green::ParseStrings`), the red one a new one.
+/// Also returns whether a well-formed expression could not be evaluated.
+/// The fast converter then defers to the source-located diagnostic.
 pub(super) fn cost_spec_from_tokens(
     tokens: impl Iterator<Item = impl TokenView>,
     mut make_currency: impl FnMut(&str) -> Currency,
-) -> CostSpec {
+) -> (CostSpec, bool) {
     use crate::SyntaxKind as K;
     // Materialized because the arithmetic evaluator needs random access
     // (backtracking over a `(`...`)` group). Cost specs are a handful of
     // tokens, so the allocation is not on any hot path worth defending.
     let toks: Vec<_> = tokens.collect();
     let mut is_total = false;
-    let mut first_number: Option<Decimal> = None; // latched (plain path)
+    let mut first_number: Option<Number> = None; // latched (plain path)
     let mut seen_number = false;
-    let mut pre_hash: Option<Decimal> = None; // retried (compound path)
+    let mut pre_hash: Option<Number> = None; // retried (compound path)
     let mut past_hash = false;
-    let mut post_hash_total: Option<Decimal> = None; // retried (compound path)
+    let mut post_hash_total: Option<Number> = None; // retried (compound path)
     let mut currency: Option<Currency> = None;
     let mut date: Option<NaiveDate> = None;
     let mut date_seen = false;
@@ -3711,25 +3633,21 @@ pub(super) fn cost_spec_from_tokens(
     // region, which is right for `{10.00 USD}` and wrong for both
     // `{10.00 * 3 USD}` and `{-200.00 USD}` — the latch reads NUMBER tokens
     // only, so it truncated the first and dropped the sign of the second.
-    // `cost_region_value` returns None for an unsigned bare number, so that
-    // case keeps the latch untouched. See #1939.
-    let hash_at = toks
+    // A failed expression must never retain the first operand as its cost.
+    let mut failed = false;
+    let mut evaluate = |read, value: &mut Option<Number>| match read {
+        Some(ArithRead::Value(v)) => *value = Some(v),
+        Some(ArithRead::NoValue) => failed = true,
+        Some(ArithRead::Malformed) | None => {}
+    };
+    if let Some(i) = toks
         .iter()
-        .position(|t| matches!(t.kind(), K::HASH | K::L_BRACE_HASH));
-    match hash_at {
-        Some(i) => {
-            if let Some(v) = cost_region_value(&toks[..i]) {
-                pre_hash = Some(v);
-            }
-            if let Some(v) = cost_region_value(&toks[i + 1..]) {
-                post_hash_total = Some(v);
-            }
-        }
-        None => {
-            if let Some(v) = cost_region_value(&toks) {
-                first_number = Some(v);
-            }
-        }
+        .position(|t| matches!(t.kind(), K::HASH | K::L_BRACE_HASH))
+    {
+        evaluate(cost_region_read(&toks[..i]), &mut pre_hash);
+        evaluate(cost_region_read(&toks[i + 1..]), &mut post_hash_total);
+    } else {
+        evaluate(cost_region_read(&toks), &mut first_number);
     }
 
     // A malformed component list means we do not know the cost, so do not
@@ -3749,7 +3667,7 @@ pub(super) fn cost_spec_from_tokens(
         super::cost_spec_shape::first_cost_spec_defect(toks.iter().map(|t| (t.kind(), ())))
             .is_none();
 
-    let number = if !shape_ok {
+    let number = if !shape_ok || failed {
         None
     } else if past_hash {
         match (pre_hash, post_hash_total) {
@@ -3786,13 +3704,16 @@ pub(super) fn cost_spec_from_tokens(
             (None, _) => None,
         }
     };
-    CostSpec {
-        number,
-        currency,
-        date,
-        label,
-        merge: merge_flag.is_merge(),
-    }
+    (
+        CostSpec {
+            number,
+            currency,
+            date,
+            label,
+            merge: merge_flag.is_merge(),
+        },
+        failed && shape_ok,
+    )
 }
 
 fn convert_price_annotation(
@@ -4013,8 +3934,8 @@ fn value_tokens_to_meta<T: TokenView>(tokens: &[T], start: usize) -> Option<Valu
         crate::SyntaxKind::NUMBER => {
             let mut decimal = parse_decimal_token(t.text())?;
             if negate {
-                // `negate_python`: `-0.00` is `0.00`, as in beancount.
-                decimal = rustledger_core::negate_python(decimal);
+                // `Number` negation: `-0.00` is `0.00`, as in beancount.
+                decimal = -decimal;
             }
             // Adjacent `CURRENCY` → `Amount` (negate applies to the amount too).
             if let Some(next) = tokens.get(i + 1)
@@ -4025,7 +3946,7 @@ fn value_tokens_to_meta<T: TokenView>(tokens: &[T], start: usize) -> Option<Valu
                     i + 2,
                 ));
             }
-            number_meta_value(t.text(), decimal)
+            MetaValue::Number(decimal)
         }
         crate::SyntaxKind::DATE => MetaValue::Date(parse_date_token(t.text())?),
         crate::SyntaxKind::ACCOUNT => MetaValue::Account(Account::new(t.text())),
@@ -4048,9 +3969,7 @@ fn value_tokens_to_meta<T: TokenView>(tokens: &[T], start: usize) -> Option<Valu
 /// split into the numbers around the operator: `10/0 USD` used to become `10`
 /// and `0 USD`.
 ///
-/// Returns `None` when the run is not an expression: a lone, optionally
-/// negated, `NUMBER` keeps the literal path so its `Int` vs `Number` spelling
-/// is unchanged.
+/// A lone signed or unsigned number stays on the literal path.
 fn arithmetic_meta_value<T: TokenView>(tokens: &[T], start: usize) -> Option<ValueGroup> {
     use crate::SyntaxKind as K;
     if !matches!(
@@ -4101,8 +4020,7 @@ fn arithmetic_meta_value<T: TokenView>(tokens: &[T], start: usize) -> Option<Val
     };
     let value = match currency {
         Some(c) => MetaValue::Amount(Amount::new(value, Currency::new(c.text()))),
-        // Render the RESULT to decide Int vs Number, as the metadata path does.
-        None => number_meta_value(&value.to_string(), value),
+        None => MetaValue::Number(value),
     };
     Some(ValueGroup::Value(value, end))
 }
@@ -4173,96 +4091,27 @@ pub(super) fn unevaluable_value_expressions<T: TokenView>(
         .collect()
 }
 
-/// The indices of the `NUMBER` tokens in a `custom` directive's values that
-/// are [beyond precision](number_beyond_precision): their values are not
-/// emitted, so each is a parse error, raised by both trees from this one rule.
-/// An [unevaluable expression](unevaluable_value_expressions) holding one is
-/// that number's error, not one of its own.
-pub(super) fn values_beyond_precision<T: TokenView>(tokens: &[T]) -> Vec<usize> {
-    tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.kind() == crate::SyntaxKind::NUMBER && number_beyond_precision(t.text()))
-        .map(|(i, _)| i)
-        .collect()
-}
-
 /// The diagnostic for an expression from [`unevaluable_value_expressions`] or
 /// [`unevaluable_meta_value`], in the style of the amount path's `invalid
 /// arithmetic expression in amount`.
 ///
-/// Stricter than Python on overflow: beancount evaluates
-/// `79228162514264337593543950335 * 10` to `7.922816251426433759354395034E+29`
-/// with its arbitrary-precision `Decimal`. `rust_decimal` cannot hold that
-/// value (its coefficient ceiling, see AGENTS.md "Decimal Precision"), so we
-/// report the expression rather than load a different number. Division by
-/// zero is no deviation: beancount 3.2.3 crashes on it (exit 139). Pinned by
-/// `test_meta_value_reports_an_overflowing_expression`.
 pub(super) fn unevaluable_value_error(what: &str, span: Span) -> crate::ParseError {
     crate::ParseError::new(
         crate::ParseErrorKind::SyntaxError(format!(
-            "invalid arithmetic expression in {what} value (overflow, division by zero, \
-             or an inexact quotient below 1e-28)"
+            "invalid arithmetic expression in {what} value (division by zero or malformed)"
         )),
         span,
     )
     .with_number_error(crate::NumberError::UnevaluableExpression)
 }
 
-/// The diagnostic for a `NUMBER` token with more significant digits than
-/// `rust_decimal` holds (see [`number_beyond_precision`]), at the token, in
-/// `what` (`amount`, `metadata value`, ...).
-///
-/// Stricter than Python: beancount's arbitrary-precision `Decimal` reads such
-/// a number, and rledger cannot hold it (its coefficient ceiling, see
-/// AGENTS.md "Decimal Precision"), so it reports the number rather than load
-/// a different one, or none. That holds for an integer part past the
-/// ceiling, and for a non-zero number whose decimal places `rust_decimal`
-/// would round to zero (`1E-32 USD`, #3229). A fraction that would round
-/// to a different nonzero value is also refused. Only redundant trailing
-/// zeros may be discarded. Overlay `decimal-precision` (P10 in
-/// `docs/reference/compatibility.md`) keeps it as rledger's own error.
-pub(super) fn beyond_precision_error(what: &str, span: Span) -> crate::ParseError {
+/// Report a malformed number at its token rather than dropping the amount.
+pub(super) fn invalid_number_error(what: &str, span: Span) -> crate::ParseError {
     crate::ParseError::new(
-        crate::ParseErrorKind::SyntaxError(format!(
-            "invalid number in {what} (likely exceeds 28-digit Decimal precision)"
-        )),
+        crate::ParseErrorKind::SyntaxError(format!("invalid number in {what}")),
         span,
     )
-    .with_number_error(crate::NumberError::BeyondPrecision)
-}
-
-/// Whether the text of a `NUMBER` token holds more significant digits than
-/// `rust_decimal` holds in its integer part, or is a non-zero number that
-/// would round to zero, so [`parse_decimal_token`] has no value for it.
-///
-/// A token of at most 28 bytes holds at most 28 digits, which always fit, so
-/// only a longer one is parsed: this runs on every number of a metadata line.
-pub(super) fn number_beyond_precision(text: &str) -> bool {
-    text.len() > 28 && parse_decimal_token(text).is_none()
-}
-
-/// The byte range of the first `NUMBER` of a `key: value` value that is
-/// [beyond precision](number_beyond_precision), or `None`. `tokens` are one
-/// line's `(kind, range)` pairs over `src`, from the key on, as
-/// [`unevaluable_meta_value`] takes them: a metadata line, or a `pushmeta`
-/// header. [`meta_value_from_tokens`] has no value for that number, so the
-/// value used to load as no value, or as the currency after the number, with
-/// no error.
-pub(super) fn meta_number_beyond_precision(
-    tokens: &[(crate::SyntaxKind, std::ops::Range<usize>)],
-    src: &str,
-) -> Option<std::ops::Range<usize>> {
-    let key = tokens
-        .iter()
-        .position(|(k, _)| *k == crate::SyntaxKind::META_KEY)?;
-    tokens[key + 1..]
-        .iter()
-        .find(|(k, r)| {
-            *k == crate::SyntaxKind::NUMBER
-                && number_beyond_precision(src.get(r.clone()).unwrap_or_default())
-        })
-        .map(|(_, r)| r.clone())
+    .with_number_error(crate::NumberError::InvalidLiteral)
 }
 
 /// A token as a kind and its source text, for the header-line token buffers
@@ -4422,10 +4271,7 @@ pub(super) fn meta_value_from_tokens(tokens: impl Iterator<Item = impl TokenView
     {
         return MetaValue::String(decoded);
     }
-    // Arithmetic override, mirroring the cost-spec fix. Only when the value
-    // region really is an expression; a bare number keeps the latch above and
-    // its `Int` vs `Number` discrimination, which is archived (cache v11) and
-    // must not shift for ordinary metadata.
+    // Evaluate compound numeric metadata as one expression.
     //
     // The sign is NOT reapplied on this path: a leading MINUS is part of the
     // expression the evaluator already consumed, so `minus` would double it.
@@ -4455,10 +4301,7 @@ pub(super) fn meta_value_from_tokens(tokens: impl Iterator<Item = impl TokenView
         if let Some(c) = currency_t {
             return MetaValue::Amount(Amount::new(dec, Currency::new(c)));
         }
-        // Render the RESULT to decide Int vs Number, so `2 * 3` is Int(6) —
-        // what beancount reports — rather than inheriting the first operand's
-        // spelling.
-        return number_meta_value(&dec.to_string(), dec);
+        return MetaValue::Number(dec);
     }
     if let Some(nt) = number_t
         && let Some(mut dec) = parse_decimal_token(nt)
@@ -4469,7 +4312,7 @@ pub(super) fn meta_value_from_tokens(tokens: impl Iterator<Item = impl TokenView
         if let Some(c) = currency_t {
             return MetaValue::Amount(Amount::new(dec, Currency::new(c)));
         }
-        return number_meta_value(nt, dec);
+        return MetaValue::Number(dec);
     }
     if let Some(dt) = date_t
         && let Some(date) = parse_date_token(dt)
@@ -4893,16 +4736,6 @@ fn extract_unclosed_cost_brace_errors(
                     range.end + bom_offset as usize,
                 ),
             ));
-        } else if let Some(token) = cs
-            .children_with_tokens()
-            .filter_map(rowan::NodeOrToken::into_token)
-            .find(|t| t.kind() == crate::SyntaxKind::NUMBER && number_beyond_precision(t.text()))
-        {
-            // `cost_spec_from_tokens` has no value for it: the cost is unknown.
-            out.push(beyond_precision_error(
-                "cost",
-                token_span(&token, bom_offset),
-            ));
         }
     }
     out
@@ -5076,27 +4909,14 @@ fn value_expression_check(
         .filter(|t| !is_value_walk_trivia(t.kind()))
         .collect();
     // In source order, as `tl_value_expression_check` reports them.
-    let mut found = Vec::new();
-    let beyond = values_beyond_precision(&raw);
     for range in unevaluable_value_expressions(&raw) {
-        if beyond.iter().any(|i| range.contains(i)) {
-            continue;
-        }
         let start: u32 = raw[range.start].text_range().start().into();
         let end: u32 = raw[range.end - 1].text_range().end().into();
-        found.push(unevaluable_value_error(
+        out.push(unevaluable_value_error(
             what,
             Span::new((start + bom_offset) as usize, (end + bom_offset) as usize),
         ));
     }
-    for i in beyond {
-        found.push(beyond_precision_error(
-            &format!("{what} value"),
-            token_span(&raw[i], bom_offset),
-        ));
-    }
-    found.sort_by_key(|e| e.span.start());
-    out.extend(found);
 }
 
 /// Walk a `TRANSACTION` body and emit a `SyntaxError` for any body
@@ -5468,14 +5288,6 @@ fn directive_header_check(
         if node.kind() != crate::SyntaxKind::PUSHMETA_DIRECTIVE || first_prior.is_some() {
             return None;
         }
-        // A number rledger's decimals cannot hold has no value either (P10),
-        // in an expression or not.
-        if let Some(range) = meta_number_beyond_precision(tokens, stripped) {
-            return Some(beyond_precision_error(
-                "pushmeta value",
-                Span::new(range.start + off, range.end + off),
-            ));
-        }
         let range = unevaluable_meta_value(tokens, stripped)?;
         return Some(unevaluable_value_error(
             "pushmeta",
@@ -5662,17 +5474,10 @@ impl MetaCheck<'_> {
             // reported by `report_invalid_dates`, for every line.
             // Grammatical, but an expression with no value (`kk: 1/0`) is
             // still an error, from the check `pushmeta` uses too.
-            // So is a number rledger's decimals cannot hold (P10), in an
-            // expression or not: that number is the error.
             if first_prior.is_some() {
                 return;
             }
-            if let Some(range) = meta_number_beyond_precision(self.tokens, self.stripped) {
-                self.errors.push(beyond_precision_error(
-                    "metadata value",
-                    Span::new(range.start + off, range.end + off),
-                ));
-            } else if let Some(range) = unevaluable_meta_value(self.tokens, self.stripped) {
+            if let Some(range) = unevaluable_meta_value(self.tokens, self.stripped) {
                 self.errors.push(unevaluable_value_error(
                     "metadata",
                     Span::new(range.start + off, range.end + off),
@@ -7496,10 +7301,10 @@ pub(super) fn decode_string_token(text: &str) -> Option<String> {
 ///
 /// The byte read is a fast path (`FastPath::ValueTokens` in
 /// [`rustledger_core::fast_paths`]): switched off, every number takes the
-/// general path; under verify mode both, held to the same `Decimal`, scale
+/// general path; under verify mode both, held to the same `Number`, scale
 /// included.
 #[inline]
-pub(super) fn parse_decimal_token(text: &str) -> Option<Decimal> {
+pub(super) fn parse_decimal_token(text: &str) -> Option<Number> {
     if fast_paths::plain(FastPath::ValueTokens) {
         return plain_decimal(text).or_else(|| parse_decimal_token_general(text));
     }
@@ -7509,7 +7314,7 @@ pub(super) fn parse_decimal_token(text: &str) -> Option<Decimal> {
 /// [`parse_decimal_token`] with its fast path switched off, or verified.
 #[cold]
 #[inline(never)]
-fn parse_decimal_token_switched(text: &str) -> Option<Decimal> {
+fn parse_decimal_token_switched(text: &str) -> Option<Number> {
     let general = parse_decimal_token_general(text);
     if fast_paths::on(FastPath::ValueTokens)
         && let Some(fast) = plain_decimal(text)
@@ -7526,10 +7331,10 @@ fn parse_decimal_token_switched(text: &str) -> Option<Decimal> {
 
 /// The value of a plain number: one to nineteen bytes of ASCII digits with at
 /// most one `.` that has a digit on each side, so the digits fit a `u64` and
-/// the scale is the count after the point, as `Decimal::from_str` gives it.
+/// the scale is the count after the point, as `Number::from_str` gives it.
 /// `None` for any other text, which the general path then reads.
 #[inline]
-fn plain_decimal(text: &str) -> Option<Decimal> {
+fn plain_decimal(text: &str) -> Option<Number> {
     let bytes = text.as_bytes();
     // Nineteen digits are below 10^19, under `u64::MAX`.
     if bytes.is_empty() || bytes.len() > 19 {
@@ -7547,21 +7352,15 @@ fn plain_decimal(text: &str) -> Option<Decimal> {
             return None;
         }
     }
-    // At most 17 digits after the point, under `Decimal`'s 28.
     let scale = point.map_or(0, |at| bytes.len() - at - 1);
-    Some(Decimal::from_parts(
-        mantissa as u32,
-        (mantissa >> 32) as u32,
-        0,
-        false,
+    Some(Number::from_i128_with_scale(
+        i128::from(mantissa),
         scale as u32,
     ))
 }
 
 /// [`parse_decimal_token`] for every text [`plain_decimal`] does not read.
-///
-/// Only discard redundant fractional zeros. A rounded amount changes the book.
-fn parse_decimal_token_general(text: &str) -> Option<Decimal> {
+fn parse_decimal_token_general(text: &str) -> Option<Number> {
     let cleaned: String;
     let s = if text.contains(',') {
         cleaned = text.replace(',', "");
@@ -7569,37 +7368,7 @@ fn parse_decimal_token_general(text: &str) -> Option<Decimal> {
     } else {
         text
     };
-    Decimal::from_str_exact(s).ok().or_else(|| {
-        let (whole, fraction) = s.split_once('.')?;
-        let digits = fraction.trim_end_matches('0');
-        let end = whole.len()
-            + if digits.is_empty() {
-                0
-            } else {
-                1 + digits.len()
-            };
-        Decimal::from_str_exact(&s[..end]).ok()
-    })
-}
-
-/// Choose `Int` vs `Number` for a numeric metadata literal.
-///
-/// Beancount represents integer metadata (`key: 42`) as an int and decimal
-/// metadata (`key: 42.0`) as a `Decimal`. `text` is the original (unsigned)
-/// NUMBER token: a literal with no `.` or exponent that fits in `i64` becomes
-/// `Int`; decimals, exponents, and out-of-range integers stay `Number`. `value`
-/// is the parsed (and sign-applied) magnitude. (Thousands-separator commas are
-/// irrelevant to integer-ness, so they aren't stripped before the check.)
-pub(super) fn number_meta_value(text: &str, value: Decimal) -> MetaValue {
-    use rust_decimal::prelude::ToPrimitive;
-    if !text.contains('.')
-        && !text.contains('e')
-        && !text.contains('E')
-        && let Some(i) = value.to_i64()
-    {
-        return MetaValue::Int(i);
-    }
-    MetaValue::Number(value)
+    Number::from_str_exact(s).ok()
 }
 
 // ---- Span helpers ----------------------------------------------
@@ -7896,15 +7665,15 @@ mod tests {
         };
         let general = parse_decimal_token_general(text);
         assert_eq!(
-            Some(plain.serialize()),
-            general.map(|d| d.serialize()),
+            Some(plain.to_string()),
+            general.clone().map(|d| d.to_string()),
             "plain {plain} vs general {general:?} for {text:?}"
         );
         true
     }
 
     /// The drift guard of [`parse_decimal_token`]'s fast path: on the
-    /// shapes it reads, the general path's exact `Decimal`; on the shapes it
+    /// shapes it reads, the general path's exact `Number`; on the shapes it
     /// leaves (signs, commas, exponents, a bare or second point, twenty
     /// bytes and more), nothing.
     #[test]
@@ -8208,8 +7977,7 @@ mod tests {
         );
         assert_eq!(
             open.meta.get("number"),
-            // Unquoted integer metadata is now `Int`, not `Number`.
-            Some(&MetaValue::Int(42))
+            Some(&MetaValue::Number((42).into()))
         );
     }
 
@@ -8306,7 +8074,7 @@ mod tests {
             panic!("expected Price");
         };
         assert_eq!(p.currency.as_str(), "USD");
-        assert_eq!(p.amount.number, Decimal::new(110, 2));
+        assert_eq!(p.amount.number, Number::new(110, 2));
         assert_eq!(p.amount.currency.as_str(), "EUR");
     }
 
@@ -8319,7 +8087,7 @@ mod tests {
             panic!("expected Balance");
         };
         assert_eq!(b.account.as_str(), "Assets:Cash");
-        assert_eq!(b.amount.number, Decimal::new(10000, 2));
+        assert_eq!(b.amount.number, Number::new(10000, 2));
         assert_eq!(b.amount.currency.as_str(), "USD");
         assert!(b.tolerance().is_none());
     }
@@ -8332,8 +8100,8 @@ mod tests {
         let Directive::Balance(b) = &result.directives[0].value else {
             panic!("expected Balance");
         };
-        assert_eq!(b.amount.number, Decimal::new(10000, 2));
-        assert_eq!(b.tolerance(), Some(Decimal::new(5, 2)));
+        assert_eq!(b.amount.number, Number::new(10000, 2));
+        assert_eq!(b.tolerance(), Some(Number::new(5, 2)));
     }
 
     #[test]
@@ -8363,7 +8131,7 @@ mod tests {
         let MetaValue::Amount(amt) = &c.values[1] else {
             panic!("expected Amount, got {:?}", c.values[1]);
         };
-        assert_eq!(amt.number, Decimal::from(500));
+        assert_eq!(amt.number, Number::from(500));
         assert_eq!(amt.currency.as_str(), "USD");
     }
 
@@ -8377,37 +8145,23 @@ mod tests {
         assert_eq!(c.values.len(), 4);
         assert!(matches!(c.values[0], MetaValue::Account(_)));
         assert_eq!(c.values[1], MetaValue::Bool(true));
-        assert_eq!(c.values[2], MetaValue::Int(42));
+        assert_eq!(c.values[2], MetaValue::Number((42).into()));
         assert!(matches!(c.values[3], MetaValue::Date(_)));
     }
 
     #[test]
-    fn number_meta_value_int_vs_decimal_discriminator() {
-        use rust_decimal_macros::dec;
-        // Integer literals -> Int (the token text is unsigned; `value` carries
-        // the sign, e.g. `precision: -1` parses the token "1" with value -1).
-        assert_eq!(number_meta_value("42", dec!(42)), MetaValue::Int(42));
-        assert_eq!(number_meta_value("0", dec!(0)), MetaValue::Int(0));
-        assert_eq!(number_meta_value("1", dec!(-1)), MetaValue::Int(-1));
-        // Decimal point -> Number.
-        assert_eq!(
-            number_meta_value("42.0", dec!(42.0)),
-            MetaValue::Number(dec!(42.0))
-        );
-        // Exponent -> Number. The lexer doesn't currently emit exponent NUMBER
-        // tokens, so this isn't reachable from real input today; it pins the
-        // helper's `e`/`E` guard against a future lexer that does.
-        assert_eq!(
-            number_meta_value("1e3", dec!(1000)),
-            MetaValue::Number(dec!(1000))
-        );
-        // i64 overflow stays Number (within Decimal's range).
-        let huge = "99999999999999999999999999";
-        let huge_dec = Decimal::from_str_exact(huge).unwrap();
-        assert_eq!(
-            number_meta_value(huge, huge_dec),
-            MetaValue::Number(huge_dec)
-        );
+    fn metadata_uses_one_number_type() {
+        for literal in ["42", "42.0", "999999999999999999999999999999999"] {
+            let src = format!("2020-01-01 custom \"numeric\" {literal}\n");
+            let result = parse_via_cst(&src);
+            let Directive::Custom(custom) = &result.directives[0].value else {
+                panic!("expected custom directive")
+            };
+            assert_eq!(
+                custom.values,
+                vec![MetaValue::Number(literal.parse().unwrap())]
+            );
+        }
     }
 
     #[test]
@@ -8474,7 +8228,7 @@ mod tests {
         let Some(IncompleteAmount::Complete(amt)) = &p0.units else {
             panic!("expected complete units, got {:?}", p0.units);
         };
-        assert_eq!(amt.number, Decimal::new(500, 2));
+        assert_eq!(amt.number, Number::new(500, 2));
         assert_eq!(amt.currency.as_str(), "USD");
 
         let p1 = &t.postings[1].value;
@@ -8549,7 +8303,7 @@ mod tests {
         let Some(IncompleteAmount::Complete(amt)) = &t.postings[0].value.units else {
             panic!("expected complete units");
         };
-        assert_eq!(amt.number, Decimal::new(-500, 2));
+        assert_eq!(amt.number, Number::new(-500, 2));
     }
 
     #[test]
@@ -8576,7 +8330,7 @@ mod tests {
         let Some(CostNumber::PerUnit { value }) = &cost.number else {
             panic!("expected PerUnit");
         };
-        assert_eq!(*value, Decimal::new(50000, 2));
+        assert_eq!(*value, Number::new(50000, 2));
         assert_eq!(cost.currency.as_ref().unwrap().as_str(), "USD");
     }
 
@@ -8593,7 +8347,7 @@ mod tests {
         let Some(CostNumber::Total { value }) = &cost.number else {
             panic!("expected Total");
         };
-        assert_eq!(*value, Decimal::from(5000));
+        assert_eq!(*value, Number::from(5000));
     }
 
     #[test]
@@ -8614,7 +8368,7 @@ mod tests {
         let Some(IncompleteAmount::Complete(amt)) = &price.amount else {
             panic!("expected complete price amount");
         };
-        assert_eq!(amt.number, Decimal::from(510));
+        assert_eq!(amt.number, Number::from(510));
         assert_eq!(amt.currency.as_str(), "USD");
     }
 
@@ -8946,12 +8700,9 @@ mod tests {
         }
     }
 
-    /// A metadata value beyond 28 digits is rledger's own error (P10), and
-    /// its key still counts: a repeat of it is reported, as bean-check 3.2.3
-    /// reports `Duplicate metadata field on entry` whichever value comes
-    /// first (#3233).
+    /// Wide values participate in duplicate key detection in either order.
     #[test]
-    fn test_parse_repeat_of_a_key_whose_value_is_beyond_precision() {
+    fn test_parse_repeated_key_with_wide_value() {
         let big = "8-7-511111011111111111111111111111111111";
         for src in [
             format!("2024-01-01 *\n  zR: 1\n  zR: {big}\n  Assets:A 1 USD\n  Assets:B\n"),
@@ -9047,7 +8798,7 @@ mod tests {
         let Some(IncompleteAmount::Complete(amt)) = &t.postings[0].value.units else {
             panic!("expected complete amount on posting 0");
         };
-        assert_eq!(amt.number, Decimal::from(40));
+        assert_eq!(amt.number, Number::from(40));
         assert_eq!(amt.currency.as_str(), "USD");
     }
 
@@ -9065,7 +8816,7 @@ mod tests {
         let Some(IncompleteAmount::Complete(amt)) = &t.postings[0].value.units else {
             panic!("expected complete amount");
         };
-        assert_eq!(amt.number, Decimal::from(14));
+        assert_eq!(amt.number, Number::from(14));
     }
 
     #[test]
@@ -9082,7 +8833,7 @@ mod tests {
         let Some(IncompleteAmount::Complete(amt)) = &t.postings[0].value.units else {
             panic!("expected complete amount");
         };
-        assert_eq!(amt.number, Decimal::from(20));
+        assert_eq!(amt.number, Number::from(20));
     }
 
     #[test]
@@ -9099,7 +8850,7 @@ mod tests {
         let Some(IncompleteAmount::Complete(amt)) = &t.postings[0].value.units else {
             panic!("expected complete amount");
         };
-        assert_eq!(amt.number, Decimal::from(5));
+        assert_eq!(amt.number, Number::from(5));
     }
 
     #[test]
@@ -9233,7 +8984,7 @@ mod tests {
                 _ => None,
             })
             .expect("expected a Balance directive");
-        assert_eq!(bal.amount.number, Decimal::from(1));
+        assert_eq!(bal.amount.number, Number::from(1));
         assert_eq!(bal.amount.currency.as_str(), "GBP");
     }
 
@@ -9245,7 +8996,7 @@ mod tests {
         let Directive::Price(p) = &result.directives[0].value else {
             panic!("expected Price");
         };
-        assert_eq!(p.amount.number, Decimal::new(5, 1));
+        assert_eq!(p.amount.number, Number::new(5, 1));
         assert_eq!(p.amount.currency.as_str(), "EUR");
     }
 
@@ -9301,28 +9052,15 @@ mod tests {
     }
 
     #[test]
-    fn oversized_number_in_amount_emits_diagnostic() {
-        // F5-bis: the non-arithmetic NUMBER path is now symmetric
-        // with the arithmetic-evaluation path. A NUMBER whose
-        // text the lexer accepts but `Decimal::from_str` rejects
-        // (e.g., 30+ digits, exceeding the 28-digit precision
-        // ceiling) used to silently degrade to `CurrencyOnly`.
+    fn wide_number_in_amount_is_exact() {
         let huge = "1".to_string() + &"2345678901234567890".repeat(2); // 39 digits
         let src = format!("2024-01-15 * \"big\"\n  Expenses:X   {huge} USD\n  Assets:Y\n");
         let result = parse_via_cst(&src);
-        let invalid_num = result
-            .errors
-            .iter()
-            .filter(|e| match &e.kind {
-                crate::ParseErrorKind::SyntaxError(s) => s.contains("invalid number"),
-                _ => false,
-            })
-            .count();
-        assert_eq!(
-            invalid_num, 1,
-            "expected one invalid-number diagnostic, got: {:?}",
-            result.errors
-        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let Directive::Transaction(tx) = &result.directives[0].value else {
+            panic!("transaction")
+        };
+        assert_eq!(tx.postings[0].amount().unwrap().number.to_string(), huge);
     }
 
     // ---- round-4 architecture review (#1281) -------------------
@@ -9360,7 +9098,7 @@ mod tests {
         let Some(IncompleteAmount::Complete(amt)) = &t.postings[0].value.units else {
             panic!("expected complete units from the first AMOUNT");
         };
-        assert_eq!(amt.number, Decimal::from(5));
+        assert_eq!(amt.number, Number::from(5));
     }
 
     #[test]
@@ -9410,29 +9148,17 @@ mod tests {
     }
 
     #[test]
-    fn arithmetic_overflow_in_amount_emits_diagnostic() {
-        // F5: when `is_arithmetic` is true but the evaluator
-        // gives up (overflow, div-by-zero), the converter used
-        // to silently produce CurrencyOnly. Now an explicit
-        // SyntaxError fires so the user sees the actual root
-        // cause instead of just a downstream "doesn't balance".
-        // Decimal max is 28 digits - `9999999999999999999999999999 *
-        // 9999999999999999999999999999` overflows.
+    fn wide_product_in_amount_is_exact() {
         let huge = "9999999999999999999999999999 * 9999999999999999999999999999";
         let src = format!("2024-01-15 * \"big\"\n  Expenses:X   {huge} USD\n  Assets:Y\n");
         let result = parse_via_cst(&src);
-        let arith_errs = result
-            .errors
-            .iter()
-            .filter(|e| match &e.kind {
-                crate::ParseErrorKind::SyntaxError(s) => s.contains("arithmetic"),
-                _ => false,
-            })
-            .count();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let Directive::Transaction(tx) = &result.directives[0].value else {
+            panic!("transaction")
+        };
         assert_eq!(
-            arith_errs, 1,
-            "expected one arithmetic-error diagnostic, got: {:?}",
-            result.errors
+            tx.postings[0].amount().unwrap().number.to_string(),
+            "99999999999999999999999999980000000000000000000000000001"
         );
     }
 
@@ -9558,7 +9284,7 @@ mod tests {
 
     #[test]
     fn cost_spec_n_hash_t_parses_as_compound() {
-        use rust_decimal_macros::dec;
+        use rustledger_core::dec;
         // This test previously pinned `{N # T}` -> Total{T} — the #1700
         // misparse (beancount's compound_amount weighs N*per + total,
         // so dropping the per-unit silently misweighed every compound
@@ -9998,13 +9724,13 @@ mod tests {
         let Some(Directive::Price(p)) = result.directives.first().map(|d| &d.value) else {
             panic!("expected a Price, got {:?}", result.directives);
         };
-        assert_eq!(p.amount.number, rust_decimal_macros::dec!(-1.50));
+        assert_eq!(p.amount.number, rustledger_core::dec!(-1.50));
 
         let result = parse_via_cst("2024-01-15 balance Assets:Cash - 1.50 USD\n");
         let Some(Directive::Balance(b)) = result.directives.first().map(|d| &d.value) else {
             panic!("expected a Balance, got {:?}", result.directives);
         };
-        assert_eq!(b.amount.number, rust_decimal_macros::dec!(-1.50));
+        assert_eq!(b.amount.number, rustledger_core::dec!(-1.50));
 
         // And the positive case must stay positive: a scanner that reports
         // "minus" for everything would pass the assertions above alone.
@@ -10012,7 +9738,7 @@ mod tests {
         let Some(Directive::Price(p)) = result.directives.first().map(|d| &d.value) else {
             panic!("expected a Price");
         };
-        assert_eq!(p.amount.number, rust_decimal_macros::dec!(1.50));
+        assert_eq!(p.amount.number, rustledger_core::dec!(1.50));
     }
 
     /// `price` puts the BASE currency BEFORE the number, so the scan that
@@ -10057,23 +9783,14 @@ mod tests {
     /// ways in.
     #[test]
     fn posting_amount_diagnostics_point_at_the_offending_amount() {
-        // 30 digits: past `rust_decimal`'s ~28-digit ceiling.
-        let huge = "1".repeat(30);
-        let cases = [
-            (
-                // The span covers the whole AMOUNT node, currency included:
-                // the expression is what is wrong, but the amount is what the
-                // reader has to replace.
-                "unevaluatable arithmetic",
-                "2024-01-15 *\n  Assets:A (1/0) USD\n  Assets:B\n".to_string(),
-                "(1/0) USD".to_string(),
-            ),
-            (
-                "number past the Decimal ceiling",
-                format!("2024-01-15 *\n  Assets:A {huge} USD\n  Assets:B\n"),
-                huge,
-            ),
-        ];
+        let cases = [(
+            // The span covers the whole AMOUNT node, currency included:
+            // the expression is what is wrong, but the amount is what the
+            // reader has to replace.
+            "unevaluatable arithmetic",
+            "2024-01-15 *\n  Assets:A (1/0) USD\n  Assets:B\n".to_string(),
+            "(1/0) USD".to_string(),
+        )];
 
         for (label, src, needle) in cases {
             for bom in [false, true] {
@@ -10177,11 +9894,11 @@ mod tests {
     /// on that first impression would have been wrong.
     #[test]
     fn price_and_balance_fallback_re_signs_a_leading_minus() {
-        let number_of = |src: &str| -> Decimal {
+        let number_of = |src: &str| -> Number {
             let r = parse_via_cst(src);
             match r.directives.first().map(|d| &d.value) {
-                Some(Directive::Price(p)) => p.amount.number,
-                Some(Directive::Balance(b)) => b.amount.number,
+                Some(Directive::Price(p)) => p.amount.number.clone(),
+                Some(Directive::Balance(b)) => b.amount.number.clone(),
                 other => panic!("expected price/balance from {src:?}, got {other:?}"),
             }
         };
@@ -10189,22 +9906,22 @@ mod tests {
         // MINUS before the number: re-signed.
         assert_eq!(
             number_of("2024-01-15 price HOOL - 1.50 - USD\n"),
-            rust_decimal_macros::dec!(-1.50)
+            rustledger_core::dec!(-1.50)
         );
         assert_eq!(
             number_of("2024-01-15 balance Assets:C - 1.50 - USD\n"),
-            rust_decimal_macros::dec!(-1.50)
+            rustledger_core::dec!(-1.50)
         );
 
         // NUMBER first: the scan stops there, so a LATER minus must not flip
         // the sign. Without this the "stop at the number" arm is free to vanish.
         assert_eq!(
             number_of("2024-01-15 price HOOL 1.50 - USD\n"),
-            rust_decimal_macros::dec!(1.50)
+            rustledger_core::dec!(1.50)
         );
         assert_eq!(
             number_of("2024-01-15 balance Assets:C 1.50 - USD\n"),
-            rust_decimal_macros::dec!(1.50)
+            rustledger_core::dec!(1.50)
         );
     }
 
@@ -10296,10 +10013,10 @@ mod tests {
         let got = |k: &str| meta.get(k).cloned().unwrap_or(MetaValue::None);
 
         assert_eq!(got("str"), MetaValue::String("hello".into()));
-        assert_eq!(got("num"), MetaValue::Int(42));
+        assert_eq!(got("num"), MetaValue::Number((42).into()));
         assert_eq!(
             got("amt"),
-            MetaValue::Amount(Amount::new(rust_decimal_macros::dec!(42), "USD"))
+            MetaValue::Amount(Amount::new(rustledger_core::dec!(42), "USD"))
         );
         assert_eq!(got("dt"), MetaValue::Date(naive_date(2024, 6, 1).unwrap()));
         assert_eq!(got("acct"), MetaValue::Account(Account::new("Assets:B")));
@@ -10325,7 +10042,7 @@ mod tests {
         let got = |k: &str| meta.get(k).cloned().unwrap_or(MetaValue::None);
 
         assert_eq!(got("ss"), MetaValue::String("one".into()));
-        assert_eq!(got("nn"), MetaValue::Int(1));
+        assert_eq!(got("nn"), MetaValue::Number((1).into()));
         assert_eq!(got("dd"), MetaValue::Date(naive_date(2024, 6, 1).unwrap()));
         assert_eq!(got("aa"), MetaValue::Account(Account::new("Assets:First")));
         assert_eq!(got("bb"), MetaValue::Bool(true), "TRUE came first");
@@ -10352,15 +10069,15 @@ mod tests {
         let meta = meta_of("  neg: -42\n  negamt: -42 USD\n  after: 42 - 1\n");
         let got = |k: &str| meta.get(k).cloned().unwrap_or(MetaValue::None);
 
-        assert_eq!(got("neg"), MetaValue::Int(-42));
+        assert_eq!(got("neg"), MetaValue::Number((-42).into()));
         assert_eq!(
             got("negamt"),
-            MetaValue::Amount(Amount::new(rust_decimal_macros::dec!(-42), "USD")),
+            MetaValue::Amount(Amount::new(rustledger_core::dec!(-42), "USD")),
             "the sign applies to the amount too"
         );
         assert_eq!(
             got("after"),
-            MetaValue::Int(41),
+            MetaValue::Number((41).into()),
             "an expression in a metadata value is evaluated, matching beancount"
         );
     }
@@ -10384,7 +10101,7 @@ mod tests {
         assert_eq!(
             custom_values("2024-01-15 custom \"b\" 42 USD TRUE\n"),
             vec![
-                MetaValue::Amount(Amount::new(rust_decimal_macros::dec!(42), "USD")),
+                MetaValue::Amount(Amount::new(rustledger_core::dec!(42), "USD")),
                 MetaValue::Bool(true)
             ],
             "NUMBER + CURRENCY consumes TWO tokens and the next value still lands"
@@ -10408,7 +10125,7 @@ mod tests {
         assert_eq!(
             custom_values("2024-01-15 custom \"b\" -42 #tag ^link 2024-06-01 Assets:B\n"),
             vec![
-                MetaValue::Int(-42),
+                MetaValue::Number((-42).into()),
                 MetaValue::Date(naive_date(2024, 6, 1).unwrap()),
                 MetaValue::Account(Account::new("Assets:B")),
             ],
@@ -10464,7 +10181,7 @@ mod tests {
         assert_eq!(
             values.first(),
             Some(&MetaValue::Amount(Amount::new(
-                rust_decimal_macros::dec!(1),
+                rustledger_core::dec!(1),
                 "USD"
             )))
         );
@@ -10485,7 +10202,10 @@ mod tests {
 
         assert_eq!(
             custom_values("2024-01-15 custom \"b\" \"x\" 42\n"),
-            vec![MetaValue::String("x".into()), MetaValue::Int(42)],
+            vec![
+                MetaValue::String("x".into()),
+                MetaValue::Number((42).into())
+            ],
             "the FIRST string is the type name; a later one IS a value"
         );
 
@@ -10493,13 +10213,16 @@ mod tests {
         // stall. Both positions matter: before any value, and between two.
         assert_eq!(
             custom_values("2024-01-15 custom \"b\" * 42\n"),
-            vec![MetaValue::Int(42)],
+            vec![MetaValue::Number((42).into())],
             "a non-value token before the first value is stepped over"
         );
         // Not `42 * 7`: that is one expression, evaluated to 294 (#2806).
         assert_eq!(
             custom_values("2024-01-15 custom \"b\" 42 ~ 7\n"),
-            vec![MetaValue::Int(42), MetaValue::Int(7)],
+            vec![
+                MetaValue::Number((42).into()),
+                MetaValue::Number((7).into())
+            ],
             "and between two values"
         );
     }
@@ -10509,8 +10232,8 @@ mod tests {
     /// expected values are beancount 3.2.3's for the same lines.
     #[test]
     fn test_custom_values_evaluate_arithmetic() {
-        use rust_decimal_macros::dec;
-        let amount = |n: Decimal, c: &str| MetaValue::Amount(Amount::new(n, c));
+        use rustledger_core::dec;
+        let amount = |n: Number, c: &str| MetaValue::Amount(Amount::new(n, c));
         for (src, want) in [
             (
                 "2024-01-01 custom \"c\" 10/4 USD\n",
@@ -10528,10 +10251,22 @@ mod tests {
                 "2024-01-01 custom \"m\" 10 - 5 USD\n",
                 vec![amount(dec!(5), "USD")],
             ),
-            ("2024-01-01 custom \"f\" 10 -5\n", vec![MetaValue::Int(5)]),
-            ("2024-01-01 custom \"j\" 2 * 3\n", vec![MetaValue::Int(6)]),
-            ("2024-01-01 custom \"n\" 3 * -2\n", vec![MetaValue::Int(-6)]),
-            ("2024-01-01 custom \"p\" -(2+3)\n", vec![MetaValue::Int(-5)]),
+            (
+                "2024-01-01 custom \"f\" 10 -5\n",
+                vec![MetaValue::Number((5).into())],
+            ),
+            (
+                "2024-01-01 custom \"j\" 2 * 3\n",
+                vec![MetaValue::Number((6).into())],
+            ),
+            (
+                "2024-01-01 custom \"n\" 3 * -2\n",
+                vec![MetaValue::Number((-6).into())],
+            ),
+            (
+                "2024-01-01 custom \"p\" -(2+3)\n",
+                vec![MetaValue::Number((-5).into())],
+            ),
             (
                 "2024-01-01 custom \"h\" (1+2) USD\n",
                 vec![amount(dec!(3), "USD")],
@@ -10541,7 +10276,7 @@ mod tests {
                 vec![
                     amount(dec!(-2.5), "USD"),
                     MetaValue::String("x".into()),
-                    MetaValue::Int(6),
+                    MetaValue::Number((6).into()),
                 ],
             ),
             (
@@ -10554,12 +10289,15 @@ mod tests {
             ),
             (
                 "2024-01-01 custom \"s\" 1 + 2 + 3 EUR 4\n",
-                vec![amount(dec!(6), "EUR"), MetaValue::Int(4)],
+                vec![amount(dec!(6), "EUR"), MetaValue::Number((4).into())],
             ),
             // Unchanged: separate numbers stay separate values.
             (
                 "2024-01-01 custom \"i\" 10 5\n",
-                vec![MetaValue::Int(10), MetaValue::Int(5)],
+                vec![
+                    MetaValue::Number((10).into()),
+                    MetaValue::Number((5).into()),
+                ],
             ),
         ] {
             // Both trees, which must agree (asserted by the helper).
@@ -10634,14 +10372,14 @@ mod tests {
     /// every one of them pushed its first number (#2812).
     #[test]
     fn test_pushmeta_value_evaluates_arithmetic() {
-        use rust_decimal_macros::dec;
+        use rustledger_core::dec;
         for (value, want) in [
-            ("1+2", MetaValue::Int(3)),
-            ("(1+2)", MetaValue::Int(3)),
-            ("2*3", MetaValue::Int(6)),
+            ("1+2", MetaValue::Number((3).into())),
+            ("(1+2)", MetaValue::Number((3).into())),
+            ("2*3", MetaValue::Number((6).into())),
             ("10/4", MetaValue::Number(dec!(2.5))),
-            ("1-2", MetaValue::Int(-1)),
-            ("--1", MetaValue::Int(1)),
+            ("1-2", MetaValue::Number((-1).into())),
+            ("--1", MetaValue::Number((1).into())),
             ("(1+2) USD", MetaValue::Amount(Amount::new(dec!(3), "USD"))),
             ("10/4 USD", MetaValue::Amount(Amount::new(dec!(2.5), "USD"))),
             ("\"a\\\"b\"", MetaValue::String("a\"b".into())),
@@ -10664,8 +10402,8 @@ mod tests {
             ("10/4", "2.5"),
             ("10.00/4", "2.50"),
             ("7.5/3", "2.5"),
-            ("1/3", "0.3333333333333333333333333333"),
-            ("10/3", "3.333333333333333333333333333"),
+            ("1/3", "(1 / 3)"),
+            ("10/3", "(10 / 3)"),
             ("10/4 USD", "2.5 USD"),
         ] {
             let (errors, meta) = metadata_value(value);
@@ -10715,20 +10453,18 @@ mod tests {
         }
     }
 
-    /// An expression whose result overflows `rust_decimal` is an error, not a
-    /// silently different number. Stricter than Python on purpose: beancount
-    /// 3.2.3 evaluates `79228162514264337593543950335 * 10` to
-    /// `7.922816251426433759354395034E+29`, a value we cannot hold (see
-    /// `unevaluable_value_error`). The metadata line used to load the first
-    /// operand.
+    /// An expression can exceed the compact range.
     #[test]
-    fn test_meta_value_reports_an_overflowing_expression() {
+    fn test_meta_value_keeps_wide_expression() {
         let overflow = "79228162514264337593543950335 * 10";
         let message = "parse error: invalid arithmetic expression in metadata value \
-                       (overflow, division by zero, or an inexact quotient below 1e-28)";
+                       (division by zero or malformed)";
         let (errors, value) = metadata_value(overflow);
-        assert_eq!(errors, vec![message.to_string()]);
-        assert_eq!(value, Some(MetaValue::None));
+        assert!(errors.is_empty());
+        assert_eq!(
+            value,
+            Some(MetaValue::Number(rustledger_core::Number::MAX * 10))
+        );
         let (errors, value) = metadata_value("1/0");
         assert_eq!(errors, vec![message.to_string()]);
         assert_eq!(value, Some(MetaValue::None));
@@ -10772,8 +10508,7 @@ mod tests {
     }
 
     const UNEVALUABLE_CUSTOM: &str = "parse error: invalid arithmetic expression in custom \
-                                      value (overflow, division by zero, or an inexact \
-                                      quotient below 1e-28)";
+                                      value (division by zero or malformed)";
 
     /// An expression in a custom value that is well formed but has no value
     /// is a parse error over the expression and its currency, in both trees,
@@ -10788,10 +10523,6 @@ mod tests {
                 "2024-01-01 custom \"x\" 1 / (2 - 2) USD\n",
                 "1 / (2 - 2) USD",
             ),
-            (
-                "2024-01-01 custom \"x\" 79228162514264337593543950335 * 10 USD\n",
-                "79228162514264337593543950335 * 10 USD",
-            ),
         ] {
             let (errors, values) = custom_errors_and_values(src);
             assert!(
@@ -10799,10 +10530,9 @@ mod tests {
                 "{src:?}: {errors:?}"
             );
             assert!(
-                !values.iter().any(|v| matches!(
-                    v,
-                    MetaValue::Int(_) | MetaValue::Number(_) | MetaValue::Amount(_)
-                )),
+                !values
+                    .iter()
+                    .any(|v| matches!(v, MetaValue::Number(_) | MetaValue::Amount(_))),
                 "{src:?} must not emit a number from the failed expression: {values:?}"
             );
         }
@@ -10818,7 +10548,7 @@ mod tests {
             values,
             vec![
                 MetaValue::String("a".into()),
-                MetaValue::Int(6),
+                MetaValue::Number((6).into()),
                 MetaValue::Bool(true)
             ]
         );
@@ -10912,27 +10642,22 @@ mod tests {
         }
     }
 
-    /// A division that does not terminate gives beancount 3.2.3's digits for
-    /// these inputs. (`10/3` does not: `rust_decimal` keeps 28 decimal places,
-    /// `3.3333333333333333333333333333`, where beancount keeps 28 significant
-    /// digits, `3.333333333333333333333333333`. That is the shared evaluator,
-    /// and balance, price and metadata amounts give the same, so it is not
-    /// pinned here.)
+    /// Custom values keep recurring quotients exactly.
     #[test]
     fn test_custom_values_non_terminating_division() {
-        use rust_decimal_macros::dec;
+        use rustledger_core::dec;
         for (src, want) in [
             (
                 "2024-01-01 custom \"x\" 1/3 USD\n",
-                MetaValue::Amount(Amount::new(dec!(0.3333333333333333333333333333), "USD")),
+                MetaValue::Amount(Amount::new(dec!(1) / 3, "USD")),
             ),
             (
                 "2024-01-01 custom \"x\" 2/7\n",
-                MetaValue::Number(dec!(0.2857142857142857142857142857)),
+                MetaValue::Number(dec!(2) / 7),
             ),
             (
                 "2024-01-01 custom \"x\" -1/3 USD\n",
-                MetaValue::Amount(Amount::new(dec!(-0.3333333333333333333333333333), "USD")),
+                MetaValue::Amount(Amount::new(dec!(-1) / 3, "USD")),
             ),
         ] {
             let (errors, values) = custom_errors_and_values(src);
@@ -10945,12 +10670,28 @@ mod tests {
     #[test]
     fn test_custom_values_valid_expressions_have_no_error() {
         for (src, want) in [
-            ("2024-01-01 custom \"x\" 10 -5\n", vec![MetaValue::Int(5)]),
+            (
+                "2024-01-01 custom \"x\" 79228162514264337593543950335 * 10 USD\n",
+                vec![MetaValue::Amount(Amount::new(
+                    rustledger_core::Number::MAX * 10,
+                    "USD",
+                ))],
+            ),
+            (
+                "2024-01-01 custom \"x\" 10 -5\n",
+                vec![MetaValue::Number((5).into())],
+            ),
             (
                 "2024-01-01 custom \"x\" 10 5\n",
-                vec![MetaValue::Int(10), MetaValue::Int(5)],
+                vec![
+                    MetaValue::Number((10).into()),
+                    MetaValue::Number((5).into()),
+                ],
             ),
-            ("2024-01-01 custom \"x\" -42\n", vec![MetaValue::Int(-42)]),
+            (
+                "2024-01-01 custom \"x\" -42\n",
+                vec![MetaValue::Number((-42).into())],
+            ),
         ] {
             let (errors, values) = custom_errors_and_values(src);
             assert_eq!(errors, vec![], "{src:?}");
@@ -10979,7 +10720,7 @@ mod tests {
             errors,
             vec![(
                 "parse error: invalid arithmetic expression in pushmeta value \
-                 (overflow, division by zero, or an inexact quotient below 1e-28)"
+                 (division by zero or malformed)"
                     .to_string(),
                 "1/0"
             )]
@@ -10993,7 +10734,7 @@ mod tests {
     /// The recursive descent the expression reader was before #3188, kept as
     /// the reference the iterative [`read_arith_expr`] is held to.
     fn read_arith_expr_recursive(tokens: &[TextToken<'_>], cursor: &mut usize) -> ArithRead {
-        type Step = Result<Option<Decimal>, Malformed>;
+        type Step = Result<Option<Number>, Malformed>;
         fn sum(tokens: &[TextToken<'_>], cursor: &mut usize) -> Step {
             let mut result = term(tokens, cursor)?;
             while let Some(op) = tokens.get(*cursor).map(TokenView::kind) {
@@ -11001,16 +10742,12 @@ mod tests {
                     crate::SyntaxKind::PLUS => {
                         *cursor += 1;
                         let rhs = term(tokens, cursor)?;
-                        result = result
-                            .zip(rhs)
-                            .and_then(|(a, b)| rustledger_core::checked_add_python_scale(a, b));
+                        result = result.zip(rhs).map(|(a, b)| a + b);
                     }
                     crate::SyntaxKind::MINUS => {
                         *cursor += 1;
                         let rhs = term(tokens, cursor)?;
-                        result = result
-                            .zip(rhs)
-                            .and_then(|(a, b)| rustledger_core::checked_sub_python_scale(a, b));
+                        result = result.zip(rhs).map(|(a, b)| a - b);
                     }
                     _ => break,
                 }
@@ -11024,16 +10761,12 @@ mod tests {
                     crate::SyntaxKind::STAR => {
                         *cursor += 1;
                         let rhs = primary(tokens, cursor)?;
-                        result = result
-                            .zip(rhs)
-                            .and_then(|(a, b)| rustledger_core::checked_mul_python_scale(a, b));
+                        result = result.zip(rhs).map(|(a, b)| a * b);
                     }
                     crate::SyntaxKind::SLASH => {
                         *cursor += 1;
                         let rhs = primary(tokens, cursor)?;
-                        result = result
-                            .zip(rhs)
-                            .and_then(|(a, b)| rustledger_core::py_div(a, b));
+                        result = result.zip(rhs).and_then(|(a, b)| a.checked_div(b));
                     }
                     _ => break,
                 }
@@ -11055,7 +10788,7 @@ mod tests {
                 }
                 crate::SyntaxKind::MINUS => {
                     *cursor += 1;
-                    Ok(primary(tokens, cursor)?.map(rustledger_core::negate_python))
+                    Ok(primary(tokens, cursor)?.map(std::ops::Neg::neg))
                 }
                 crate::SyntaxKind::PLUS => {
                     *cursor += 1;
@@ -11100,7 +10833,7 @@ mod tests {
         // The bits of a read: `Decimal`'s `==` ignores the scale and the
         // sign of a zero.
         let bits = |read: ArithRead| match read {
-            ArithRead::Value(v) => Some(v.serialize()),
+            ArithRead::Value(v) => Some(v.to_string()),
             ArithRead::Malformed | ArithRead::NoValue => None,
         };
         let mut tokens = Vec::new();
@@ -11117,7 +10850,11 @@ mod tests {
                 let read = read_arith_expr(&tokens, &mut at);
                 let reference = read_arith_expr_recursive(&tokens, &mut at_recursive);
                 let texts: Vec<&str> = tokens.iter().map(|t| t.text).collect();
-                assert_eq!((read, at), (reference, at_recursive), "{texts:?}");
+                assert_eq!(
+                    (read.clone(), at),
+                    (reference.clone(), at_recursive),
+                    "{texts:?}"
+                );
                 assert_eq!(bits(read), bits(reference), "{texts:?}");
                 checked += 1;
             }
@@ -11146,7 +10883,7 @@ mod tests {
         let read = read_arith_expr(&tokens, &mut cursor);
         assert_eq!(
             (read, cursor),
-            (ArithRead::Value(Decimal::new(15, 1)), tokens.len())
+            (ArithRead::Value(Number::new(15, 1)), tokens.len())
         );
         // One closer short: malformed at the end of the tokens.
         let mut cursor = 0;
@@ -11210,7 +10947,10 @@ mod custom_rejected_values {
             .expect("custom directive");
         assert_eq!(
             values,
-            vec![MetaValue::String("ok".to_string()), MetaValue::Int(42)],
+            vec![
+                MetaValue::String("ok".to_string()),
+                MetaValue::Number((42).into())
+            ],
             "the string and the integer survive; only the tag is dropped",
         );
     }
@@ -11918,7 +11658,7 @@ fn report_duplicate_metadata(
         return;
     }
     let bom = bom_offset as usize;
-    // A number rledger cannot hold or evaluate (P9, P10: `number_error`) is
+    // An unevaluable expression (P9: `number_error`) is
     // rledger's own error: beancount reads the value, and its builder sees
     // the key, so a repeat of it is still a repeat (#3233).
     let mut starts: Vec<usize> = errors

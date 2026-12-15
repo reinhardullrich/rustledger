@@ -55,8 +55,8 @@
 
 use std::path::Path;
 
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// The only version string this draft accepts. Multi-commodity balances
@@ -98,7 +98,7 @@ pub struct Period {
 pub struct RecordAmount {
     /// The exact amount.
     #[serde(deserialize_with = "decimal_string")]
-    pub amount: Decimal,
+    pub amount: Number,
     /// Its currency; never defaulted.
     pub currency: String,
 }
@@ -112,7 +112,7 @@ pub struct RecordLine {
     pub date: NaiveDate,
     /// The exact amount; positive is money into the account.
     #[serde(deserialize_with = "decimal_string")]
-    pub amount: Decimal,
+    pub amount: Number,
     /// The amount's currency.
     pub currency: String,
     /// The bank's description of the line.
@@ -198,8 +198,8 @@ impl StatementRecord {
                         .opening_balance
                         .iter()
                         .find(|o| o.currency == closing.currency)
-                        .map_or(Decimal::ZERO, |o| o.amount),
-                    closing: closing.amount,
+                        .map_or(Number::ZERO, |o| o.amount.clone()),
+                    closing: closing.amount.clone(),
                 })
                 .collect(),
             lines: self
@@ -207,7 +207,7 @@ impl StatementRecord {
                 .iter()
                 .map(|l| StatementLine {
                     date: l.date,
-                    amount: l.amount,
+                    amount: l.amount.clone(),
                     commodity: l.currency.clone(),
                     description: l.description.clone(),
                     id: l.id.clone(),
@@ -392,11 +392,11 @@ fn optional_date_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<NaiveD
     date_string(d).map(Some)
 }
 
-fn decimal_string<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
+fn decimal_string<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Error> {
     // A string only: a JSON number would go through a float and lose the
     // exact value.
     let s = String::deserialize(d)?;
-    Decimal::from_str_exact(&s)
+    Number::from_str_exact(&s)
         .map_err(|e| serde::de::Error::custom(format!("invalid amount {s:?}: {e}")))
 }
 
@@ -418,7 +418,7 @@ mod tests {
     fn test_parse_statement_record_valid() {
         let r = parse_statement_record(VALID).unwrap();
         assert_eq!(r.lines.len(), 1);
-        assert_eq!(r.lines[0].amount, Decimal::new(-1150, 2));
+        assert_eq!(r.lines[0].amount, Number::new(-1150, 2));
         assert_eq!(r.currency(), "USD");
     }
 
@@ -436,7 +436,7 @@ mod tests {
     fn test_parse_statement_record_rejects_bad_input() {
         assert!(
             parse_statement_record(&VALID.replace("-11.50", "1.00000000000000000000000000001"))
-                .is_err()
+                .is_ok()
         );
         for (from, to, expect) in [
             ("0.1-draft", "9", "unsupported version"),
@@ -516,7 +516,7 @@ mod tests {
         let e = r.to_evidence();
         assert_eq!(e.balances.len(), 2);
         assert_eq!(e.balances[1].commodity, "AAPL");
-        assert_eq!(e.balances[1].opening, Decimal::from(10));
+        assert_eq!(e.balances[1].opening, Number::from(10));
         assert_eq!(e.lines[1].commodity, "AAPL");
         assert_eq!(e.source, None);
     }

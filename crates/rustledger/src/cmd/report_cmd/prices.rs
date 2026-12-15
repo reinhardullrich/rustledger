@@ -9,6 +9,7 @@ use std::io::Write;
 pub(super) fn report_prices<W: Write>(
     directives: &[Directive],
     commodity_filter: Option<&str>,
+    ctx: &rustledger_core::DisplayContext,
     format: &OutputFormat,
     writer: &mut W,
 ) -> Result<()> {
@@ -37,7 +38,10 @@ pub(super) fn report_prices<W: Write>(
                 writeln!(
                     writer,
                     "{},{},{},{}",
-                    price.currency, price.date, price.amount.number, price.amount.currency
+                    price.currency,
+                    price.date,
+                    format.amount(ctx, &price.amount.number, &price.amount.currency),
+                    price.amount.currency
                 )?;
             }
         }
@@ -72,7 +76,9 @@ pub(super) fn report_prices<W: Write>(
                     writeln!(
                         writer,
                         "  {}  {} {}",
-                        price.date, price.amount.number, price.amount.currency
+                        price.date,
+                        format.amount(ctx, &price.amount.number, &price.amount.currency),
+                        price.amount.currency
                     )?;
                 }
             }

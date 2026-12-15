@@ -74,7 +74,6 @@ fn cell(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
-        Value::Integer(i) => i.to_string(),
         Value::Date(d) => d.to_string(),
         Value::Amount(a) => a.to_string(),
         Value::Position(p) => p.to_string(),
@@ -366,4 +365,62 @@ fn a_filtered_balances_replays_the_window_as_booking_recorded_it() {
             &["Assets:Cash", "-2410.00 USD"],
         ])
     );
+}
+
+#[test]
+fn explicit_merge_has_one_realized_inventory_across_queries() {
+    let balances = rows(MERGE, "BALANCES WHERE account = 'Assets:Broker'");
+    assert_eq!(
+        rows(
+            MERGE,
+            "SELECT account, sum(position) WHERE account = 'Assets:Broker' GROUP BY account"
+        ),
+        balances
+    );
+    let running = rows(
+        MERGE,
+        "SELECT account, balance WHERE account = 'Assets:Broker'",
+    );
+    assert_eq!(running.last(), balances.first());
+    let extended = format!(
+        "{MERGE}\n2020-01-05 * \"new\"\n  Assets:Broker  1 AAPL {{151.00 USD}}\n  Assets:Cash\n"
+    );
+    assert_eq!(
+        rows(
+            &extended,
+            "BALANCES WHERE account = 'Assets:Broker' AND date < 2020-01-05"
+        ),
+        balances
+    );
+}
+
+#[test]
+fn consolidated_positions_replay_each_broker_separately() {
+    let source = format!(
+        r#"{MERGE}
+2020-01-04 open Assets:Other AAPL "FIFO"
+2020-01-04 * "other broker"
+  Assets:Other 1 AAPL {{90.00 USD}}
+  Assets:Cash
+"#
+    );
+    let balances = rows(&source, "SELECT balance WHERE currency = 'AAPL'");
+    let result = rows(&source, "SELECT sum(position) WHERE currency = 'AAPL'");
+    assert_eq!(result, &balances[balances.len() - 1..]);
+    assert_eq!(
+        rows(
+            &source,
+            "SELECT sum(position) FROM postings WHERE currency = 'AAPL'"
+        ),
+        result
+    );
+    assert_eq!(
+        rows(
+            &source,
+            "SELECT balance FROM postings WHERE currency = 'AAPL'"
+        ),
+        balances
+    );
+    assert!(result[0][0].contains("16 AAPL"));
+    assert!(result[0][0].contains("1 AAPL"));
 }

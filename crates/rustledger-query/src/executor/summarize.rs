@@ -115,33 +115,9 @@ impl SummaryAccounts {
     }
 }
 
-/// A position's cost amount (beancount's `convert.get_cost`), through the
-/// canonical [`summary::cost_amount`] the date window's clamp shares.
-fn cost_amount(position: &Position) -> Result<Amount, QueryError> {
-    summary::cost_amount(position).map_err(|_| {
-        QueryError::Evaluation(format!(
-            "OPEN ON: the cost of {} overflows",
-            position.units.currency
-        ))
-    })
-}
-
 /// Add `amount` to a cost-less inventory, as a position held without cost.
-fn add_amount(inventory: &mut Inventory, amount: Amount) -> Result<(), QueryError> {
-    inventory
-        .add(Position::simple(amount))
-        .map_err(|e| QueryError::Evaluation(format!("OPEN ON: {e}")))
-}
-
-/// `balance`'s positions, each rounded at most once (see [`OrderedBalance`]).
-///
-/// # Errors
-///
-/// A balance no `Decimal` can hold.
-fn balance_positions(balance: &OrderedBalance) -> Result<Vec<Position>, QueryError> {
-    balance
-        .positions()
-        .map_err(|e| QueryError::Evaluation(format!("the balance of {} overflows", e.currency)))
+fn add_amount(inventory: &mut Inventory, amount: Amount) {
+    inventory.add(Position::simple(amount));
 }
 
 impl Executor<'_> {
@@ -151,8 +127,7 @@ impl Executor<'_> {
     ///
     /// # Errors
     ///
-    /// When a transaction before `open` cannot be realized, or a balance's
-    /// cost leaves the `Decimal` range.
+    /// When a transaction before `open` cannot be realized.
     pub(super) fn open_summaries(
         &self,
         open: NaiveDate,
@@ -205,7 +180,7 @@ impl Executor<'_> {
 
         // 1. Conversions: the balance at cost, booked negated to the
         //    conversions account when it is not zero.
-        let residual = balance_positions(&all.at_cost())?;
+        let residual = all.at_cost().positions();
         if !residual.is_empty() {
             let conversions = balances
                 .entry(self.summary_accounts.previous_conversions.clone())
@@ -214,7 +189,7 @@ impl Executor<'_> {
                 add_amount(
                     conversions,
                     Amount::new(-position.units.number, position.units.currency),
-                )?;
+                );
             }
         }
 
@@ -225,13 +200,13 @@ impl Executor<'_> {
         for balance in income_statement.values() {
             earnings.add_at_cost(balance);
         }
-        let earnings = balance_positions(&earnings)?;
+        let earnings = earnings.positions();
         if !earnings.is_empty() {
             let target = balances
                 .entry(self.summary_accounts.previous_earnings.clone())
                 .or_default();
             for position in earnings {
-                add_amount(target, position.units)?;
+                add_amount(target, position.units);
             }
         }
 
@@ -248,10 +223,7 @@ impl Executor<'_> {
                 account,
                 &positions,
                 &self.summary_accounts.previous_balances,
-            )
-            .map_err(|e| {
-                QueryError::Evaluation(format!("OPEN ON: the cost of {} overflows", e.currency))
-            })?;
+            );
             if postings.is_empty() {
                 continue;
             }
@@ -356,15 +328,11 @@ impl Executor<'_> {
     /// canonical [`summary::conversions_transaction`], which the date
     /// window's clamp shares; `None` when the balance at cost is already
     /// zero.
-    ///
-    /// # Errors
-    ///
-    /// A balance that leaves the `Decimal` range.
     pub(super) fn close_conversions(
         &self,
         stream: &[(Option<usize>, EntryRef<'_>)],
         date: NaiveDate,
-    ) -> Result<Option<Arc<Transaction>>, QueryError> {
+    ) -> Option<Arc<Transaction>> {
         let transactions: Vec<_> = stream
             .iter()
             .filter_map(|(_, entry)| entry.transaction())
@@ -376,8 +344,7 @@ impl Executor<'_> {
             &self.summary_accounts.current_conversions,
             &self.summary_accounts.conversion_currency,
         )
-        .map(|txn| txn.map(Arc::new))
-        .map_err(|e| QueryError::Evaluation(format!("the balance of {} overflows", e.currency)))
+        .map(Arc::new)
     }
 
     /// `CLEAR`'s transfers: one transaction per income-statement account
@@ -420,12 +387,15 @@ impl Executor<'_> {
                 }
                 let mut moved = Posting::new(
                     account.as_str(),
-                    Amount::new(-position.units.number, position.units.currency.clone()),
+                    Amount::new(
+                        -position.units.number.clone(),
+                        position.units.currency.clone(),
+                    ),
                 );
                 if let Some(spec) = summary::lot_cost_spec(position) {
                     moved = moved.with_cost(spec);
                 }
-                let cost = cost_amount(position)?;
+                let cost = summary::cost_amount(position);
                 txn = txn
                     .with_synthesized_posting(moved)
                     .with_synthesized_posting(Posting::new(

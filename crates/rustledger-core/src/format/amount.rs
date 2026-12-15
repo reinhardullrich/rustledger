@@ -8,7 +8,7 @@ use crate::{Amount, CostSpec, PriceAnnotation};
 pub fn format_amount_with(amount: &Amount, config: &super::FormatConfig) -> String {
     format!(
         "{} {}",
-        super::render_number(amount.number, amount.currency.as_str(), config),
+        super::render_number(amount.number.clone(), amount.currency.as_str(), config),
         amount.currency
     )
 }
@@ -54,7 +54,7 @@ pub fn format_cost_spec(spec: &CostSpec, config: &super::FormatConfig) -> String
         } else {
             ""
         };
-        match spec.number {
+        match spec.number.clone() {
             Some(crate::CostNumber::PerUnit { value: num }) => {
                 parts.push(format!("{} {curr}{blank}", render(num)));
             }
@@ -114,7 +114,7 @@ pub fn format_price_annotation(price: &PriceAnnotation, config: &super::FormatCo
 mod tests {
     use super::*;
     use crate::{BookedCost, CostNumber, CostSpec};
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     #[test]
     fn cost_spec_per_unit_renders_single_braces() {

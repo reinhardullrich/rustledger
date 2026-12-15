@@ -752,7 +752,12 @@ mod tests {
         // position and its last value, as a run of inserts does.
         for n in [3, INDEX_THRESHOLD, INDEX_THRESHOLD + 1, 200] {
             let pairs: Vec<(String, MetaValue)> = (0..n)
-                .map(|i| (format!("k{}", i % (n / 3 + 1)), MetaValue::Int(i as i64)))
+                .map(|i| {
+                    (
+                        format!("k{}", i % (n / 3 + 1)),
+                        MetaValue::Number((i as i64).into()),
+                    )
+                })
                 .collect();
             let want = inserted(&pairs);
             let collected: Metadata = pairs.iter().cloned().collect();
@@ -811,7 +816,7 @@ mod tests {
         // the 10 * N comparison bound at this size (N^2/2 = 500,000).
         const N: usize = if cfg!(miri) { 1_000 } else { 50_000 };
         let pairs: Vec<(String, MetaValue)> = (0..N)
-            .map(|i| (format!("key-{i}"), MetaValue::Int(i as i64)))
+            .map(|i| (format!("key-{i}"), MetaValue::Number((i as i64).into())))
             .collect();
         let mut built = Metadata::new();
         let n = comparisons_during(|| {
@@ -848,7 +853,12 @@ mod tests {
         // position AND its first value (#2893), and it stays near-linear.
         for n in [3, INDEX_THRESHOLD, INDEX_THRESHOLD + 1, 200] {
             let pairs: Vec<(String, MetaValue)> = (0..n)
-                .map(|i| (format!("k{}", i % (n / 3 + 1)), MetaValue::Int(i as i64)))
+                .map(|i| {
+                    (
+                        format!("k{}", i % (n / 3 + 1)),
+                        MetaValue::Number((i as i64).into()),
+                    )
+                })
                 .collect();
             let mut want: Vec<(String, MetaValue)> = Vec::new();
             for (k, v) in &pairs {
@@ -867,7 +877,7 @@ mod tests {
             for i in 0..N {
                 b.push(
                     format!("key-{}", i % (N / 2)).as_str(),
-                    MetaValue::Int(i as i64),
+                    MetaValue::Number((i as i64).into()),
                 );
             }
             assert_eq!(b.build_keeping_first().len(), N / 2);

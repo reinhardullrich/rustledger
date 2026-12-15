@@ -43,7 +43,7 @@ pub use window::DateWindow;
 use crate::cmd::completions::ShellType;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{AmountNumberFormat, DisplayContext, NaiveDate, UnitsNumberFormat};
 use rustledger_loader::LoadOptions;
 use std::cell::RefCell;
@@ -115,6 +115,15 @@ impl From<&OutputFormat> for rustledger_core::OutputSurface {
 }
 
 impl OutputFormat {
+    /// Round only the final presentation copy. JSON consumers receive
+    /// the exact value, including any recurring fraction.
+    fn amount(&self, ctx: &DisplayContext, number: &Number, currency: &str) -> String {
+        match self {
+            Self::Json => number.to_string(),
+            Self::Csv | Self::Text => ctx.format_amount_number(number.clone(), currency),
+        }
+    }
+
     /// Parse from a string (for config file values).
     #[must_use]
     pub fn from_str_config(s: &str) -> Option<Self> {
@@ -593,7 +602,7 @@ impl<'c, 'k> NumberFormats<'c, 'k> {
     }
 
     /// Append `number` in `currency`, as `ctx.format_amount_number` shows it.
-    pub(crate) fn push(&mut self, number: Decimal, currency: &'k str, out: &mut String) {
+    pub(crate) fn push(&mut self, number: Number, currency: &'k str, out: &mut String) {
         self.get(currency).push_to(number, out);
     }
 
@@ -607,12 +616,25 @@ impl<'c, 'k> NumberFormats<'c, 'k> {
             .or_insert_with(|| ctx.units_number_format(currency))
     }
 
+    /// Preserve a nonzero inventory result when the default query
+    /// precision would turn it into zero. Respect explicit precision.
+    pub(crate) fn inventory_format(
+        &mut self,
+        number: Number,
+        currency: &'k str,
+    ) -> AmountNumberFormat {
+        let base = self.get(currency);
+        if !number.is_zero() && base.quantize(number.clone()).is_zero() {
+            self.get_units(currency).format_for(number)
+        } else {
+            base
+        }
+    }
+
     /// Append a held quantity `number` of `currency`, as
     /// `ctx.format_units_number` shows it: the places it has are kept, where
-    /// [`Self::push`] rounds them to the display precision (#3359). For the
-    /// units of rledger's own reports, never for BQL's, which stays at
-    /// bean-query's display precision.
-    pub(crate) fn push_units(&mut self, number: Decimal, currency: &'k str, out: &mut String) {
+    /// [`Self::push`] rounds them to the display precision (#3359).
+    pub(crate) fn push_units(&mut self, number: Number, currency: &'k str, out: &mut String) {
         self.get_units(currency).push_to(number, out);
     }
 
@@ -620,12 +642,12 @@ impl<'c, 'k> NumberFormats<'c, 'k> {
     /// [`push_number_right`]).
     pub(super) fn push_units_right(
         &mut self,
-        number: Decimal,
+        number: Number,
         currency: &'k str,
         width: usize,
         out: &mut String,
     ) {
-        let format = self.get_units(currency).format_for(number);
+        let format = self.get_units(currency).format_for(number.clone());
         push_number_right(format, number, width, out);
     }
 }
@@ -637,7 +659,7 @@ impl<'c, 'k> NumberFormats<'c, 'k> {
 /// inserted in front of it.
 pub(super) fn push_number_right(
     format: AmountNumberFormat,
-    number: Decimal,
+    number: Number,
     width: usize,
     out: &mut String,
 ) {
@@ -774,7 +796,7 @@ struct LoadedReport {
     /// Per-currency display precision inferred by the loader (plus
     /// `display_precision` overrides and `render_commas`). Balance-style
     /// reports render numbers through this — the same context BQL output
-    /// uses — instead of raw `Decimal` `Display`, whose precision is an
+    /// uses — instead of raw `Number` `Display`, whose precision is an
     /// artifact of booking arithmetic rather than ledger convention (U4).
     display_context: rustledger_core::DisplayContext,
     /// The ledger's effective booking method (`Ledger::booking_method`), the
@@ -827,7 +849,7 @@ fn load(
         // (`FastPath::BalancesReuse`): off, every report replays.
         retain_balances: matches!(
             report,
-            Report::Balances { window, .. } | Report::Balsheet { window } | Report::Income { window }
+            Report::Balances { window, .. } | Report::Balsheet { window } | Report::Income { window } | Report::Holdings { window, .. }
                 if !window.is_set()
         ) && rustledger_core::fast_paths::on(
             rustledger_core::fast_paths::FastPath::BalancesReuse,
@@ -1119,7 +1141,7 @@ fn render<W: io::Write>(
         Report::Holdings { account, window } => {
             let clamped = windowed(window, warnings)?;
             holdings::report_holdings(
-                clamped.as_deref().unwrap_or(balance_input),
+                &*report_balances_of(loaded, clamped.as_deref(), balance_input)?,
                 &loaded.account_types,
                 account.as_deref(),
                 &display_context,
@@ -1155,7 +1177,13 @@ fn render<W: io::Write>(
             stats::report_stats(directives, file, writer)?;
         }
         Report::Prices { commodity } => {
-            prices::report_prices(directives, commodity.as_deref(), format, writer)?;
+            prices::report_prices(
+                directives,
+                commodity.as_deref(),
+                &display_context,
+                format,
+                writer,
+            )?;
         }
         Report::Returns {
             investments,
@@ -1328,10 +1356,7 @@ fn resolve_window(
 ///
 /// # Errors
 ///
-/// When replaying a transaction fails, or a running balance leaves
-/// `rust_decimal`'s range (#1863). Reports print these inventories as exact
-/// totals, so an unrepresentable one must abort the report rather than
-/// render a clamped figure.
+/// A failed booking replay aborts the report.
 pub(super) fn account_balances(
     directives: &[rustledger_core::Directive],
     booking_method: rustledger_core::BookingMethod,
@@ -1374,7 +1399,7 @@ fn report_balances_of<'a>(
         (None, Some(booked)) => {
             if rustledger_core::fast_paths::checking() {
                 let replayed = account_balances(balance_input, loaded.booking_method)?;
-                // `Debug`, not `==`: `Decimal`'s equality ignores scale, and
+                // `Debug`, not `==`: `Number`'s equality ignores scale, and
                 // the scale is what the report prints.
                 rustledger_core::verify_assert_eq!(
                     rustledger_core::fast_paths::FastPath::BalancesReuse,
@@ -1482,8 +1507,8 @@ mod tests {
     #[test]
     fn test_number_formats_push_units_right_matches_format_units_number() {
         use super::NumberFormats;
-        use rust_decimal_macros::dec;
         use rustledger_core::DisplayContext;
+        use rustledger_core::dec;
 
         let mut ctx = DisplayContext::new();
         ctx.update(dec!(1.00), "USD");
@@ -1505,15 +1530,15 @@ mod tests {
             dec!(25.50),
         ];
         for currency in ["USD", "EUR", "USD", "GBP", "JPY", "EUR", "GBP"] {
-            for number in numbers {
+            for number in numbers.clone() {
                 for width in [0, 4, 12, 15, 40] {
                     let mut out = String::from("> ");
-                    formats.push_units_right(number, currency, width, &mut out);
-                    let want = ctx.format_units_number(number, currency);
+                    formats.push_units_right(number.clone(), currency, width, &mut out);
+                    let want = ctx.format_units_number(number.clone(), currency);
                     assert_eq!(out, format!("> {want:>width$}"), "{number} {currency}");
                 }
                 let mut out = String::new();
-                formats.push(number, currency, &mut out);
+                formats.push(number.clone(), currency, &mut out);
                 assert_eq!(out, ctx.format_amount_number(number, currency));
             }
         }

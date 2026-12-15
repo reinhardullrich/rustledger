@@ -6,8 +6,8 @@
 //! Run with: cargo test -p rustledger-core --test `synthetic_generation`
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use rustledger_core::{
     Amount, Balance, Close, Commodity, Custom, Directive, Document, Event, FormatConfig, MetaValue,
     Note, Open, Pad, Posting, Price, Query, Transaction, format_directives,
@@ -24,13 +24,13 @@ fn arb_date() -> impl Strategy<Value = NaiveDate> {
 }
 
 /// Generate reasonable decimal values
-fn arb_decimal() -> impl Strategy<Value = Decimal> {
-    (-1_000_000i64..1_000_000i64).prop_map(|n| Decimal::new(n, 2))
+fn arb_decimal() -> impl Strategy<Value = Number> {
+    (-1_000_000i64..1_000_000i64).prop_map(|n| Number::new(n, 2))
 }
 
 /// Generate positive decimal values
-fn arb_positive_decimal() -> impl Strategy<Value = Decimal> {
-    (1i64..1_000_000i64).prop_map(|n| Decimal::new(n, 2))
+fn arb_positive_decimal() -> impl Strategy<Value = Number> {
+    (1i64..1_000_000i64).prop_map(|n| Number::new(n, 2))
 }
 
 /// Generate currency codes
@@ -522,11 +522,11 @@ mod tests {
                 Transaction::new(date, "Test transaction")
                     .with_synthesized_posting(Posting::new(
                         "Expenses:Food",
-                        Amount::new(Decimal::new(5000, 2), "USD"),
+                        Amount::new(Number::new(5000, 2), "USD"),
                     ))
                     .with_synthesized_posting(Posting::new(
                         "Assets:Bank",
-                        Amount::new(Decimal::new(-5000, 2), "USD"),
+                        Amount::new(Number::new(-5000, 2), "USD"),
                     )),
             ),
         ];
@@ -561,14 +561,14 @@ mod tests {
             Directive::Balance(Balance::new(
                 date,
                 "Assets:Bank",
-                Amount::new(Decimal::ZERO, "USD"),
+                Amount::new(Number::ZERO, "USD"),
             )),
             Directive::Pad(Pad::new(date, "Assets:Bank", "Equity:Opening-Balances")),
             Directive::Transaction(
                 Transaction::new(date, "Test")
                     .with_synthesized_posting(Posting::new(
                         "Assets:Bank",
-                        Amount::new(Decimal::new(100, 0), "USD"),
+                        Amount::new(Number::new(100, 0), "USD"),
                     ))
                     .with_synthesized_posting(Posting::auto("Expenses:Food")),
             ),
@@ -579,7 +579,7 @@ mod tests {
             Directive::Price(Price::new(
                 date,
                 "AAPL",
-                Amount::new(Decimal::new(15000, 2), "USD"),
+                Amount::new(Number::new(15000, 2), "USD"),
             )),
             Directive::Custom(
                 Custom::new(date, "budget").with_value(MetaValue::String("Food".to_string())),
@@ -625,7 +625,7 @@ mod tests {
                     .with_payee("Employer Inc")
                     .with_synthesized_posting(Posting::new(
                         "Assets:Bank:Checking",
-                        Amount::new(Decimal::new(100_000, 2), "USD"),
+                        Amount::new(Number::new(100_000, 2), "USD"),
                     ))
                     .with_synthesized_posting(Posting::auto("Income:Salary")),
             ),
@@ -637,7 +637,7 @@ mod tests {
                 .with_flag('*')
                 .with_synthesized_posting(Posting::new(
                     "Expenses:Food",
-                    Amount::new(Decimal::new(5000, 2), "USD"),
+                    Amount::new(Number::new(5000, 2), "USD"),
                 ))
                 .with_synthesized_posting(Posting::auto("Assets:Bank:Checking")),
             ),

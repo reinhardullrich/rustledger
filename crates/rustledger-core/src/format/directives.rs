@@ -43,7 +43,7 @@ pub(super) fn metadata_lines(
 /// the bare number and treats the currency as part of the suffix).
 fn amount_split(amount: &Amount, config: &FormatConfig) -> (String, String) {
     (
-        super::render_number(amount.number, amount.currency.as_str(), config),
+        super::render_number(amount.number.clone(), amount.currency.as_str(), config),
         amount.currency.to_string(),
     )
 }

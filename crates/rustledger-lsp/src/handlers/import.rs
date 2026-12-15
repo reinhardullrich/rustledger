@@ -247,10 +247,7 @@ pub fn import_code_lens(
 /// Extract f64 from MetaValue.
 fn meta_to_f64(v: &MetaValue) -> Option<f64> {
     match v {
-        MetaValue::Number(d) => {
-            use rust_decimal::prelude::ToPrimitive;
-            d.to_f64()
-        }
+        MetaValue::Number(d) => d.to_f64(),
         _ => None,
     }
 }
@@ -266,7 +263,7 @@ fn meta_to_str(v: &MetaValue) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal::Decimal;
+    use rustledger_core::Number;
     use rustledger_core::{Metadata, Posting, Transaction, naive_date};
     use rustledger_parser::Span;
     use std::str::FromStr;
@@ -276,7 +273,7 @@ mod tests {
         let mut meta = Metadata::default();
         meta.insert(
             META_CONFIDENCE.to_string(),
-            MetaValue::Number(Decimal::from_str(&confidence.to_string()).unwrap()),
+            MetaValue::Number(Number::from_str(&confidence.to_string()).unwrap()),
         );
         meta.insert(
             META_METHOD.to_string(),
@@ -293,11 +290,11 @@ mod tests {
             postings: vec![
                 rustledger_core::Spanned::synthesized(Posting::new(
                     "Assets:Bank",
-                    rustledger_core::Amount::new(Decimal::from_str("-50").unwrap(), "USD"),
+                    rustledger_core::Amount::new(Number::from_str("-50").unwrap(), "USD"),
                 )),
                 rustledger_core::Spanned::synthesized(Posting::new(
                     account,
-                    rustledger_core::Amount::new(Decimal::from_str("50").unwrap(), "USD"),
+                    rustledger_core::Amount::new(Number::from_str("50").unwrap(), "USD"),
                 )),
             ],
         };
@@ -407,7 +404,7 @@ mod tests {
         let mut meta = Metadata::default();
         meta.insert(
             META_CONFIDENCE.to_string(),
-            MetaValue::Number(Decimal::from_str(&confidence.to_string()).unwrap()),
+            MetaValue::Number(Number::from_str(&confidence.to_string()).unwrap()),
         );
         meta.insert(
             META_METHOD.to_string(),
@@ -424,11 +421,11 @@ mod tests {
             postings: vec![
                 rustledger_core::Spanned::synthesized(Posting::new(
                     "Assets:Bank",
-                    rustledger_core::Amount::new(Decimal::from_str("-50").unwrap(), "USD"),
+                    rustledger_core::Amount::new(Number::from_str("-50").unwrap(), "USD"),
                 )),
                 rustledger_core::Spanned::synthesized(Posting::new(
                     account,
-                    rustledger_core::Amount::new(Decimal::from_str("50").unwrap(), "USD"),
+                    rustledger_core::Amount::new(Number::from_str("50").unwrap(), "USD"),
                 )),
             ],
         };

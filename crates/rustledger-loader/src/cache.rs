@@ -30,13 +30,11 @@
 
 use crate::Options;
 use blake3::Hasher;
-use rust_decimal::Decimal;
 use rustledger_core::{Directive, DisplayContext};
 use rustledger_parser::Spanned;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 /// Cached plugin information.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -87,11 +85,6 @@ pub struct CachedOptions {
     pub account_current_conversions: Option<String>,
     pub account_unrealized_gains: Option<String>,
     pub conversion_currency: Option<String>,
-    /// Stored as (currency, `tolerance_string`) pairs since Decimal needs special handling
-    pub inferred_tolerance_default: Vec<(String, String)>,
-    pub inferred_tolerance_multiplier: String,
-    pub infer_tolerance_from_cost: bool,
-    pub use_precise_interpolation: bool,
     pub booking_method: String,
     /// The experimental `use_total_cost_lot_matching` (beancount#1055): it
     /// changes how a total-only reduction books, so a hit that dropped it
@@ -201,14 +194,6 @@ impl From<&Options> for CachedOptions {
             account_current_conversions: opts.account_current_conversions.clone(),
             account_unrealized_gains: opts.account_unrealized_gains.clone(),
             conversion_currency: opts.conversion_currency.clone(),
-            inferred_tolerance_default: opts
-                .inferred_tolerance_default
-                .iter()
-                .map(|(k, v)| (k.clone(), v.to_string()))
-                .collect(),
-            inferred_tolerance_multiplier: opts.inferred_tolerance_multiplier.to_string(),
-            infer_tolerance_from_cost: opts.infer_tolerance_from_cost,
-            use_precise_interpolation: opts.use_precise_interpolation,
             booking_method: opts.booking_method.clone(),
             use_total_cost_lot_matching: opts.use_total_cost_lot_matching,
             render_commas: opts.render_commas,
@@ -268,16 +253,6 @@ impl From<CachedOptions> for Options {
         opts.account_current_conversions = cached.account_current_conversions;
         opts.account_unrealized_gains = cached.account_unrealized_gains;
         opts.conversion_currency = cached.conversion_currency;
-        opts.inferred_tolerance_default = cached
-            .inferred_tolerance_default
-            .into_iter()
-            .filter_map(|(k, v)| Decimal::from_str(&v).ok().map(|d| (k, d)))
-            .collect();
-        opts.inferred_tolerance_multiplier =
-            Decimal::from_str(&cached.inferred_tolerance_multiplier)
-                .unwrap_or_else(|_| Decimal::new(5, 1));
-        opts.infer_tolerance_from_cost = cached.infer_tolerance_from_cost;
-        opts.use_precise_interpolation = cached.use_precise_interpolation;
         opts.booking_method = cached.booking_method;
         opts.use_total_cost_lot_matching = cached.use_total_cost_lot_matching;
         opts.render_commas = cached.render_commas;
@@ -472,8 +447,8 @@ const CACHE_MAGIC: &[u8; 8] = b"RLEDGER\0";
 
 /// Cache version - increment when format changes.
 ///
-/// v1: Initial release with string-based Decimal/NaiveDate
-/// v2: Binary Decimal (16 bytes) and `NaiveDate` (i32 days)
+/// v1: Initial release with string-based Number/NaiveDate
+/// v2: Binary Number (16 bytes) and `NaiveDate` (i32 days)
 /// v3: Fixed account type defaults in `CachedOptions`
 /// v4: Hash algorithm switched from SHA-256 to BLAKE3 — same 32-byte
 ///     output so the header layout is unchanged, but old hashes won't
@@ -498,7 +473,7 @@ const CACHE_MAGIC: &[u8; 8] = b"RLEDGER\0";
 ///     `{ kind: PriceKind, amount: Option<IncompleteAmount> }`
 ///     (#1167). Old cache bytes for the enum's discriminant would
 ///     deserialize as nonsense in the new struct layout.
-/// v8: `CostSpec.{number_per,number_total}: Option<Decimal>` collapsed
+/// v8: `CostSpec.{number_per,number_total}: Option<Number>` collapsed
 ///     into `CostSpec.number: Option<CostNumber>` where `CostNumber` is
 ///     a 3-variant enum (`PerUnit`, `Total`, `PerUnitFromTotal`)
 ///     (#1164). The archived layout is structurally different
@@ -506,11 +481,11 @@ const CACHE_MAGIC: &[u8; 8] = b"RLEDGER\0";
 ///     payload>`); reading v7 bytes into the v8 layout would produce
 ///     garbage cost numbers. Bumping forces regeneration.
 ///     Subsequent #1164 follow-up commits converted `CostNumber`'s
-///     variants from tuple form (`PerUnit(Decimal)`) to struct form
-///     (`PerUnit { value: Decimal }`) so serde could apply
+///     variants from tuple form (`PerUnit(Number)`) to struct form
+///     (`PerUnit { value: Number }`) so serde could apply
 ///     `tag = "kind"` for cross-boundary wire unification. The rkyv-
 ///     archived layout for a single-field struct variant is byte-
-///     identical to the tuple variant (both pack `Archived<Decimal>`
+///     identical to the tuple variant (both pack `Archived<Number>`
 ///     positionally) — verified against rkyv 0.8.16 — so this change
 ///     does NOT require a separate version bump. If a future rkyv
 ///     version changes that encoding, OR if `CostNumber` gains
@@ -1042,13 +1017,20 @@ const CACHE_MAGIC: &[u8; 8] = b"RLEDGER\0";
 ///     unchanged. `rustledger-wasm` bumps its own version too.
 ///
 /// v96 rejects rounded nonzero input literals. The layout is unchanged.
+/// v97 rejects arithmetic expressions that lose digits. Same layout.
 ///
 /// Public so `rustledger-wasm` can pin its own cache version against this one.
 /// Both caches archive the same `Vec<Directive>`, so a parser change that
 /// alters PARSER OUTPUT has to bump both — and on #1942 only this one was
 /// bumped, which review caught rather than any test. See
 /// `loader_cache_version_is_pinned` in `rustledger-wasm/src/cache.rs`.
-pub const CACHE_VERSION: u32 = 96;
+/// Version 98 stores exact numbers as text, including fractions.
+/// Version 99 invalidates ledgers checked with a nonzero tolerance.
+/// v100 stores all numeric metadata as Number.
+/// v101: Removed obsolete tolerance and interpolation options.
+/// v102: Balance archives its amount behind a pointer.
+/// v103 preserves written fractional places across numeric compaction.
+pub const CACHE_VERSION: u32 = 103;
 
 /// Cache header stored at the start of cache files.
 #[derive(Debug, Clone)]
@@ -1744,7 +1726,7 @@ pub fn invalidate_cache_in(main_file: &Path, env: &CacheEnv) {
 mod tests {
     use super::*;
     use crate::dedup::reintern_directives;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{Amount, IncompleteAmount, Posting, Transaction};
     use rustledger_parser::Span;
 
@@ -1924,7 +1906,7 @@ mod tests {
                     .with_payee("SAME-PAYEE")
                     .with_synthesized_posting(Posting::new(
                         "Expenses:Food",
-                        Amount::new(rust_decimal::Decimal::from(i), "USD"),
+                        Amount::new(rustledger_core::Number::from(i), "USD"),
                     ))
                     .with_synthesized_posting(Posting::auto("Assets:Checking"));
                 Spanned::new(Directive::Transaction(txn), Span::new(i, i + 1))
@@ -2259,7 +2241,7 @@ mod tests {
     /// (`cost_number_archived_bytes_snapshot`) only catches drift
     /// where variants collide with each other. It would NOT catch a
     /// uniform encoding shift (e.g. a future rkyv minor bump that
-    /// changes how `Archived<Decimal>` packs, or an accidental
+    /// changes how `Archived<Number>` packs, or an accidental
     /// attribute change). When that happens every variant moves
     /// together so distinctness still holds, but user caches on disk
     /// silently fail to deserialize as garbage in the new layout.
@@ -2286,8 +2268,8 @@ mod tests {
     /// just a test-portability footnote.
     #[cfg(target_endian = "little")]
     #[test]
-    fn cost_number_archived_bytes_match_v8_fixtures() {
-        use rust_decimal_macros::dec;
+    fn cost_number_archived_bytes_match_v98_fixtures() {
+        use rustledger_core::dec;
         use rustledger_core::{BookedCost, CostNumber};
 
         // Tripwire: regenerating the byte fixtures below without
@@ -2421,8 +2403,10 @@ mod tests {
         // posting fields; a `CostNumber` holds none, so the arrays still hold.
         // v94 interns `Open::booking`; a `CostNumber` holds none, so the
         // arrays still hold.
-        // v96 changes parser output only.
-        const FIXTURE_VERSION: u32 = 96;
+        // v96 and v97 change parser output only.
+        // v102 changes only Balance. These encodings are unchanged.
+        // v103 preserves the input scale. The wire encoding is unchanged.
+        const FIXTURE_VERSION: u32 = 103;
         assert_eq!(
             CACHE_VERSION, FIXTURE_VERSION,
             "CACHE_VERSION advanced past the fixture version; regenerate \
@@ -2436,8 +2420,7 @@ mod tests {
                 "PerUnit { value: 150 }",
                 CostNumber::PerUnit { value: dec!(150) },
                 &[
-                    0, 0, 0, 0, 0, 150, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 49, 53, 48, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
                 ],
             ),
             (
@@ -2447,24 +2430,23 @@ mod tests {
                     total: dec!(10),
                 },
                 &[
-                    3, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0,
+                    3, 0, 0, 0, 53, 255, 255, 255, 255, 255, 255, 255, 49, 48, 255, 255, 255, 255,
+                    255, 255,
                 ],
             ),
             (
                 "Total { value: 1500 }",
                 CostNumber::Total { value: dec!(1500) },
                 &[
-                    1, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0,
+                    1, 0, 0, 0, 49, 53, 48, 48, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
                 ],
             ),
             (
                 "PerUnitFromTotal { per_unit: 150, total: 300 }",
                 CostNumber::PerUnitFromTotal(BookedCost::new(dec!(150), dec!(300), dec!(2))),
                 &[
-                    2, 0, 0, 0, 0, 150, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 44, 1, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0,
+                    2, 0, 0, 0, 49, 53, 48, 255, 255, 255, 255, 255, 51, 48, 48, 255, 255, 255,
+                    255, 255,
                 ],
             ),
         ];
@@ -2477,7 +2459,7 @@ mod tests {
         }
         assert!(
             mismatches.is_empty(),
-            "rkyv layout drifted from v8 fixtures — bump CACHE_VERSION and \
+            "rkyv layout drifted from v98 fixtures — bump CACHE_VERSION and \
              update the fixtures in this test if intentional. Actual bytes:\n{}",
             mismatches.join("\n"),
         );
@@ -2489,7 +2471,7 @@ mod tests {
     ///
     /// The `CostNumber` fixtures only catch drift in cost numbers. A `MetaValue`
     /// variant reorder, or an rkyv encoding shift in how `InternedStr` / `String`
-    /// / `Decimal` / `Amount` pack, changes the on-disk metadata bytes while
+    /// / `Number` / `Amount` pack, changes the on-disk metadata bytes while
     /// `CostNumber` stays byte-identical — and `MetaValue::Int` (v11) was
     /// previously guarded only by a code comment, not a test. This hashes the
     /// archived bytes of one of every `MetaValue` variant (declaration order,
@@ -2531,7 +2513,7 @@ mod tests {
         // the hash below is unchanged and the assertion proves it.
         // v32 keeps a note's/document's tags across a preceding blank line.
         // Tags and links are not `MetaValue`s, so the hash below is unchanged.
-        // v33 (#2191) moves balance and price amounts, which are `Decimal`s on
+        // v33 (#2191) moves balance and price amounts, which are `Number`s on
         // the directive, not `MetaValue`s; the hash below is unchanged.
         // v34 (#2194) adds a syntax error to a tagged `query` and keeps the
         // directive; no `MetaValue` is involved either way, so the hash below
@@ -2618,10 +2600,12 @@ mod tests {
         // posting fields; a `MetaValue` holds none, so the hash is unchanged.
         // v94 interns `Open::booking`; a `MetaValue` holds none, so the hash
         // is unchanged.
-        // v96 changes parser output only.
-        const FIXTURE_VERSION: u32 = 96;
+        // v96 and v97 change parser output only.
+        // v102 changes only Balance. These encodings are unchanged.
+        // v103 preserves the input scale. The wire encoding is unchanged.
+        const FIXTURE_VERSION: u32 = 103;
         const META_VALUE_LAYOUT_HASH: &str =
-            "c8bc95189f883a016c0f484a370e1807357ddedc1e3d96b510434c0112250cca";
+            "ac8a55cf23bcc6e90772798cf4c6c87ae75535e0d735bddbed54bcd5537e3077";
         assert_eq!(
             CACHE_VERSION, FIXTURE_VERSION,
             "CACHE_VERSION advanced past the MetaValue layout-hash fixture; if the \
@@ -2643,7 +2627,7 @@ mod tests {
             MetaValue::Bool(true),
             MetaValue::Amount(Amount::new(dec!(10), "USD")),
             MetaValue::None,
-            MetaValue::Int(42),
+            MetaValue::Number((42).into()),
         ];
 
         let mut hasher = Hasher::new();
@@ -2837,8 +2821,6 @@ mod tests {
     /// here too.**
     #[test]
     fn cached_options_field_parity() {
-        use rust_decimal_macros::dec;
-
         let mut opts = Options::new();
         opts.title = Some("T".into());
         opts.filename = Some("f.beancount".into());
@@ -2856,11 +2838,6 @@ mod tests {
         opts.account_current_conversions = Some("CurConv".into());
         opts.account_unrealized_gains = Some("Unreal".into());
         opts.conversion_currency = Some("NOTHING".into());
-        opts.inferred_tolerance_default =
-            std::iter::once(("USD".to_string(), dec!(0.005))).collect();
-        opts.inferred_tolerance_multiplier = dec!(1.5);
-        opts.infer_tolerance_from_cost = true;
-        opts.use_precise_interpolation = true;
         opts.booking_method = "FIFO".into();
         opts.use_total_cost_lot_matching = true;
         opts.render_commas = true;

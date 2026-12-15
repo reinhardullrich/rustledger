@@ -46,7 +46,7 @@
 
 use super::{OutputFormat, csv_escape, json_escape, sanitize_display};
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Directive, DisplayContext, MetaValue, NaiveDate, is_subaccount_or_equal};
 use rustledger_query::{scope_returns, scopes_returns};
 use rustledger_returns::{AccountRole, Scope};
@@ -57,9 +57,9 @@ use std::io::Write;
 struct GroupResult {
     label: String,
     flow_count: usize,
-    invested: Decimal,
-    distributions: Decimal,
-    current_value: Decimal,
+    invested: Number,
+    distributions: Number,
+    current_value: Number,
     /// Money-weighted return (annualized XIRR); `None` when undefined.
     mwr: Option<f64>,
     /// Time-weighted return (annualized); `None` when undefined or unpriceable.
@@ -544,19 +544,6 @@ pub(super) fn report_returns<W: Write>(
     }
 }
 
-// Grouped and single reports share the same wire representation.
-fn report_amount(
-    n: Decimal,
-    currency: &str,
-    ctx: &DisplayContext,
-    format: &OutputFormat,
-) -> String {
-    match format {
-        OutputFormat::Text => ctx.format_amount_number(n, currency),
-        OutputFormat::Json | OutputFormat::Csv => n.to_string(),
-    }
-}
-
 /// Format a rate as a 2-decimal percentage string, or `"n/a"` when undefined.
 /// A rate rounding to zero renders a clean `"0.00"` (not `"-0.00"`).
 ///
@@ -595,7 +582,7 @@ fn render_single<W: Write>(
     format: &OutputFormat,
     writer: &mut W,
 ) -> Result<()> {
-    let money = |n| report_amount(n, currency, ctx, format);
+    let money = |n| format.amount(ctx, &n, currency);
     match format {
         OutputFormat::Csv => {
             writeln!(
@@ -608,9 +595,9 @@ fn render_single<W: Write>(
                 currency,
                 end_date,
                 r.flow_count,
-                csv_escape(&money(r.invested)),
-                csv_escape(&money(r.distributions)),
-                csv_escape(&money(r.current_value)),
+                csv_escape(&money(r.invested.clone())),
+                csv_escape(&money(r.distributions.clone())),
+                csv_escape(&money(r.current_value.clone())),
                 fmt_rate(r.mwr),
                 fmt_rate(r.twr),
             )?;
@@ -622,9 +609,9 @@ fn render_single<W: Write>(
                 json_escape(currency),
                 end_date,
                 r.flow_count,
-                money(r.invested),
-                money(r.distributions),
-                money(r.current_value),
+                money(r.invested.clone()),
+                money(r.distributions.clone()),
+                money(r.current_value.clone()),
                 json_rate(r.mwr),
                 json_rate(r.twr),
             )?;
@@ -639,18 +626,23 @@ fn render_single<W: Write>(
                 "Reporting currency"
             )?;
             writeln!(writer, "{:24}{}", "Cash flows", r.flow_count)?;
-            writeln!(writer, "{:24}{} {currency}", "Invested", money(r.invested))?;
+            writeln!(
+                writer,
+                "{:24}{} {currency}",
+                "Invested",
+                money(r.invested.clone())
+            )?;
             writeln!(
                 writer,
                 "{:24}{} {currency}",
                 "Distributions",
-                money(r.distributions)
+                money(r.distributions.clone())
             )?;
             writeln!(
                 writer,
                 "{:24}{} {currency}",
                 "Current value",
-                money(r.current_value)
+                money(r.current_value.clone())
             )?;
             writeln!(writer)?;
             match r.mwr {
@@ -699,7 +691,7 @@ fn render_grouped<W: Write>(
     format: &OutputFormat,
     writer: &mut W,
 ) -> Result<()> {
-    let money = |n| report_amount(n, currency, ctx, format);
+    let money = |n| format.amount(ctx, &n, currency);
     let rows = groups.iter().chain(std::iter::once(total));
     match format {
         OutputFormat::Csv => {
@@ -716,9 +708,9 @@ fn render_grouped<W: Write>(
                         end_date,
                         currency,
                         r.flow_count,
-                        csv_escape(&money(r.invested)),
-                        csv_escape(&money(r.distributions)),
-                        csv_escape(&money(r.current_value)),
+                        csv_escape(&money(r.invested.clone())),
+                        csv_escape(&money(r.distributions.clone())),
+                        csv_escape(&money(r.current_value.clone())),
                         fmt_rate(r.mwr),
                         fmt_rate(r.twr),
                     )?,
@@ -740,9 +732,9 @@ fn render_grouped<W: Write>(
                     r#"{{"group": "{}", "cash_flows": {}, "invested": "{}", "distributions": "{}", "current_value": "{}", "money_weighted_return_pct": {}, "time_weighted_return_pct": {}, "error": null}}"#,
                     json_escape(&r.label),
                     r.flow_count,
-                    money(r.invested),
-                    money(r.distributions),
-                    money(r.current_value),
+                    money(r.invested.clone()),
+                    money(r.distributions.clone()),
+                    money(r.current_value.clone()),
                     json_rate(r.mwr),
                     json_rate(r.twr),
                 ),
@@ -784,9 +776,9 @@ fn render_grouped<W: Write>(
                         truncate(&r.label, 23),
                         fmt_rate_pct(r.mwr),
                         fmt_rate_pct(r.twr),
-                        money(r.invested),
-                        money(r.distributions),
-                        money(r.current_value),
+                        money(r.invested.clone()),
+                        money(r.distributions.clone()),
+                        money(r.current_value.clone()),
                     )?,
                     // `n/a` in every figure column; the reason is on stderr.
                     GroupRow::Unvaluable { label, .. } => writeln!(
@@ -850,7 +842,7 @@ mod tests {
     }
 
     fn money(n: i64, ccy: &str) -> Amount {
-        Amount::new(Decimal::from(n), ccy)
+        Amount::new(Number::from(n), ccy)
     }
 
     /// An undefined rate renders as `n/a`, not `n/a%`: the `%` hangs off the
@@ -877,7 +869,7 @@ mod tests {
         let cost = |n: i64| {
             CostSpec::empty()
                 .with_number(CostNumber::PerUnit {
-                    value: Decimal::from(n),
+                    value: Number::from(n),
                 })
                 .with_currency("USD")
         };
@@ -914,7 +906,7 @@ mod tests {
 
         // Independently value `account_balances`' inventories at market for the
         // same scope, then compare to `terminal_value`.
-        let mut ab_total = Decimal::ZERO;
+        let mut ab_total = Number::ZERO;
         for (account, inv) in
             super::super::account_balances(&dirs, rustledger_core::BookingMethod::Fifo)
                 .expect("fixture fits")
@@ -939,7 +931,7 @@ mod tests {
             "terminal_value drifted from account_balances realization",
         );
         // Sanity: net 10 + 5 − 4 = 11 AAPL @ 150 = 1650 USD.
-        assert_eq!(tv.amount, Decimal::from(1650));
+        assert_eq!(tv.amount, Number::from(1650));
     }
 
     /// Drift guard for the money-weighted series assembly `flows + terminal + sort`.
@@ -1013,7 +1005,7 @@ mod tests {
                         Posting::new("Assets:Broker:Stock", money(5, "AAPL")).with_cost(
                             CostSpec::empty()
                                 .with_number(CostNumber::PerUnit {
-                                    value: Decimal::from(100),
+                                    value: Number::from(100),
                                 })
                                 .with_currency("USD"),
                         ),
@@ -1034,7 +1026,7 @@ mod tests {
         let r = compute_group(&dirs, &scope, "USD", d(2020, 12, 31), "TOTAL".to_string())
             .expect("the CLI report path values net units, tolerating an over-sell");
         // Net −5 AAPL × 120 = −600; not a trap, not a refusal.
-        assert_eq!(r.current_value, Decimal::from(-600));
+        assert_eq!(r.current_value, Number::from(-600));
     }
 
     /// #1850 §4: `render_grouped` marks an unvaluable row `n/a` (never aborts) and,
@@ -1048,9 +1040,9 @@ mod tests {
             GroupRow::Ok(GroupResult {
                 label: "Tech".to_string(),
                 flow_count: 2,
-                invested: Decimal::from(1000),
-                distributions: Decimal::ZERO,
-                current_value: Decimal::from(1300),
+                invested: Number::from(1000),
+                distributions: Number::ZERO,
+                current_value: Number::from(1300),
                 mwr: Some(0.30),
                 twr: Some(0.30),
             }),

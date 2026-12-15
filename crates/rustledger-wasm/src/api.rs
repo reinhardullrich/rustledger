@@ -214,6 +214,7 @@ pub fn query(source: &str, query_str: &str) -> Result<JsValue, JsError> {
             crate::helpers::account_types_from_raw(options),
             crate::helpers::booking_method_from_raw(options),
             crate::helpers::summary_accounts_from_raw(options),
+            &load.options,
         ),
     );
     match executor.execute(&query) {
@@ -571,10 +572,7 @@ pub fn parse_multi_file(files: JsValue, entry_point: &str) -> Result<JsValue, Js
     let mut errors = load_errors_to_errors(&load_result.errors, &load_result.source_map);
 
     // Extract options from loader options
-    let options = crate::types::LedgerOptions {
-        title: load_result.options.title.clone(),
-        operating_currencies: load_result.options.operating_currency.clone(),
-    };
+    let options = crate::helpers::extract_loader_options(&load_result.options);
 
     // Run the canonical processing pipeline (sort → synth-plugins → book →
     // regular-plugins) on a clean parse, so the directive stream matches what

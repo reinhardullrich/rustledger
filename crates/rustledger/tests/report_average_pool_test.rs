@@ -114,10 +114,9 @@ fn other_accounts_keep_their_lots() {
     );
 }
 
-/// `report capgains` is unchanged: it reads the disposal booking recorded,
-/// not the presented pool.
+/// Show the booked disposal at the inferred whole-dollar precision.
 #[test]
-fn capgains_is_unchanged() {
+fn capgains_rounds_the_booked_disposal_for_csv() {
     let bin = common::rledger_binary();
     let ledger = format!("{BUYS}{SALE}");
     let csv = run(&bin, &ledger, &["capgains", "--format", "csv"]);
@@ -125,7 +124,12 @@ fn capgains_is_unchanged() {
         csv.lines().collect::<Vec<_>>(),
         [
             "sold,account,commodity,units,acquired,held_days,term,currency,proceeds,cost_basis,gain",
-            "2024-01-04,Assets:Brokerage,X,1,,,unknown,USD,300,166.6666666666666666666666667,133.3333333333333333333333333",
+            "2024-01-04,Assets:Brokerage,X,1,,,unknown,USD,300,167,133",
         ]
+    );
+    let json = run(&bin, &ledger, &["capgains", "--format", "json"]);
+    assert!(
+        json.contains("(500 / 3)") && json.contains("(400 / 3)"),
+        "{json}"
     );
 }

@@ -5,8 +5,8 @@
 //! The booking semantics are pinned in rustledger-booking's
 //! `total_cost_lot_matching_test.rs`; these check the plumbing around them.
 
-use rust_decimal_macros::dec;
 use rustledger_core::Directive;
+use rustledger_core::dec;
 use rustledger_loader::{Ledger, LoadOptions, load};
 use std::io::Write;
 
@@ -37,13 +37,10 @@ const OPENS: &str = "\
 2015-01-01 open Assets:Account1
 2015-01-01 open Assets:Other
 ";
-
-/// Upstream's dividend-reinvestment case: the sale states its basis to the
-/// cent, which no lot is booked at.
 const REINVESTED: &str = "
 2015-10-01 * \"Dividend reinvestment\"
-  Assets:Account1      1.234 HOOL {{123.45 USD}}
-  Assets:Other       -123.45 USD
+  Assets:Account1      1.25 HOOL {{125.05 USD}}
+  Assets:Other       -125.05 USD
 
 2015-10-02 * \"Sell one share\"
   Assets:Account1         -1 HOOL {{100.04 USD, 2015-10-01}}
@@ -53,25 +50,16 @@ const REINVESTED: &str = "
 const ON: &str = "option \"use_total_cost_lot_matching\" \"TRUE\"\n";
 
 #[test]
-fn test_load_total_cost_lot_matching_books_a_rounded_total_when_set() {
-    assert_eq!(
-        codes(&format!("{ON}{OPENS}{REINVESTED}")),
-        Vec::<String>::new()
-    );
-    // Off, or not set: exact matching, as before the option existed.
-    for off in ["option \"use_total_cost_lot_matching\" \"FALSE\"\n", ""] {
-        assert_eq!(
-            codes(&format!("{off}{OPENS}{REINVESTED}")),
-            ["E4001"],
-            "{off:?}"
-        );
+fn rounded_totals_are_rejected_with_or_without_the_option() {
+    let rounded = REINVESTED
+        .replace("1.25 HOOL", "1.234 HOOL")
+        .replace("125.05", "123.45");
+    for setting in [ON, "option \"use_total_cost_lot_matching\" \"FALSE\"\n", ""] {
+        assert!(codes(&format!("{setting}{OPENS}{REINVESTED}")).is_empty());
+        assert_eq!(codes(&format!("{setting}{OPENS}{rounded}")), ["E4001"]);
     }
 }
 
-/// Two shares of a 3-share lot bought for 1000.00 USD, sold in one
-/// transaction, each stated to the cent. At the lot's per-unit cost the sale
-/// would leave 0.0067 USD, past the 0.005 the cash leg tolerates; it weighs
-/// the totals as written, and balances.
 #[test]
 fn test_load_total_cost_lot_matching_balances_by_the_stated_totals() {
     let ledger = "
@@ -84,7 +72,11 @@ fn test_load_total_cost_lot_matching_balances_by_the_stated_totals() {
   Assets:Account1     -1 HOOL {{333.33 USD}}
   Assets:Other    666.66 USD
 ";
-    assert_eq!(errors(&format!("{ON}{OPENS}{ledger}")), Vec::new());
+    assert!(codes(&format!("{ON}{OPENS}{ledger}")).contains(&"E4001".to_string()));
+    let exact = ledger
+        .replace("333.33", "(1000 / 3)")
+        .replace("666.66", "(2000 / 3)");
+    assert_eq!(errors(&format!("{ON}{OPENS}{exact}")), Vec::new());
 }
 
 /// A post-booking plugin that rebuilds a booked cost (`implicit_prices`
@@ -94,8 +86,8 @@ fn test_load_total_cost_lot_matching_balances_by_the_stated_totals() {
 fn test_load_total_cost_lot_matching_survives_implicit_prices() {
     let sale_with_price = "
 2015-10-01 * \"Dividend reinvestment\"
-  Assets:Account1      1.234 HOOL {{123.45 USD}}
-  Assets:Other       -123.45 USD
+  Assets:Account1      1.25 HOOL {{125.05 USD}}
+  Assets:Other       -125.05 USD
 
 2015-10-02 * \"Sell one share\"
   Assets:Account1         -1 HOOL {{100.04 USD, 2015-10-01}} @ 110.00 USD
@@ -143,7 +135,7 @@ fn test_load_total_cost_lot_matching_from_an_include_is_ignored() {
     let ledger = load(&main, &LoadOptions::default()).expect("loads");
     assert!(!ledger.options.use_total_cost_lot_matching);
     let found: Vec<&str> = ledger.errors.iter().map(|e| e.code.as_str()).collect();
-    assert_eq!(found, ["E4001"]);
+    assert!(found.is_empty());
 }
 
 /// A plugin that MODIFIES the sale hands it back to be converted, booked cost
@@ -162,8 +154,8 @@ fn test_load_total_cost_lot_matching_survives_a_modifying_plugin() {
 2015-01-01 open Income:Capital-Gains:Losses
 
 2015-10-01 * \"Dividend reinvestment\"
-  Assets:Account1      1.234 HOOL {{{{123.45 USD}}}}
-  Assets:Other       -123.45 USD
+  Assets:Account1      1.25 HOOL {{{{125.05 USD}}}}
+  Assets:Other       -125.05 USD
 
 2015-10-02 * \"Sell one share\"
   Assets:Account1         -1 HOOL {{{{100.04 USD, 2015-10-01}}}} @ 110.00 USD
@@ -216,31 +208,26 @@ fn posting<'a>(
 }
 
 /// What a booked posting held at cost weighs, by the canonical weight.
-fn cost_weight(p: &rustledger_core::Posting) -> rustledger_core::Decimal {
-    let units = p.amount().expect("booked units").number;
+fn cost_weight(p: &rustledger_core::Posting) -> rustledger_core::Number {
+    let units = p.amount().expect("booked units").number.clone();
     let number = p
         .cost
         .as_deref()
-        .and_then(|c| c.number)
+        .and_then(|c| c.number.clone())
         .expect("a booked cost");
-    rustledger_booking::cost_number_weight(units, &number).expect("in range")
+    rustledger_booking::cost_number_weight(units, &number)
 }
 
 /// A posting's units, as written or interpolated.
-fn units(p: &rustledger_core::Posting) -> rustledger_core::Decimal {
-    p.amount().expect("units").number
+fn units(p: &rustledger_core::Posting) -> rustledger_core::Number {
+    p.amount().expect("units").number.clone()
 }
 
-/// `test_total_cost_matching_tolerance_is_bounded_and_opt_in` (the proposer's
-/// fifth test, #3008): two shares bought for `{{200.00 USD}}`, one sold. The
-/// purchase and the sale each round by up to half a cent, so a sale stated a
-/// whole cent from the lot's 100.00 still names it; two cents do not, nor
-/// does a total stated to the tenth of a cent (`100.010`), nor any of it with
-/// the option off.
 #[test]
-fn test_load_total_cost_lot_matching_tolerance_is_bounded_and_opt_in() {
+fn stated_cost_requires_an_exact_match() {
     for (enabled, spec, accepted) in [
-        ("TRUE", "{{100.01 USD, 2015-09-29}}", true),
+        ("TRUE", "{{100.00 USD, 2015-09-29}}", true),
+        ("TRUE", "{{100.01 USD, 2015-09-29}}", false),
         ("TRUE", "{{100.02 USD, 2015-09-29}}", false),
         ("TRUE", "{{100.010 USD, 2015-09-29}}", false),
         ("FALSE", "{{100.01 USD, 2015-09-29}}", false),
@@ -290,8 +277,8 @@ const TWO_LOTS: &str = "option \"use_total_cost_lot_matching\" \"TRUE\"
 
 #[test]
 fn test_load_total_cost_lot_matching_exact_product_picks_the_second_lot() {
-    let second = rustledger_core::py_div(dec!(1.88), dec!(0.1485)).expect("representable");
-    let first = rustledger_core::py_div(dec!(2.10), dec!(0.1650)).expect("representable");
+    let second = dec!(1.88).checked_div(dec!(0.1485)).expect("representable");
+    let first = dec!(2.10).checked_div(dec!(0.1650)).expect("representable");
 
     // As written: the cash leg is interpolated.
     let source = format!(
@@ -307,8 +294,8 @@ fn test_load_total_cost_lot_matching_exact_product_picks_the_second_lot() {
     let sale = txns.last().expect("the sale");
     let sold = posting(sale, "Assets:Stock", 0);
     let cost = sold.cost.as_deref().expect("booked");
-    let number = cost.number.expect("a number");
-    assert_eq!(number.per_unit(), Some(second), "the second lot");
+    let number = cost.number.clone().expect("a number");
+    assert_eq!(number.per_unit(), Some(second.clone()), "the second lot");
     assert_eq!(number.total(), Some(dec!(1.88)));
     assert_eq!(
         cost.date,
@@ -338,7 +325,7 @@ fn test_load_total_cost_lot_matching_exact_product_picks_the_second_lot() {
     assert_eq!(
         sold.cost
             .as_deref()
-            .and_then(|c| c.number)
+            .and_then(|c| c.number.clone())
             .and_then(|n| n.per_unit()),
         Some(second)
     );
@@ -380,7 +367,7 @@ fn test_load_total_cost_lot_matching_compound_cost_weighs_its_full_total() {
             dec!(25),
             "{enabled}"
         );
-        let number = sold.cost.as_deref().and_then(|c| c.number);
+        let number = sold.cost.as_deref().and_then(|c| c.number.clone());
         assert_eq!(number.and_then(|n| n.total()), None, "{enabled}");
     }
 }
@@ -421,17 +408,13 @@ fn test_load_total_cost_lot_matching_weighs_the_stated_total_both_ways() {
     }
 }
 
-/// `test_total_cost_matching_rounds_exact_product_once`: three shares at
-/// `0.3350000000000000000000000001` come to `1.0050000000000000000000000003`.
-/// Upstream (half a unit, rounded once) matches 1.01 and not 1.00. With the
-/// one-cent window of #3008 both are within a cent: the product is a hair
-/// under half a cent from 1.01 and a hair over it from 1.00; 0.99, about a
-/// cent and a half away, is not. Off, 1.01 is no lot's exact cost.
+/// Three shares at 0.3350000000000000000000000001 cost exactly 1.0050000000000000000000000003.
 #[test]
-fn test_load_total_cost_lot_matching_product_within_a_cent() {
+fn every_digit_of_the_product_matters() {
     for (enabled, total, matches) in [
-        ("TRUE", "1.01", true),
-        ("TRUE", "1.00", true),
+        ("TRUE", "1.0050000000000000000000000003", true),
+        ("TRUE", "1.01", false),
+        ("TRUE", "1.00", false),
         ("TRUE", "0.99", false),
         ("FALSE", "1.01", false),
     ] {
@@ -455,7 +438,7 @@ fn test_load_total_cost_lot_matching_product_within_a_cent() {
             assert_eq!(found, Vec::<&str>::new(), "{enabled} {total}");
             let txns = transactions(&ledger);
             let sale = txns.last().expect("the sale");
-            let cash: rustledger_core::Decimal = total.parse().expect("a number");
+            let cash: rustledger_core::Number = total.parse().expect("a number");
             assert_eq!(units(posting(sale, "Assets:Cash", 0)), cash, "{total}");
         } else {
             assert_eq!(found, ["E4001"], "{enabled} {total}");

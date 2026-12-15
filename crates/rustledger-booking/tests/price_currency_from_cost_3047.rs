@@ -20,10 +20,10 @@
 //! | `2 STK {} @ 6` beside USD cash   | `6 USD`                  |
 //! | `STK {5 USD} @ 6` (units elided) | `6 USD`                  |
 
-use rust_decimal_macros::dec;
 use rustledger_booking::BookingEngine;
+use rustledger_core::dec;
 use rustledger_core::{
-    Amount, CostNumber, CostSpec, Decimal, IncompleteAmount, Posting, PriceAnnotation, PriceKind,
+    Amount, CostNumber, CostSpec, IncompleteAmount, Number, Posting, PriceAnnotation, PriceKind,
     Transaction,
 };
 
@@ -35,12 +35,12 @@ fn txn(day: u32, postings: Vec<Posting>) -> Transaction {
     )
 }
 
-fn cash(account: &str, number: Decimal, currency: &str) -> Posting {
+fn cash(account: &str, number: Number, currency: &str) -> Posting {
     Posting::new(account, Amount::new(number, currency))
 }
 
 /// `{<cost> <currency>}`, either part omitted with `None`.
-fn spec(cost: Option<Decimal>, currency: Option<&str>) -> CostSpec {
+fn spec(cost: Option<Number>, currency: Option<&str>) -> CostSpec {
     let s = CostSpec::empty();
     let s = match cost {
         Some(value) => s.with_number(CostNumber::PerUnit { value }),
@@ -53,12 +53,12 @@ fn spec(cost: Option<Decimal>, currency: Option<&str>) -> CostSpec {
 }
 
 /// `Assets:S  <n> STK {<spec>}`.
-fn stk(n: Decimal, spec: CostSpec) -> Posting {
+fn stk(n: Number, spec: CostSpec) -> Posting {
     Posting::new("Assets:S", Amount::new(n, "STK")).with_cost(spec)
 }
 
 /// `@ <number>` (or `@@ <number>`), with no currency.
-const fn bare_number_price(kind: PriceKind, number: Decimal) -> PriceAnnotation {
+const fn bare_number_price(kind: PriceKind, number: Number) -> PriceAnnotation {
     let amount = Some(IncompleteAmount::NumberOnly(number));
     PriceAnnotation { kind, amount }
 }
@@ -80,7 +80,7 @@ fn buy_usd() -> Transaction {
 fn booked_prices(
     history: Vec<Transaction>,
     last: Transaction,
-) -> Vec<(Decimal, String, PriceKind, Decimal, String)> {
+) -> Vec<(Number, String, PriceKind, Number, String)> {
     let mut engine = BookingEngine::new();
     for mut t in history {
         engine
@@ -118,10 +118,10 @@ fn booked_prices(
                 .and_then(IncompleteAmount::as_amount)
                 .unwrap_or_else(|| panic!("price left incomplete: {price:?}"));
             (
-                units.number,
+                units.number.clone(),
                 cost_currency,
                 price.kind,
-                amount.number,
+                amount.number.clone(),
                 amount.currency.to_string(),
             )
         })
@@ -129,10 +129,10 @@ fn booked_prices(
 }
 
 fn usd(
-    units: Decimal,
+    units: Number,
     kind: PriceKind,
-    price: Decimal,
-) -> (Decimal, String, PriceKind, Decimal, String) {
+    price: Number,
+) -> (Number, String, PriceKind, Number, String) {
     (units, "USD".into(), kind, price, "USD".into())
 }
 

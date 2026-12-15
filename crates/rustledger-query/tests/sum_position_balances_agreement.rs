@@ -27,7 +27,7 @@
 
 use proptest::prelude::*;
 use rustledger_booking::BookingEngine;
-use rustledger_core::{BookingMethod, Decimal, Directive, Inventory};
+use rustledger_core::{BookingMethod, Directive, Inventory, Number};
 use rustledger_query::{Executor, Value, parse};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -176,7 +176,7 @@ fn ledger(opens: &[usize], script: &Script, default: BookingMethod) -> (String, 
 }
 
 /// A position as compared: units, commodity, and its cost if any.
-type Lot = (String, Decimal, Option<(Decimal, String, Option<String>)>);
+type Lot = (String, Number, Option<(Number, String, Option<String>)>);
 
 fn lots(inv: &Inventory) -> Vec<Lot> {
     let mut lots: Vec<Lot> = inv

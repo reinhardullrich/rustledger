@@ -9,7 +9,7 @@ use crate::types::{
     PostingCostJson, PostingJson, TypedValueJson,
 };
 
-/// The wire form of an amount: its number (`Decimal`'s `Display`, which keeps
+/// The wire form of an amount: its number (`Number`'s `Display`, which keeps
 /// the scale, so `1.50` stays `1.50`) and its currency.
 ///
 /// Every amount this module puts on the wire goes through here: directive
@@ -40,12 +40,7 @@ fn incomplete_amount_value(u: &rustledger_core::IncompleteAmount) -> AmountValue
 
 /// Lower a host [`MetaValue`] to the wire [`MetaValueJson`].
 ///
-/// Mirrors `rustledger-ffi-wasi::meta_value_to_json` so the two
-/// bindings emit identical metadata across wire surfaces (issue
-/// #1168). The host's strong newtypes — `Account`, `Currency`, `Tag`,
-/// `Link`, `Date`, `Number` — all flatten to JSON strings; JS
-/// consumers that need the strong type info should query a typed API
-/// rather than rely on the wire shape.
+/// Keep the same numeric envelope as the core JSON codec.
 fn meta_value_to_json(value: &MetaValue) -> MetaValueJson {
     match value {
         MetaValue::String(s) => MetaValueJson::String(s.clone()),
@@ -54,20 +49,15 @@ fn meta_value_to_json(value: &MetaValue) -> MetaValueJson {
         MetaValue::Tag(t) => MetaValueJson::String(t.to_string()),
         MetaValue::Link(l) => MetaValueJson::String(l.to_string()),
         MetaValue::Date(d) => MetaValueJson::String(d.to_string()),
-        // Numbers go through `to_string` to preserve precision — JSON
-        // numbers can't represent `rust_decimal::Decimal` losslessly,
-        // and matching FFI-WASI's behavior keeps the wire shape
-        // portable.
-        MetaValue::Number(n) => MetaValueJson::String(n.to_string()),
+        MetaValue::Number(n) => MetaValueJson::Number {
+            number: n.to_string(),
+        },
         MetaValue::Bool(b) => MetaValueJson::Bool(*b),
         MetaValue::Amount(a) => {
             let AmountValue { number, currency } = amount_value(a);
             MetaValueJson::Amount { number, currency }
         }
         MetaValue::None => MetaValueJson::Null,
-        // Stringified like `Number` (MetaValueJson has no numeric case); the
-        // typed variant below carries the "int" type tag.
-        MetaValue::Int(i) => MetaValueJson::String(i.to_string()),
     }
 }
 
@@ -88,7 +78,7 @@ fn metadata_to_json(meta: &Metadata) -> HashMap<String, MetaValueJson> {
 /// bindings emit identical tagged-union envelopes.
 ///
 /// Stringified-decimal handling matches [`meta_value_to_json`] — JSON
-/// numbers can't represent `rust_decimal::Decimal` losslessly.
+/// numbers can't represent `rustledger_core::Number` losslessly.
 fn meta_value_to_typed_json(value: &MetaValue) -> TypedValueJson {
     // The type tag is single-sourced in core (`serde_json`-free, so this crate
     // can share it); the typed `value` reuses this crate's own `meta_value_to_json`
@@ -96,7 +86,11 @@ fn meta_value_to_typed_json(value: &MetaValue) -> TypedValueJson {
     // `MetaValueJson` enum rather than `serde_json::Value`).
     TypedValueJson {
         value_type: rustledger_core::meta_value_type_tag(value).into(),
-        value: meta_value_to_json(value),
+        value: match value {
+            // The custom directive already supplies the type discriminator.
+            MetaValue::Number(n) => MetaValueJson::String(n.to_string()),
+            _ => meta_value_to_json(value),
+        },
     }
 }
 
@@ -140,7 +134,7 @@ pub fn directive_to_json(directive: &Directive) -> DirectiveJson {
                     cost: p.cost.as_deref().map(|c| PostingCostJson {
                         // The wire `CostNumberJson` is a tagged enum
                         // mirroring `CostNumber`; JS branches on `kind`.
-                        number: c.number.map(|n| match n {
+                        number: c.number.as_ref().map(|n| match n {
                             rustledger_core::CostNumber::PerUnit { value: d } => {
                                 CostNumberJson::PerUnit {
                                     value: d.to_string(),
@@ -268,6 +262,13 @@ fn position_value(p: &rustledger_core::Position) -> PositionValue {
     }
 }
 
+fn number_cell(number: String) -> CellValue {
+    CellValue::Object(HashMap::from([(
+        "number".into(),
+        Box::new(CellValue::String(number)),
+    )]))
+}
+
 /// Convert a query Value to a `CellValue` for JSON serialization.
 pub fn value_to_cell(value: &rustledger_query::Value) -> CellValue {
     use rustledger_query::Value;
@@ -275,7 +276,6 @@ pub fn value_to_cell(value: &rustledger_query::Value) -> CellValue {
     match value {
         Value::String(s) => CellValue::String(s.clone()),
         Value::Number(n) => CellValue::String(n.to_string()),
-        Value::Integer(i) => CellValue::Integer(*i),
         Value::Date(d) => CellValue::String(d.to_string()),
         Value::Boolean(b) => CellValue::Boolean(*b),
         Value::Amount(a) => {
@@ -302,17 +302,22 @@ pub fn value_to_cell(value: &rustledger_query::Value) -> CellValue {
         Value::Set(values) => {
             CellValue::Set(values.iter().map(|v| Box::new(value_to_cell(v))).collect())
         }
-        Value::Metadata(meta) => {
-            // Render values via `Display`, matching the canonical CLI
-            // (`cmd/query/output.rs`), not `Debug` (which leaked the Rust
-            // wrapper, e.g. `String("foo")`).
-            let repr = meta
-                .iter()
-                .map(|(k, v)| format!("{k}: {v}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            CellValue::String(repr)
-        }
+        Value::Metadata(meta) => CellValue::Object(
+            meta.iter()
+                .map(|(key, value)| {
+                    let cell = match meta_value_to_json(value) {
+                        MetaValueJson::String(s) => CellValue::String(s),
+                        MetaValueJson::Bool(b) => CellValue::Boolean(b),
+                        MetaValueJson::Number { number } => number_cell(number),
+                        MetaValueJson::Amount { number, currency } => {
+                            CellValue::Amount { number, currency }
+                        }
+                        MetaValueJson::Null => CellValue::Null,
+                    };
+                    (key.to_string(), Box::new(cell))
+                })
+                .collect(),
+        ),
         Value::Interval(interval) => {
             let unit_str = match interval.unit {
                 rustledger_query::IntervalUnit::Day => "day",
@@ -327,7 +332,13 @@ pub fn value_to_cell(value: &rustledger_query::Value) -> CellValue {
         Value::Object(map) => {
             let converted: std::collections::HashMap<String, Box<CellValue>> = map
                 .iter()
-                .map(|(k, v)| (k.clone(), Box::new(value_to_cell(v))))
+                .map(|(k, v)| {
+                    let cell = match v {
+                        Value::Number(n) => number_cell(n.to_string()),
+                        _ => value_to_cell(v),
+                    };
+                    (k.clone(), Box::new(cell))
+                })
                 .collect();
             CellValue::Object(converted)
         }
@@ -445,7 +456,7 @@ mod tests {
                     // numbers can't represent Decimal losslessly).
                     assert_eq!(
                         meta.get("precision"),
-                        Some(&MetaValueJson::String("2".into())),
+                        Some(&MetaValueJson::Number { number: "2".into() }),
                     );
                 }
                 Directive::Transaction(_) => {
@@ -586,7 +597,7 @@ mod tests {
 
     #[test]
     fn meta_value_to_json_covers_all_variants() {
-        use rustledger_core::{Amount, Decimal};
+        use rustledger_core::{Amount, Number};
 
         // Pin the wire mapping for every MetaValue variant. Without
         // this, a future variant added upstream (e.g. a new typed
@@ -615,17 +626,17 @@ mod tests {
             MetaValueJson::String(s) if s == "receipt-1",
         ));
         // 4250 * 10^-2 = 42.50
-        let forty_two_fifty = Decimal::new(4250, 2);
+        let forty_two_fifty = Number::new(4250, 2);
         assert!(matches!(
             meta_value_to_json(&MetaValue::Number(forty_two_fifty)),
-            MetaValueJson::String(s) if s == "42.50",
+            MetaValueJson::Number { number } if number == "42.50",
         ));
         assert!(matches!(
             meta_value_to_json(&MetaValue::Bool(true)),
             MetaValueJson::Bool(true),
         ));
         let amount_value =
-            meta_value_to_json(&MetaValue::Amount(Amount::new(Decimal::from(100), "USD")));
+            meta_value_to_json(&MetaValue::Amount(Amount::new(Number::from(100), "USD")));
         match amount_value {
             MetaValueJson::Amount { number, currency } => {
                 assert_eq!(number, "100");
@@ -635,18 +646,18 @@ mod tests {
         }
 
         // Scale preservation: user-written `100.00 USD` (scale 2)
-        // round-trips trailing zeros. `Decimal::Display` preserves
-        // scale; `Decimal::from(100)` above is scale 0 (`"100"`).
+        // round-trips trailing zeros. `Number::Display` preserves
+        // scale; `Number::from(100)` above is scale 0 (`"100"`).
         // Pin both so a future tweak to either side is caught.
         let scaled = meta_value_to_json(&MetaValue::Amount(Amount::new(
-            Decimal::new(10000, 2), // 100.00
+            Number::new(10000, 2), // 100.00
             "USD",
         )));
         match scaled {
             MetaValueJson::Amount { number, .. } => {
                 assert_eq!(
                     number, "100.00",
-                    "Decimal scale must survive the wire — trailing zeros lost: {number}",
+                    "Number scale must survive the wire — trailing zeros lost: {number}",
                 );
             }
             other => panic!("Amount must map to Amount variant, got {other:?}"),
@@ -658,21 +669,30 @@ mod tests {
         ));
     }
 
-    /// The wire contract on `MetaValue::Number` is "stringify to
-    /// preserve `Decimal` precision" — a JS client sending raw JSON
-    /// `42` (number, not string) must NOT silently deserialize as
-    /// some `MetaValueJson` variant. There's intentionally no numeric
-    /// arm; the four variants (`String`/`Bool`/`Amount`/`Null`) only
-    /// match string/bool/object/null JSON shapes. Pin the rejection
-    /// so a future "helpful" addition of a numeric arm doesn't
-    /// silently erode precision on the round-trip.
+    #[test]
+    fn exact_metadata_matches_the_core_codec() {
+        for value in [
+            MetaValue::Number("(1 / 3)".parse().unwrap()),
+            MetaValue::String("(1 / 3)".into()),
+            MetaValue::Amount(rustledger_core::Amount::new(1.into(), "USD")),
+        ] {
+            let encoded = meta_value_to_json(&value);
+            let wire = serde_json::to_value(&encoded).unwrap();
+            assert_eq!(wire, rustledger_core::meta_value_to_json(&value));
+            assert_eq!(
+                serde_json::from_value::<MetaValueJson>(wire).unwrap(),
+                encoded
+            );
+        }
+    }
+
     #[test]
     fn meta_value_json_rejects_raw_json_number() {
         let err = serde_json::from_str::<MetaValueJson>("42");
         assert!(
             err.is_err(),
             "raw JSON number must fail deserialize (wire contract: numbers \
-             are strings to preserve Decimal precision), got {err:?}",
+             are strings to preserve Number precision), got {err:?}",
         );
 
         // Negative + fractional just for thoroughness — same rule.
@@ -691,7 +711,7 @@ mod tests {
     /// presence of a value.
     #[test]
     fn custom_values_preserve_null_position_1168() {
-        use rustledger_core::{Custom, Decimal};
+        use rustledger_core::{Custom, Number};
 
         let date = rustledger_core::naive_date(2024, 1, 1).unwrap();
         let custom = Custom {
@@ -700,7 +720,7 @@ mod tests {
             values: vec![
                 MetaValue::String("monthly".into()),
                 MetaValue::None,
-                MetaValue::Number(Decimal::new(10000, 2)),
+                MetaValue::Number(Number::new(10000, 2)),
             ],
             meta: Default::default(),
         };
@@ -727,21 +747,20 @@ mod tests {
     /// two lots of X at different costs were indistinguishable on the wire.
     #[test]
     fn inventory_cell_keeps_each_position_cost_2402() {
-        use rustledger_core::{Amount, Cost, Decimal, Inventory, Position};
+        use rustledger_core::{Amount, Cost, Inventory, Number, Position};
         use rustledger_query::Value;
 
         let lot = |units: i64, cost: i64, day: u32| {
             Position::with_cost(
-                Amount::new(Decimal::from(units), "X"),
-                Cost::new(Decimal::from(cost), "USD")
+                Amount::new(Number::from(units), "X"),
+                Cost::new(Number::from(cost), "USD")
                     .with_date(rustledger_core::naive_date(2020, 1, day).unwrap()),
             )
         };
         let mut inv = Inventory::new();
-        inv.add(lot(5, 100, 2)).unwrap();
-        inv.add(lot(-2, 90, 3)).unwrap();
-        inv.add(Position::simple(Amount::new(Decimal::from(7), "USD")))
-            .unwrap();
+        inv.add(lot(5, 100, 2));
+        inv.add(lot(-2, 90, 3));
+        inv.add(Position::simple(Amount::new(Number::from(7), "USD")));
 
         let cell = value_to_cell(&Value::Inventory(std::sync::Arc::new(inv)));
         let json = serde_json::to_value(&cell).unwrap();
@@ -790,20 +809,20 @@ mod tests {
     /// acquired.
     #[test]
     fn inventory_cell_lists_the_positions_the_cli_prints_3261() {
-        use rustledger_core::{Amount, Cost, Decimal, Inventory, Position};
+        use rustledger_core::{Amount, Cost, Inventory, Number, Position};
         use rustledger_query::Value;
 
         let lot = |units: i64, cost: i64| {
             Position::with_cost(
-                Amount::new(Decimal::from(units), "X"),
-                Cost::new(Decimal::from(cost), "USD"),
+                Amount::new(Number::from(units), "X"),
+                Cost::new(Number::from(cost), "USD"),
             )
         };
         let mut inv = Inventory::new();
-        inv.add(lot(1, 90)).unwrap();
-        inv.add(lot(2, 100)).unwrap();
-        inv.add(lot(5, 120)).unwrap();
-        inv.add(lot(-2, 100)).unwrap();
+        inv.add(lot(1, 90));
+        inv.add(lot(2, 100));
+        inv.add(lot(5, 120));
+        inv.add(lot(-2, 100));
 
         let cell = value_to_cell(&Value::Inventory(std::sync::Arc::new(inv)));
         assert_eq!(
@@ -822,10 +841,10 @@ mod tests {
     /// built by hand again and drops the scale or the currency fails here.
     #[test]
     fn every_amount_on_the_wire_keeps_number_currency_and_scale_2520() {
-        use rustledger_core::{Amount, Cost, Decimal, Inventory, Position};
+        use rustledger_core::{Amount, Cost, Inventory, Number, Position};
         use rustledger_query::Value;
 
-        let dec = |s: &str| s.parse::<Decimal>().unwrap();
+        let dec = |s: &str| s.parse::<Number>().unwrap();
         let amount = |n: &str, c: &str| Amount::new(dec(n), c);
         let wire = |n: &str, c: &str| serde_json::json!({"number": n, "currency": c});
 
@@ -844,8 +863,8 @@ mod tests {
         assert_eq!(p["units"], wire("2.000", "X"), "{p}");
 
         let mut inv = Inventory::new();
-        inv.add(lot).unwrap();
-        inv.add(Position::simple(amount("-0.0100", "EUR"))).unwrap();
+        inv.add(lot);
+        inv.add(Position::simple(amount("-0.0100", "EUR")));
         let i = cell(Value::Inventory(std::sync::Arc::new(inv)));
         let mut units: Vec<_> = i["positions"]
             .as_array()

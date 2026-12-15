@@ -216,7 +216,6 @@ fn intern_meta(
             }
             MetaValue::String(_)
             | MetaValue::Number(_)
-            | MetaValue::Int(_)
             | MetaValue::Date(_)
             | MetaValue::Bool(_)
             | MetaValue::None => {}

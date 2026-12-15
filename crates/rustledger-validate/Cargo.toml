@@ -23,14 +23,6 @@ rustledger-booking.workspace = true
 # malformed one. The reader is CALLED, never re-implemented — see
 # `validate_budget_custom`.
 rustledger-budget.workspace = true
-# The `maths` feature provides `MathematicalOps::powi`, used by the
-# public `balance_tolerance` helper. Currently it's pulled in
-# transitively via `rustledger-core` thanks to Cargo workspace feature
-# unification, but declaring it explicitly here pins the requirement
-# to the surface that needs it — out-of-workspace consumers and
-# future dep-graph refactors won't silently break compilation.
-rust_decimal = { workspace = true, features = ["maths"] }
-bigdecimal = "0.4"
 thiserror.workspace = true
 jiff.workspace = true
 rayon.workspace = true
@@ -39,7 +31,6 @@ smallvec.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-rust_decimal_macros = "1.40"
 criterion.workspace = true
 proptest.workspace = true
 rustledger-proptest.workspace = true

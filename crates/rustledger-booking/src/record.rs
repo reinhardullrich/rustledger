@@ -7,9 +7,8 @@
 //! directives in the very same order:
 //!
 //! - **Each transaction's balance residual.** Interpolation sums every
-//!   posting's weight to find what an elided amount must be; for a
-//!   transaction it writes nothing to, that sum is the balance check's fast
-//!   tier ([`crate::Rollback::residual_zero`]).
+//!   posting's weight to infer missing amounts. For an unchanged transaction
+//!   this is the exact balance check ([`crate::Rollback::residual_zero`]).
 //! - **The inventory updates.** Booking's engine applied every posting,
 //!   through the same `Inventory` operations in the same order as the
 //!   validator's `update_inventories`, and refused (and removed from the

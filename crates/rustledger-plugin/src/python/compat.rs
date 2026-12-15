@@ -23,7 +23,8 @@ import json
 import sys
 from collections import namedtuple
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from fractions import Fraction
 
 
 # =============================================================================
@@ -133,18 +134,39 @@ def _parse_date(s):
     return date(int(parts[0]), int(parts[1]), int(parts[2]))
 
 
+class _LedgerFraction(Fraction):
+    """Preserve the written decimal scale on unchanged inputs."""
+    def __new__(cls, decimal):
+        value = super().__new__(cls, decimal)
+        value._text = format(decimal, 'f')
+        return value
+
+    def __str__(self):
+        return self._text
+
+    def __format__(self, spec):
+        # Fraction's default f-string formatting discards written scale.
+        return super().__format__(spec) if spec else self._text
+
+
 def _parse_decimal(s):
-    """Parse a decimal string to Decimal."""
+    """Match Rust Number exactly, including its parenthesized rational syntax."""
     if s is None:
         return None
-    if isinstance(s, (int, float)):
-        return Decimal(str(s))
-    if isinstance(s, Decimal):
+    if isinstance(s, str):
+        s = s.strip()
+        if s.startswith('(') and s.endswith(')'):
+            n, d = s[1:-1].split('/')
+            return Fraction(int(n), int(d))
+        # Decimal construction is exact even beyond the arithmetic context.
+        s = Decimal(s)
+    if isinstance(s, bool) or not isinstance(s, (Fraction, Decimal, int)):
+        raise TypeError("expected an exact ledger number")
+    if isinstance(s, Fraction):
         return s
-    try:
-        return Decimal(s)
-    except InvalidOperation:
-        return Decimal(0)
+    if isinstance(s, Decimal):
+        return _LedgerFraction(s)
+    return Fraction(s)
 
 
 def _parse_amount(d):
@@ -220,6 +242,32 @@ class _PriceAmount(Amount):
         return 'Amount(number=%r, currency=%r)' % tuple(self)
 
 
+def _per_unit(total, units):
+    """Use a fraction throughout. Only finite quotients have a decimal scale."""
+    if not units:
+        # Match the native price view for a zero-unit posting. Keep the
+        # original total on the wire, including a nonzero stated total.
+        return Fraction(0)
+    value = total / abs(units)
+    denominator = value.denominator
+    places = 0
+    while denominator > 1:
+        if denominator % 10 == 0:
+            denominator //= 10
+        elif denominator % 2 == 0:
+            denominator //= 2
+        elif denominator % 5 == 0:
+            denominator //= 5
+        else:
+            return value
+        places += 1
+    # Match the written scale for structural comparison (10.00 / 2 = 5.00).
+    def scale(n):
+        return len(str(n).partition('.')[2])
+    places = max(places, scale(total) - scale(units))
+    return _LedgerFraction(Decimal(format(value, f'.{places}f')))
+
+
 def _parse_price(d, units):
     """Parse a price annotation (`{is_total, amount, number, currency}` on
     the wire) to the per-unit `Amount` beancount's parser makes of it: a
@@ -238,7 +286,7 @@ def _parse_price(d, units):
         currency = d.get('currency')
     if d.get('is_total') and number is not None and units is not None \
             and units.number is not None:
-        number = Decimal(0) if units.number == 0 else number / abs(units.number)
+        number = _per_unit(number, units.number)
     price = _PriceAmount(number, currency)
     price._wire = d
     price._units = units
@@ -336,8 +384,8 @@ def _parse_meta(items, d=None):
 def _serialize_meta_value(v):
     if isinstance(v, bool):
         return {'type': 'bool', 'value': v}
-    if isinstance(v, (Decimal, int, float)):
-        return {'type': 'number', 'value': str(v)}
+    if isinstance(v, (Fraction, Decimal, int, float)):
+        return {'type': 'number', 'value': _serialize_decimal(v)}
     if isinstance(v, date):
         return {'type': 'date', 'value': _serialize_date(v)}
     if isinstance(v, Amount):
@@ -490,10 +538,13 @@ def _serialize_date(d):
 
 
 def _serialize_decimal(d):
-    """Serialize a Decimal to string."""
-    if d is None:
+    """Rust Number reduces terminating fractions to decimal storage."""
+    value = _parse_decimal(d)
+    if value is None:
         return None
-    return str(d)
+    if isinstance(value, _LedgerFraction) or value.denominator == 1:
+        return str(value)
+    return f"({value.numerator} / {value.denominator})"
 
 
 def _serialize_amount(a):
@@ -806,27 +857,6 @@ def _entry_point_name(item):
     return item if isinstance(item, str) else getattr(item, '__name__', repr(item))
 
 
-def _options_map(options):
-    """The `options_map` a plugin is given: the host's options, with the
-    tolerance options in the shapes beancount's options map holds them
-    (#2653).
-
-    `inferred_tolerance_default` is a dict of currency to Decimal (`'*'`
-    the default for every currency), `tolerance_multiplier` a Decimal and
-    `infer_tolerance_from_cost` a bool. beancount also keeps the deprecated
-    `inferred_tolerance_multiplier` key, always at its default 0.5:
-    setting that option sets `tolerance_multiplier`, its alias.
-    """
-    options['inferred_tolerance_default'] = {
-        currency: _parse_decimal(number)
-        for currency, number in options.get('inferred_tolerance_default') or []
-    }
-    options['tolerance_multiplier'] = _parse_decimal(
-        options.get('tolerance_multiplier') or '0.5')
-    options['inferred_tolerance_multiplier'] = Decimal('0.5')
-    options['infer_tolerance_from_cost'] = bool(options.get('infer_tolerance_from_cost'))
-    return options
-
 
 def run_plugin(module, plugin_name, entries_file, options_json, config=None,
                entry_points=None):
@@ -894,7 +924,7 @@ def run_plugin(module, plugin_name, entries_file, options_json, config=None,
 
     entries = load_entries(entries_file)
     inputs = list(entries)
-    options = _options_map(json.loads(options_json) if options_json else {})
+    options = json.loads(options_json) if options_json else {}
     args = () if config is None else (config,)
 
     errors = []
@@ -1192,7 +1222,11 @@ def _compare_stable_hash_namedtuple(objtuple, ignore=frozenset()):
     for attr_name, attr_value in zip(objtuple._fields, objtuple):
         if attr_name in ignore:
             continue
-        if isinstance(attr_value, (list, set, frozenset)):
+        if isinstance(attr_value, Amount):
+            # Hash the exact fields, including written scale, independently
+            # of the Python subclass used for the wire representation.
+            hashobj.update(_compare_stable_hash_namedtuple(attr_value, ignore).encode())
+        elif isinstance(attr_value, (list, set, frozenset)):
             subhashes = []
             for element in attr_value:
                 if isinstance(element, tuple) and hasattr(element, '_fields'):

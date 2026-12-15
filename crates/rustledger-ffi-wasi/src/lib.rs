@@ -67,6 +67,8 @@ pub use types::{input_entry_to_directive, input_entry_to_directive_with};
 ///
 /// # Version history
 ///
+/// * **3.0** — separate declared precision from display defaults, export raw
+///   processing settings and remove tolerance fields.
 /// * **2.2** — `ledger.load`/`ledger.loadFile` accept an optional
 ///   `expand_pads` request field; when `true`, `pad` directives are
 ///   materialized into synthesized `Padding` transactions in the returned
@@ -91,4 +93,4 @@ pub use types::{input_entry_to_directive, input_entry_to_directive_with};
 ///   should refuse to talk to a v2.x server. See `README.md` for the
 ///   migration recipe.
 /// * **1.0** — initial API.
-pub const API_VERSION: &str = "2.2";
+pub const API_VERSION: &str = "3.0";

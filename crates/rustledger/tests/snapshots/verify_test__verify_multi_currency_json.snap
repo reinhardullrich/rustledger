@@ -119,7 +119,6 @@ expression: "account_json(\"Assets:Bank:Multi\", &[], 0)"
               "expected": "2800.00",
               "actual": "2800.00",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             },
             {
@@ -129,7 +128,6 @@ expression: "account_json(\"Assets:Bank:Multi\", &[], 0)"
               "expected": "640.00",
               "actual": "640.00",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],

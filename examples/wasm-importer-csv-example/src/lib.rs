@@ -192,7 +192,7 @@ fn parse_row(line: &str) -> Option<(&str, &str, &str)> {
 
 /// Cheap check that `s` looks like a decimal literal: optional `-`,
 /// at least one digit, optional `.fraction`. Real importers should
-/// parse to a Decimal type for arithmetic; we only need to detect
+/// parse to a Number type for arithmetic; we only need to detect
 /// "this row's amount is junk" so we can skip it.
 fn is_decimal_literal(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -217,7 +217,7 @@ fn is_decimal_literal(s: &str) -> bool {
 }
 
 /// Negate a decimal literal string by toggling the leading sign.
-/// Cheaper than parsing → Decimal → re-formatting, and the input has
+/// Cheaper than parsing → Number → re-formatting, and the input has
 /// already been validated by [`is_decimal_literal`].
 fn negate_amount(s: &str) -> String {
     if let Some(rest) = s.strip_prefix('-') {

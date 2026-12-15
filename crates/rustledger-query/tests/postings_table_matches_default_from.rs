@@ -177,11 +177,8 @@ fn a_subquery_aliasing_position_takes_the_value_path() {
     }
 }
 
-/// `#postings` computes every row's `cost(position)` whether or not the query
-/// asks for it, so a lot whose cost overflows must fail only a query that
-/// reads it, as on the default FROM, which computes it only when asked.
 #[test]
-fn an_overflowing_cost_fails_only_the_query_that_reads_it() {
+fn a_wide_cost_is_exact_with_and_without_filtering() {
     let parsed = rustledger_parser::parse(
         r#"
 2024-01-01 open Assets:A
@@ -200,12 +197,17 @@ fn an_overflowing_cost_fails_only_the_query_that_reads_it() {
         let rows = run(&format!(
             "SELECT cost(position){from} WHERE account = 'Assets:C'"
         ))
-        .expect("the overflowing row is filtered out");
+        .expect("the wide row is filtered out");
         assert_eq!(rows.rows.len(), 1, "{from:?}");
-        let err = run(&format!("SELECT cost(position){from}")).expect_err("the lot overflows");
-        assert!(
-            err.to_string().contains("exceeds the representable range"),
-            "{from:?}: {err}"
-        );
+        let filtered_row = rows.rows[0].clone();
+        let result = run(&format!("SELECT cost(position){from}"))
+            .expect("cost expands beyond the compact range");
+        let rows = result.rows;
+        assert_eq!(rows.len(), 2);
+        let Value::Amount(cost) = &rows[0][0] else {
+            panic!("expected an amount")
+        };
+        assert_eq!(cost.to_string(), "792281625142643375935439503350 USD");
+        assert_eq!(rows[1], filtered_row);
     }
 }

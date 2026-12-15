@@ -8,11 +8,9 @@
 //! showed as `26`, the 15.5-unit lot as `16`. VACHR, accrued in whole hours
 //! but once 4.5, does the same on the income side: -20.5 showed as `-21`.
 //!
-//! Units now keep their places, up to the most the ledger wrote for the
-//! commodity (`DisplayContext::format_units_number`); costs, cost basis and
-//! currency amounts keep the display precision. BQL output stays at
-//! bean-query's display precision (`26 VTI`), pinned below so this fix can
-//! never leak into it.
+//! Text keeps fractional units up to the maximum precision observed.
+//! JSON preserves exact amounts. Spreadsheet CSV and BQL use the display
+//! precision, including half-even rounding for a whole-unit commodity.
 
 mod common;
 
@@ -92,8 +90,7 @@ fn test_report_holdings_keeps_fractional_units() {
 
     let csv = report(&path, "holdings", "csv");
     assert!(
-        csv.lines()
-            .any(|l| l == "Assets:Broker,25.5,VTI,5200.000,USD"),
+        csv.lines().any(|l| l == "Assets:Broker,26,VTI,5200.00,USD"),
         "{csv}"
     );
     // An uncosted cash posting has no stated cost basis.
@@ -133,11 +130,11 @@ fn test_report_balances_keeps_fractional_lot_units() {
     let csv = report(&path, "balances", "csv");
     assert!(
         csv.lines()
-            .any(|l| l == "Assets:Broker,15.5,VTI,\"{ 200.00 USD, 2024-01-10}\""),
+            .any(|l| l == "Assets:Broker,16,VTI,\"{ 200.00 USD, 2024-01-10}\""),
         "{csv}"
     );
     assert!(
-        csv.lines().any(|l| l == "Income:Vacation,-20.5,VACHR,"),
+        csv.lines().any(|l| l == "Income:Vacation,-20,VACHR,"),
         "{csv}"
     );
 
@@ -174,13 +171,10 @@ fn test_report_balsheet_keeps_fractional_units() {
     );
 
     let csv = report(&path, "balsheet", "csv");
-    assert!(
-        csv.lines().any(|l| l == "Net Worth,TOTAL,25.5,VTI,"),
-        "{csv}"
-    );
+    assert!(csv.lines().any(|l| l == "Net Worth,TOTAL,26,VTI,"), "{csv}");
     assert!(
         csv.lines()
-            .any(|l| l.starts_with("Assets,Assets:Broker,15.5,VTI,")),
+            .any(|l| l.starts_with("Assets,Assets:Broker,16,VTI,")),
         "{csv}"
     );
 
@@ -219,12 +213,11 @@ fn test_report_income_keeps_fractional_units() {
 
     let csv = report(&path, "income", "csv");
     assert!(
-        csv.lines()
-            .any(|l| l == "Income,Income:Vacation,-20.5,VACHR"),
+        csv.lines().any(|l| l == "Income,Income:Vacation,-20,VACHR"),
         "{csv}"
     );
     assert!(
-        csv.lines().any(|l| l == "Net Income,TOTAL,20.5,VACHR"),
+        csv.lines().any(|l| l == "Net Income,TOTAL,20,VACHR"),
         "{csv}"
     );
 
@@ -247,7 +240,7 @@ fn test_report_networth_keeps_fractional_units() {
     assert!(last.contains(" -5110.00 USD"), "{text}");
 
     let csv = report(&path, "networth", "csv");
-    assert!(csv.lines().any(|l| l.ends_with(",VTI,25.5")), "{csv}");
+    assert!(csv.lines().any(|l| l.ends_with(",VTI,26")), "{csv}");
 
     let json = report(&path, "networth", "json");
     assert!(

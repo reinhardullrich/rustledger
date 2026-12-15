@@ -177,20 +177,7 @@ class LedgerOptions(BaseModel):
 
 class MetaValueJson1(BaseModel):
     """
-    Amount values (`{number, currency}`) — the only structured
-    shape that survives the round-trip. Same `{number, currency}`
-    envelope as [`AmountValue`] so JS consumers can branch on
-    shape without a discriminator tag.
-
-    **Deserialize note**: serde's untagged-enum matcher accepts
-    extra fields in a JSON object (`#[serde(deny_unknown_fields)]`
-    can't be applied per-variant on an untagged enum without
-    breaking the wider match). A JS client sending
-    `{number: "100", currency: "USD", extra: "x"}` deserializes as
-    `Amount { number: "100", currency: "USD" }` with `extra`
-    silently dropped. Output-side consumers (the production path)
-    are unaffected; treat `Deserialize` here as best-effort and
-    validate at the host boundary if you need stricter checks.
+    Amount with a currency. Match this before a bare number.
     """
 
     currency: str = Field(..., description="The currency code.")
@@ -199,10 +186,20 @@ class MetaValueJson1(BaseModel):
     )
 
 
-class MetaValueJson(RootModel[str | bool | MetaValueJson1 | None]):
-    root: str | bool | MetaValueJson1 | None = Field(
+class MetaValueJson2(BaseModel):
+    """
+    Exact numeric metadata.
+    """
+
+    number: str = Field(
+        ..., description="Decimal or reduced fraction in journal syntax."
+    )
+
+
+class MetaValueJson(RootModel[str | bool | MetaValueJson1 | MetaValueJson2 | None]):
+    root: str | bool | MetaValueJson1 | MetaValueJson2 | None = Field(
         ...,
-        description="Metadata-value wire format for WASM consumers.\n\n**JSON output is byte-equivalent to FFI-WASI's\n`meta_value_to_json`** — JS clients writing portable code see\nidentical metadata values from both bindings. The Rust-side\ntypes are independent though: FFI-WASI emits\n`serde_json::Value` (untyped), this crate emits a typed enum.\nUnifying the source-of-truth is tracked by issue #1200 item 2.\n\nThe host's [`rustledger_core::MetaValue`] is richer than the wire\ntype — `Account`/`Currency`/`Tag`/`Link`/`Date`/`Number` all\nflatten to JSON strings here, matching FFI-WASI behavior. JS\nconsumers that need the strong type info should query the host\nvia a typed API; this enum is the lossy-but-portable view.\n\nUntagged on the wire: `\"hello\"` serializes as a string,\n`true` as a boolean, `null` as null, and an [`AmountValue`]\n`{number,currency}` as a plain object. The TypeScript union is\n`Record<string, string | boolean | {number, currency} | null>` —\nno raw JSON number arm because `MetaValue::Number` (`Decimal`)\nstringifies to preserve precision. Issue #1168 proposed\n`string | number | boolean | null`; we substitute the\n`{number,currency}` shape for `number` so cost-bearing metadata\nround-trips cleanly and so JS numeric literals don't silently\nalias into the wire (see the `meta_value_json_rejects_raw_json_number`\ntest).",
+        description="Metadata-value wire format for WASM consumers.\n\n**JSON output is byte-equivalent to FFI-WASI's\n`meta_value_to_json`** — JS clients writing portable code see\nidentical metadata values from both bindings. The Rust-side\ntypes are independent though: FFI-WASI emits\n`serde_json::Value` (untyped), this crate emits a typed enum.\nUnifying the source-of-truth is tracked by issue #1200 item 2.\n\nNumbers use an exact string inside a single-field object. Amounts also\ncarry a currency. Plain strings, including numeric-looking text, stay strings.",
     )
 
 
@@ -308,7 +305,7 @@ class TypedValueJson(BaseModel):
         description='Variant tag — one of `"string"`, `"account"`, `"currency"`,\n`"tag"`, `"link"`, `"date"`, `"number"`, `"bool"`, `"amount"`,\n`"null"`. Matches FFI-WASI\'s tag strings exactly.\n\nRenamed via `#[ts(type = ...)]` so the discriminator is a\nstring-literal union on the TS side. The post-process script\nfurther narrows the full struct shape into a discriminated\nunion (per-variant `{type, value}` rows) -- see ADR-0004 for\nwhy the narrowing is hand-tuned rather than generator-driven.',
     )
     value: MetaValueJson = Field(
-        ..., description="Variant payload (see [`MetaValueJson`] for the four shapes)."
+        ..., description="Variant payload (see [`MetaValueJson`])."
     )
 
 
@@ -383,7 +380,6 @@ class CellValue3(BaseModel):
 class CellValue(
     RootModel[
         str
-        | int
         | bool
         | CellValue1
         | CellValue2
@@ -396,7 +392,6 @@ class CellValue(
 ):
     root: (
         str
-        | int
         | bool
         | CellValue1
         | CellValue2

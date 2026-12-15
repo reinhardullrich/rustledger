@@ -12,10 +12,7 @@
 //! `discrepancy` is `computed - asserted`, so asserting 90 against an
 //! accumulated 100 gives `+10.00`, and asserting 120 gives `-20.00`.
 //!
-//! It is NULL when the assertion PASSES -- including when it is off by less
-//! than its tolerance, which is why the value cannot be derived from the
-//! directive or from the raw difference alone. beancount does the same: its
-//! checker sets `diff_amount` only on a failing entry.
+//! A zero difference yields NULL. Any other difference is reported.
 //!
 //! A CLI test because that is where the whole path is exercised: the loader
 //! runs the checker, the checker records the difference, and the query command
@@ -26,9 +23,7 @@ mod common;
 
 use std::process::Command;
 
-/// Accumulates 100.00 USD. The first assertion passes; the second is off by
-/// 10.00 and fails; the third is off by 0.01 with a 0.05 tolerance, so it
-/// passes despite a non-zero difference.
+/// The legacy option must leave both nonzero differences visible.
 const SRC: &str = r#"option "inferred_tolerance_default" "USD:0.05"
 
 2024-01-01 open Assets:Cash
@@ -79,10 +74,8 @@ fn discrepancy_is_the_checkers_difference_on_failure_and_null_otherwise() {
         "a failing assertion reports computed - asserted",
     );
     assert_eq!(
-        rows[3], "2024-04-01,",
-        "off by 0.01 within a 0.05 tolerance is a PASS, so still no \
-         discrepancy -- this is what makes the value underivable from the \
-         raw difference",
+        rows[3], "2024-04-01,-0.01 USD",
+        "the one-cent shortfall remains visible even with the legacy option",
     );
 }
 

@@ -385,13 +385,9 @@ fn test_print_writes_metadata_in_source_order() {
     );
 }
 
-/// A lot whose units and cost carry 31 places between them leaves an exact
-/// `CLOSE` residual of `-2.4150E-27 GBP`. Its `Decimal` was padded to that
-/// scale, past the 28 a `Decimal` may carry, and `PRINT` panicked displaying
-/// it (`CapacityError: insufficient capacity`); so did `PRINT FROM OPEN ON`.
-/// The residual is read at 28 places.
+/// An exact unit cost keeps the whole lot balanced across closing and opening.
 #[test]
-fn test_print_from_close_on_a_residual_past_28_places() {
+fn test_print_from_close_has_no_phantom_conversion() {
     let ledger = load(
         "2018-01-01 open Assets:P\n\
          2018-01-01 open Equity:O\n\
@@ -417,23 +413,21 @@ fn test_print_from_close_on_a_residual_past_28_places() {
     };
     let closed = run("PRINT FROM CLOSE ON 2018-01-02");
     assert!(
-        closed.contains(
-            "2018-01-01 C \"Conversion for (-25.61 GBP, 11.7230 N {2.184594387102277573999829395 GBP, 2018-01-01})\"\n"
-        ),
+        closed.contains("11.7230 N {(25610 / 11723) GBP"),
         "{closed}"
     );
-    assert!(
-        closed
-            .contains("Equity:Conversions:Current  0.0000000000000000000000000024 GBP @ 0 NOTHING"),
-        "{closed}"
-    );
+    assert!(!closed.contains("Equity:Conversions"), "{closed}");
     let opened = run("PRINT FROM OPEN ON 2018-01-02");
     assert!(opened.contains("Equity:Opening-Balances"), "{opened}");
 }
 
 /// The PRINT rows of `ledger`, concatenated.
 fn print_ledger(ledger: &rustledger_loader::Ledger) -> String {
-    let mut executor = Executor::new_with_sources(&ledger.directives, &ledger.source_map);
+    let mut executor = Executor::for_ledger(
+        &ledger.directives,
+        &ledger.source_map,
+        rustledger_query::executor::LedgerContext::from_ledger(ledger),
+    );
     let result = executor
         .execute(&parse("PRINT").expect("parses"))
         .expect("runs");
@@ -536,8 +530,7 @@ fn test_print_custom_string_escapes_read_back() {
 #[test]
 fn print_total_cost_survives_three_partial_sales() {
     let ledger = load(
-        r#"option "tolerance_multiplier" "0"
-2020-01-01 open Assets:A "FIFO"
+        r#"2020-01-01 open Assets:A "FIFO"
 2020-01-01 open Assets:Cash
 2020-01-01 open Income:Gain
 2023-01-01 * "buy"
@@ -559,8 +552,41 @@ fn print_total_cost_survives_three_partial_sales() {
     );
     assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
     let printed = print_ledger(&ledger);
-    assert!(printed.contains("{{100 EUR,"), "{printed}");
-    let reloaded = load(&format!("option \"tolerance_multiplier\" \"0\"\n{printed}"));
+    assert_eq!(printed.matches("{(100 / 3) EUR,").count(), 4, "{printed}");
+    assert_eq!(printed.matches("(-20 / 3) EUR").count(), 3, "{printed}");
+    let reloaded = load(&printed);
     assert!(reloaded.errors.is_empty(), "{:?}", reloaded.errors);
     assert_eq!(print_ledger(&reloaded), printed);
+}
+
+#[test]
+fn print_preserves_roots_booking_and_explicit_currency_scales() {
+    let original = load(
+        r#"option "name_assets" "Vermoegen"
+option "name_income" "Ertrag"
+option "booking_method" "FIFO"
+option "display_precision" "JPY:1"
+option "display_precision" "EUR:0.01"
+option "display_precision" "BTC:0.00000001"
+2024-01-01 open Vermoegen:Bank
+2024-01-01 open Ertrag:Zins
+2024-01-02 * "fraction"
+  Vermoegen:Bank  (1 / 3) EUR
+  Ertrag:Zins
+"#,
+    );
+    assert!(original.errors.is_empty(), "{:?}", original.errors);
+    let text = print_ledger(&original);
+    let copy = load(&text);
+    assert!(copy.errors.is_empty(), "{text} {:?}", copy.errors);
+    assert_eq!(
+        copy.options.display_precision,
+        original.options.display_precision
+    );
+    assert_eq!(copy.booking_method, original.booking_method);
+    assert_eq!(
+        copy.options.to_account_types(),
+        original.options.to_account_types()
+    );
+    assert_eq!(print_ledger(&copy), text);
 }

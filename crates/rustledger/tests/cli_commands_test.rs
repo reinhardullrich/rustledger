@@ -2419,8 +2419,8 @@ fn test_extract_writes_a_newest_first_statement_oldest_first() {
             "2024-01-01 * \"Early B\"",
             "2024-01-02 * \"Mid\"",
             "2024-01-03 * \"Late A\"",
-            // Dated before every row, but `--balance` is appended last.
-            "2023-12-31 balance Assets:Bank 100.00 USD",
+            // The closing balance applies at the start of the next day.
+            "2024-01-01 balance Assets:Bank 100.00 ~ 0 USD",
         ],
         "stdout: {stdout}"
     );

@@ -30,7 +30,7 @@ fn directive(text: &str) -> Directive {
 }
 
 fn amount(n: i64, scale: u32, currency: &str) -> Amount {
-    Amount::new(rust_decimal::Decimal::new(n, scale), currency)
+    Amount::new(rustledger_core::Number::new(n, scale), currency)
 }
 
 #[test]
@@ -391,7 +391,7 @@ fn test_invalid_external_address_is_refused_before_planning() {
 }
 
 #[test]
-fn test_edit_preserves_the_smallest_decimal_and_rejects_lossy_input() {
+fn test_edit_preserves_compact_wide_and_rational_amounts() {
     let source = "2024-01-02 * \"Exchange\"\r\n  Assets:Coin  1 TOK ; lot\r\n  Assets:Cash";
     let change = Edit::SetPostingAmount {
         posting: 0,
@@ -402,9 +402,17 @@ fn test_edit_preserves_the_smallest_decimal_and_rejects_lossy_input() {
         edited.text,
         source.replace("1 TOK", "0.0000000000000000000000000001 TOK")
     );
-    let invalid = source.replace("1 TOK", "1.00000000000000000000000000001 TOK");
-    assert!(matches!(
-        edit_at(&invalid, 1, &change),
-        Err(EditError::ParseErrors { .. })
-    ));
+    let wide = source.replace("1 TOK", "1.00000000000000000000000000001 TOK");
+    assert_eq!(edit_at(&wide, 1, &change).unwrap().text, edited.text);
+    for exact in ["0.00000000000000000000000000001", "(100 / 3)"] {
+        let change = Edit::SetPostingAmount {
+            posting: 0,
+            amount: Amount::new(exact.parse::<rustledger_core::Number>().unwrap(), "TOK"),
+        };
+        let updated = edit_at(&wide, 1, &change).unwrap();
+        assert_eq!(
+            updated.text,
+            source.replace("1 TOK", &format!("{exact} TOK"))
+        );
+    }
 }

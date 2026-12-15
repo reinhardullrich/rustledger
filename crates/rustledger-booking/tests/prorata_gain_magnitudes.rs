@@ -3,24 +3,20 @@
 
 use rustledger_booking::BookingEngine;
 use rustledger_core::{
-    Amount, BookingMethod, CostNumber, CostSpec, Decimal, Posting, PriceAnnotation, Transaction,
+    Amount, BookingMethod, CostNumber, CostSpec, Number, Posting, PriceAnnotation, Transaction,
 };
 
-fn dec(s: &str) -> Decimal {
-    Decimal::from_str_exact(s).expect("literal parses")
+fn dec(s: &str) -> Number {
+    Number::from_str_exact(s).expect("literal parses")
 }
 
 #[test]
-fn a_total_price_gain_survives_an_overflowing_intermediate_product() {
+fn a_total_price_gain_preserves_a_wide_intermediate_product() {
     let units = dec("1000000000000000"); // 1e15
     let proceeds = dec("500000000000000"); // 5e14
-    let per_unit_cost = Decimal::new(1, 2); // 0.01
+    let per_unit_cost = Number::new(1, 2); // 0.01
 
-    // The premise: the pro-rata's PRODUCT does not fit, while its answer does.
-    assert!(
-        proceeds.checked_mul(units).is_none(),
-        "this test is pointless unless the intermediate product overflows"
-    );
+    assert_eq!(&proceeds * &units, dec("500000000000000000000000000000"));
 
     let mut engine = BookingEngine::with_method(BookingMethod::Fifo);
 
@@ -29,17 +25,17 @@ fn a_total_price_gain_survives_an_overflowing_intermediate_product() {
         "buy",
     )
     .with_synthesized_posting(
-        Posting::new("Assets:Stock", Amount::new(units, "CORP")).with_cost(
+        Posting::new("Assets:Stock", Amount::new(units.clone(), "CORP")).with_cost(
             CostSpec::empty()
                 .with_number(CostNumber::PerUnit {
-                    value: per_unit_cost,
+                    value: per_unit_cost.clone(),
                 })
                 .with_currency("USD"),
         ),
     )
     .with_synthesized_posting(Posting::new(
         "Assets:Cash",
-        Amount::new(-(units * per_unit_cost), "USD"),
+        Amount::new(-(units.clone() * per_unit_cost.clone()), "USD"),
     ));
     engine.apply(&buy).expect("the buy fits");
 
@@ -49,11 +45,14 @@ fn a_total_price_gain_survives_an_overflowing_intermediate_product() {
         "sell at a total price",
     )
     .with_synthesized_posting(
-        Posting::new("Assets:Stock", Amount::new(-units, "CORP"))
+        Posting::new("Assets:Stock", Amount::new(-units.clone(), "CORP"))
             .with_cost(CostSpec::empty())
-            .with_price(PriceAnnotation::total(Amount::new(proceeds, "USD"))),
+            .with_price(PriceAnnotation::total(Amount::new(proceeds.clone(), "USD"))),
     )
-    .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(proceeds, "USD")));
+    .with_synthesized_posting(Posting::new(
+        "Assets:Cash",
+        Amount::new(proceeds.clone(), "USD"),
+    ));
 
     let booked = engine
         .book(&sell)

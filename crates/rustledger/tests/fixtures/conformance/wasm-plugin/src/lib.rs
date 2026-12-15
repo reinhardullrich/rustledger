@@ -9,7 +9,7 @@
 //! returns every directive as a modification instead of keeping it, so
 //! each one makes the full trip through the wire and back (#2573).
 //! A ledger titled `conformance inputs` makes it also report the ledger's
-//! tolerance options and the postings booking interpolated, as the plugin
+//! postings that booking interpolated, as the plugin
 //! receives them (#2653); a title, not a config string, so it works through
 //! `check --plugin` too, which passes no config.
 
@@ -34,15 +34,7 @@ fn misbehave(mode: Option<&str>) {
     }
 }
 
-/// What `inputs` reports: the tolerance options and the interpolated
-/// postings, as `narration/account`.
 fn inputs(input: &PluginInput) -> String {
-    let options = &input.options;
-    let defaults: Vec<String> = options
-        .inferred_tolerance_default
-        .iter()
-        .map(|(currency, number)| format!("{currency}={number}"))
-        .collect();
     let marked: Vec<String> = input
         .directives
         .iter()
@@ -57,14 +49,7 @@ fn inputs(input: &PluginInput) -> String {
                 .map(move |p| format!("{}/{}", txn.narration, p.account))
         })
         .collect();
-    format!(
-        "conformance: WASM plugin options: tolerance defaults [{}], multiplier {}, \
-         from cost {}; interpolated: {}",
-        defaults.join(", "),
-        options.tolerance_multiplier,
-        options.infer_tolerance_from_cost,
-        marked.join(", ")
-    )
+    format!("conformance: WASM interpolated: {}", marked.join(", "))
 }
 
 fn process(input: PluginInput) -> PluginOutput {

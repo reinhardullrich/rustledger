@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use format_num_pattern::{Locale, NumberFormat, NumberSymbols, fmt_to};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 #[cfg(test)]
 use std::str::FromStr;
 use std::{fmt::Display, ops::Neg};
@@ -162,17 +162,58 @@ impl CsvConfig {
     ///
     /// Returns an error if `amount_format` is set to an invalid pattern.
     pub fn compile_amount_format(&self) -> Result<AmountFormat> {
-        Ok(match (&self.amount_format, &self.amount_locale) {
-            (None, None) => AmountFormat::Symbols(NumberSymbols::monetary(Locale::POSIX)),
-            (None, Some(locale)) => AmountFormat::Symbols(NumberSymbols::monetary(*locale)),
-            (Some(fmt), None) => AmountFormat::Format(
-                NumberFormat::new(fmt).with_context(|| "invalid amount_format")?,
-            ),
-            (Some(fmt), Some(locale)) => AmountFormat::Format(
-                NumberFormat::news(fmt, NumberSymbols::monetary(*locale))
-                    .with_context(|| "invalid number format")?,
-            ),
-        })
+        let Some(pattern) = self.amount_format.as_deref() else {
+            return Ok(AmountFormat::Symbols(NumberSymbols::monetary(
+                self.amount_locale.unwrap_or(Locale::POSIX),
+            )));
+        };
+        let mut symbols = self
+            .amount_locale
+            .map_or_else(NumberSymbols::new, NumberSymbols::monetary);
+        // The pattern library always uses ',' for grouping and '.' for
+        // decimals. Translate the documented localized form "#.##0,00".
+        let normalized;
+        let pattern = if let Some((whole, fraction)) = pattern.rsplit_once(',')
+            && whole.contains('.')
+            && !whole.contains(',')
+            && !fraction.contains('.')
+            && !pattern.contains('\\')
+        {
+            anyhow::ensure!(
+                matches!(self.amount_locale, None | Some(Locale::POSIX))
+                    || (symbols.decimal_sep == ',' && symbols.decimal_grp == Some('.')),
+                "amount_format conflicts with amount_locale"
+            );
+            symbols.decimal_sep = ',';
+            symbols.decimal_grp = Some('.');
+            normalized = format!("{}.{fraction}", whole.replace('.', ","));
+            normalized.as_str()
+        } else {
+            // With no group symbol the library consumes any character at
+            // that position. Use the same fallback as parse_with_symbols.
+            if symbols.decimal_grp.is_none() && symbols.decimal_sep == '.' {
+                symbols.decimal_grp = Some(',');
+            }
+            pattern
+        };
+        // A single comma followed by two places is easily mistaken for
+        // a decimal point. Never silently interpret e.g. 0,00 as grouping.
+        if !pattern.contains(['.', ':', '\\'])
+            && let Some((whole, places)) = pattern.split_once(',')
+            && !whole.is_empty()
+            && places
+                .chars()
+                .take_while(|c| matches!(c, '0' | '#' | '9'))
+                .count()
+                == 2
+        {
+            anyhow::bail!(
+                "ambiguous amount_format: use 0.00 with amount_locale for a decimal comma"
+            );
+        }
+        Ok(AmountFormat::Format(
+            NumberFormat::news(pattern, symbols).context("invalid amount_format")?,
+        ))
     }
 }
 
@@ -196,7 +237,7 @@ pub enum AmountFormat {
 
 // Do not replace with `format_num_pattern::core::parse_sym`: its `clean_num` strips post-decimal
 // leading zeros, so "0.00" fails and "0.01" silently parses as 0.1. See issue #972.
-fn parse_with_symbols(s: &str, sym: &NumberSymbols) -> Result<Decimal> {
+fn parse_with_symbols(s: &str, sym: &NumberSymbols) -> Result<Number> {
     let mut body = s.trim();
     let parens = body.starts_with('(') && body.ends_with(')');
     if parens {
@@ -268,12 +309,63 @@ fn parse_with_symbols(s: &str, sym: &NumberSymbols) -> Result<Decimal> {
         buf.push('.');
         buf.push_str(fraction);
     }
-    Decimal::from_str_exact(&buf).context("invalid or inexact amount")
+    Number::from_str_exact(&buf).context("invalid or inexact amount")
 }
 
 impl AmountFormat {
+    /// Check currency evidence before parsing strips it. A locale specifies
+    /// separators even on multi-currency statements, so only check a symbol
+    /// when the cell actually contains it.
+    pub(crate) fn parse_csv(
+        &self,
+        cell: &str,
+        currency: &str,
+        locale: Option<Locale>,
+    ) -> Result<Number> {
+        let amount = self.parse(cell)?;
+        let symbols = match self {
+            Self::Symbols(symbols) => symbols,
+            Self::Format(pattern) => pattern.sym(),
+        };
+        let local = symbols.currency_sym.as_str();
+        // A local marker such as R$ must be matched before the bare $.
+        if let Some(marker) = [local, "€", "£", "¥", "$"]
+            .into_iter()
+            .find(|m| !m.is_empty() && cell.contains(*m))
+        {
+            let matches = match marker {
+                "€" => currency == "EUR",
+                "£" => currency == "GBP",
+                "¥" => matches!(currency, "JPY" | "CNY"),
+                "$" => matches!(
+                    currency,
+                    "USD" | "CAD" | "AUD" | "NZD" | "SGD" | "HKD" | "MXN"
+                ),
+                _ => marker == currency,
+            };
+            let locale_matches = marker == local
+                && locale.is_some_and(|l| {
+                    NumberSymbols::int_monetary(l).currency_sym.as_str().trim() == currency
+                });
+            anyhow::ensure!(
+                matches || locale_matches,
+                "currency symbol {marker} conflicts with {currency}"
+            );
+        }
+        // An ISO code can precede DR/CR, a closing parenthesis or a trailing sign.
+        for code in cell.split(|c: char| !c.is_ascii_alphabetic()) {
+            if code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()) {
+                anyhow::ensure!(
+                    code == currency,
+                    "amount currency {code} conflicts with {currency}"
+                );
+            }
+        }
+        Ok(amount)
+    }
+
     /// Attempt to parse a string using the given format.
-    pub fn parse(&self, amount: &str) -> Result<Decimal> {
+    pub fn parse(&self, amount: &str) -> Result<Number> {
         let trimmed = amount.trim();
 
         // DR/CR accounting suffix (e.g. "5.00 DR" debit → negative, "5.00 CR"
@@ -308,7 +400,7 @@ impl AmountFormat {
         self.parse_number(trimmed)
     }
 
-    fn parse_number(&self, trimmed: &str) -> Result<Decimal> {
+    fn parse_number(&self, trimmed: &str) -> Result<Number> {
         // Trailing-minus negative convention ("50.00-"), emitted by some bank
         // and mainframe CSV exports. Strip the trailing sign and negate after
         // parsing, since the underlying numeric parsers reject a trailing '-'.
@@ -333,10 +425,40 @@ impl AmountFormat {
             }
         }
 
-        let value: Decimal = match self {
+        let value: Number = match self {
             Self::Symbols(number_symbols) => parse_with_symbols(to_parse, number_symbols)
                 .with_context(|| format!("unable to parse using symbols: {number_symbols:?}"))?,
             Self::Format(number_format) => {
+                // unmap_num also accepts a prefix ending partway through
+                // a group. Check each group that the input actually starts.
+                let sym = number_format.sym();
+                if let Some(group) = sym.decimal_grp
+                    && to_parse.contains([group, ' '])
+                {
+                    let pattern = number_format.to_string();
+                    let whole = pattern.split(['.', ':']).next().unwrap_or_default();
+                    if whole.contains(',') {
+                        let integer = to_parse.split(sym.decimal_sep).next().unwrap_or_default();
+                        let digits =
+                            integer.trim_matches(|c: char| !c.is_ascii_digit() && c != group);
+                        anyhow::ensure!(
+                            group == ' ' || !digits.contains(' '),
+                            "invalid digit grouping"
+                        );
+                        for (part, slots) in
+                            digits.split(group).skip(1).zip(whole.split(',').skip(1))
+                        {
+                            let width = slots
+                                .chars()
+                                .take_while(|c| matches!(c, '0' | '#' | '9'))
+                                .count();
+                            anyhow::ensure!(
+                                part.len() == width && part.bytes().all(|b| b.is_ascii_digit()),
+                                "incomplete digit group in amount"
+                            );
+                        }
+                    }
+                }
                 let mut raw = String::new();
                 format_num_pattern::core::unmap_num(
                     to_parse,
@@ -345,7 +467,30 @@ impl AmountFormat {
                     &mut raw,
                 )
                 .with_context(|| format!("unable to parse using given format: {number_format}"))?;
-                Decimal::from_str_exact(&raw).context("invalid or inexact formatted amount")?
+                // unmap_num can ignore a suffix or consume a digit or space
+                // as a separator. Map the exact digit string back through the
+                // pattern to check field width and spaces, without rounding.
+                let mut mapped = String::new();
+                format_num_pattern::core::map_num::<_, true>(
+                    &raw,
+                    number_format,
+                    number_format.sym(),
+                    &mut mapped,
+                )
+                .with_context(|| format!("amount does not fit format {number_format}"))?;
+                anyhow::ensure!(
+                    to_parse.chars().count() <= mapped.chars().count()
+                        && to_parse
+                            .chars()
+                            .zip(mapped.chars())
+                            .all(|(c, expected)| c != ' ' || expected == ' ')
+                        && to_parse
+                            .bytes()
+                            .filter(u8::is_ascii_digit)
+                            .eq(raw.bytes().filter(u8::is_ascii_digit)),
+                    "amount does not fit format {number_format}"
+                );
+                Number::from_str_exact(&raw).context("invalid or inexact formatted amount")?
             }
         };
 
@@ -362,15 +507,19 @@ impl AmountFormat {
         }
     }
 
-    /// Apply formatting to a decimal amount, making it printable.
-    pub const fn apply(&self, amount: Decimal) -> FormattedAmount<'_> {
+    /// Apply formatting to an amount, making it printable.
+    pub const fn apply(&self, amount: Number) -> FormattedAmount<'_> {
         FormattedAmount {
             amount,
             formatter: self,
         }
     }
 
-    fn fmt_into<W: core::fmt::Write>(&self, amount: Decimal, writer: &mut W) {
+    fn fmt_into<W: core::fmt::Write>(&self, amount: Number, writer: &mut W) {
+        if amount.coefficient().is_none() {
+            let _ = write!(writer, "{amount}");
+            return;
+        }
         match self {
             Self::Symbols(number_symbols) => fmt_to(
                 amount,
@@ -382,16 +531,16 @@ impl AmountFormat {
     }
 }
 
-/// Formatted wrapper around a decimal, making it printable.
+/// Formatted wrapper around a number, making it printable.
 #[derive(Debug, Clone)]
 pub struct FormattedAmount<'a> {
-    amount: Decimal,
+    amount: Number,
     formatter: &'a AmountFormat,
 }
 
 impl Display for FormattedAmount<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.formatter.fmt_into(self.amount, f);
+        self.formatter.fmt_into(self.amount.clone(), f);
         Ok(())
     }
 }
@@ -655,6 +804,90 @@ impl Default for CsvConfigBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_csv_rejects_short_or_missing_digit_groups() {
+        for (pattern, valid, invalid) in [
+            (
+                "0,000.00",
+                "1,234.56",
+                ["1,23", "1 23", "1,2", "1, 2", "1,"],
+            ),
+            (
+                "#.##0,00",
+                "1.234,56",
+                ["1.23", "1 23", "1.2", "1. 2", "1."],
+            ),
+        ] {
+            let config = CsvConfig {
+                amount_format: Some(pattern.into()),
+                ..CsvConfig::default()
+            };
+            let format = config.compile_amount_format().unwrap();
+            assert_eq!(format.parse(valid).unwrap(), Number::new(123456, 2));
+            for cell in invalid {
+                assert!(format.parse(cell).is_err(), "{pattern} accepted {cell}");
+            }
+        }
+        let ambiguous = CsvConfig {
+            amount_format: Some("0,00".into()),
+            ..CsvConfig::default()
+        };
+        assert!(ambiguous.compile_amount_format().is_err());
+    }
+
+    #[test]
+    fn formatted_amounts_preserve_the_decimal_position() {
+        let compile = |pattern: &str, locale| {
+            CsvConfig {
+                amount_format: Some(pattern.to_owned()),
+                amount_locale: Some(locale),
+                ..CsvConfig::default()
+            }
+            .compile_amount_format()
+        };
+        let expected = Number::from_str_exact("1234.56").unwrap();
+        for (pattern, locale, cell) in [
+            ("0,000.00", Locale::POSIX, "1,234.56"),
+            ("0,000.00", Locale::de_DE, "1.234,56"),
+            ("#.##0,00", Locale::de_DE, "1.234,56"),
+            ("#.##0,00", Locale::POSIX, "1.234,56"),
+        ] {
+            assert_eq!(
+                compile(pattern, locale).unwrap().parse(cell).unwrap(),
+                expected
+            );
+        }
+        let grouped = compile("0,000.00", Locale::POSIX).unwrap();
+        for malformed in ["1x234.56", "11234.56", "1.234.56", "1,234 56", "1 234.56"] {
+            assert!(grouped.parse(malformed).is_err(), "{malformed}");
+        }
+        for pattern in ["0.00", "0.##"] {
+            let format = compile(pattern, Locale::POSIX).unwrap();
+            assert!(format.parse("1 23").is_err());
+            assert!(format.parse("1. 2").is_err());
+            assert_eq!(format.parse("1.2").unwrap(), Number::new(12, 1));
+        }
+        let spaced = compile("0 000.00", Locale::POSIX).unwrap();
+        assert_eq!(spaced.parse("1 234.56").unwrap(), expected);
+        assert!(compile("#.##0,00", Locale::en_US).is_err());
+    }
+
+    #[test]
+    fn local_currency_symbol_takes_precedence_over_dollar_sign() {
+        let locale = Some(Locale::pt_BR);
+        let format = CsvConfig {
+            amount_locale: locale,
+            ..CsvConfig::default()
+        }
+        .compile_amount_format()
+        .unwrap();
+        assert_eq!(
+            format.parse_csv("R$1,23", "BRL", locale).unwrap(),
+            Number::from_str_exact("1.23").unwrap()
+        );
+        assert!(format.parse_csv("R$1,23", "USD", locale).is_err());
+    }
 
     // ========== CsvConfig Default Tests ==========
 
@@ -932,11 +1165,11 @@ mod tests {
         let ours = AmountFormat::default()
             .parse(s)
             .unwrap_or_else(|e| panic!("default parser rejected {s:?}: {e:?}"));
-        let oracle = Decimal::from_str(s)
-            .unwrap_or_else(|e| panic!("oracle Decimal::from_str rejected {s:?}: {e:?}"));
+        let oracle = Number::from_str(s)
+            .unwrap_or_else(|e| panic!("oracle Number::from_str rejected {s:?}: {e:?}"));
         assert_eq!(
             ours, oracle,
-            "default parser disagreed with Decimal::from_str on {s:?}"
+            "default parser disagreed with Number::from_str on {s:?}"
         );
     }
 
@@ -991,47 +1224,48 @@ mod tests {
             "3 CR DR",
             "$+3 DR",
             "$+3-",
-            "1.00000000000000000000000000001",
+            "1.00000000000000000000000000001.1",
         ] {
             assert!(f.parse(bad).is_err(), "{bad}");
         }
-        assert_eq!(f.parse("−23.40").unwrap(), Decimal::new(-2340, 2));
+        assert_eq!(f.parse("−23.40").unwrap(), Number::new(-2340, 2));
+        assert_eq!(
+            f.parse("1.00000000000000000000000000001").unwrap(),
+            Number::ONE + Number::new(1, 29)
+        );
     }
 
     #[test]
     fn parse_default_zero_amount_succeeds() {
         // Direct regression for issue #972 reporter's case.
-        assert_eq!(
-            AmountFormat::default().parse("0.00").unwrap(),
-            Decimal::ZERO
-        );
+        assert_eq!(AmountFormat::default().parse("0.00").unwrap(), Number::ZERO);
     }
 
     #[test]
     fn parse_default_one_cent_is_not_ten_cents() {
         // The silent-corruption case: the buggy parser returned 0.1 for "0.01".
         let v = AmountFormat::default().parse("0.01").unwrap();
-        assert_eq!(v, Decimal::from_str("0.01").unwrap());
-        assert_ne!(v, Decimal::from_str("0.1").unwrap());
+        assert_eq!(v, Number::from_str("0.01").unwrap());
+        assert_ne!(v, Number::from_str("0.1").unwrap());
     }
 
     #[test]
     fn parse_default_negative_one_cent() {
         let v = AmountFormat::default().parse("-0.01").unwrap();
-        assert_eq!(v, Decimal::from_str("-0.01").unwrap());
+        assert_eq!(v, Number::from_str("-0.01").unwrap());
     }
 
     #[test]
     fn parse_default_sub_cent() {
         let v = AmountFormat::default().parse("0.001").unwrap();
-        assert_eq!(v, Decimal::from_str("0.001").unwrap());
+        assert_eq!(v, Number::from_str("0.001").unwrap());
     }
 
     #[test]
     fn parse_default_parens_as_negative() {
         // Accountancy convention: (123.45) means -123.45.
         let v = AmountFormat::default().parse("(0.01)").unwrap();
-        assert_eq!(v, Decimal::from_str("-0.01").unwrap());
+        assert_eq!(v, Number::from_str("-0.01").unwrap());
     }
 
     #[test]
@@ -1041,28 +1275,28 @@ mod tests {
         let f = AmountFormat::default();
         assert_eq!(
             f.parse("5.00 DR").unwrap(),
-            Decimal::from_str("-5.00").unwrap()
+            Number::from_str("-5.00").unwrap()
         );
         assert_eq!(
             f.parse("5.00 CR").unwrap(),
-            Decimal::from_str("5.00").unwrap()
+            Number::from_str("5.00").unwrap()
         );
-        assert_eq!(f.parse("100CR").unwrap(), Decimal::from(100));
-        assert_eq!(f.parse("100dr").unwrap(), Decimal::from(-100));
+        assert_eq!(f.parse("100CR").unwrap(), Number::from(100));
+        assert_eq!(f.parse("100dr").unwrap(), Number::from(-100));
         assert_eq!(
             f.parse("1,234.56 DR").unwrap(),
-            Decimal::from_str("-1234.56").unwrap()
+            Number::from_str("-1234.56").unwrap()
         );
         // DR forces negative even if the magnitude is written negative.
         assert_eq!(
             f.parse("-5.00 DR").unwrap(),
-            Decimal::from_str("-5.00").unwrap()
+            Number::from_str("-5.00").unwrap()
         );
         // A currency code that merely ends in DR/CR letters (preceded by a
         // letter, not a digit/space) is NOT the marker — it parses positive,
         // not sign-flipped. e.g. XDR (IMF SDR), SCR (Seychelles rupee).
-        assert_eq!(f.parse("100 XDR").unwrap(), Decimal::from(100));
-        assert_eq!(f.parse("100 SCR").unwrap(), Decimal::from(100));
+        assert_eq!(f.parse("100 XDR").unwrap(), Number::from(100));
+        assert_eq!(f.parse("100 SCR").unwrap(), Number::from(100));
         // Bare markers (no number) fail.
         assert!(f.parse("DR").is_err());
         assert!(f.parse("CR").is_err());
@@ -1074,23 +1308,23 @@ mod tests {
         let f = AmountFormat::default();
         assert_eq!(
             f.parse("50.00-").unwrap(),
-            Decimal::from_str("-50.00").unwrap()
+            Number::from_str("-50.00").unwrap()
         );
         assert_eq!(
             f.parse("1,234.56-").unwrap(),
-            Decimal::from_str("-1234.56").unwrap()
+            Number::from_str("-1234.56").unwrap()
         );
         // A lone "-" is not a number.
         assert!(f.parse("-").is_err());
         // Leading minus still works and isn't double-negated.
         assert_eq!(
             f.parse("-50.00").unwrap(),
-            Decimal::from_str("-50.00").unwrap()
+            Number::from_str("-50.00").unwrap()
         );
         // Plain positive unaffected.
         assert_eq!(
             f.parse("50.00").unwrap(),
-            Decimal::from_str("50.00").unwrap()
+            Number::from_str("50.00").unwrap()
         );
         // Both leading and trailing minus is ambiguous → rejected, not flipped
         // to positive.
@@ -1102,7 +1336,7 @@ mod tests {
     fn parse_default_drops_currency_symbols_and_grouping() {
         // The default parser accepts a currency prefix and valid grouping.
         let v = AmountFormat::default().parse("$1,234.56").unwrap();
-        assert_eq!(v, Decimal::from_str("1234.56").unwrap());
+        assert_eq!(v, Number::from_str("1234.56").unwrap());
     }
 
     #[test]
@@ -1110,7 +1344,7 @@ mod tests {
         // de_DE uses ',' as decimal separator and '.' as grouping. "1.234,56" -> 1234.56.
         let f = AmountFormat::Symbols(NumberSymbols::monetary(Locale::de_DE));
         let v = f.parse("1.234,56").unwrap();
-        assert_eq!(v, Decimal::from_str("1234.56").unwrap());
+        assert_eq!(v, Number::from_str("1234.56").unwrap());
     }
 
     #[test]
@@ -1118,7 +1352,7 @@ mod tests {
         // The same bug class would corrupt sub-unit German amounts: "0,01" must not become 0,1.
         let f = AmountFormat::Symbols(NumberSymbols::monetary(Locale::de_DE));
         let v = f.parse("0,01").unwrap();
-        assert_eq!(v, Decimal::from_str("0.01").unwrap());
+        assert_eq!(v, Number::from_str("0.01").unwrap());
     }
 
     #[test]
@@ -1130,7 +1364,7 @@ mod tests {
         sym.negative_sym = '\u{2212}';
         let f = AmountFormat::Symbols(sym);
         let v = f.parse("-0.01").unwrap();
-        assert_eq!(v, Decimal::from_str("-0.01").unwrap());
+        assert_eq!(v, Number::from_str("-0.01").unwrap());
     }
 
     proptest::proptest! {
@@ -1141,7 +1375,7 @@ mod tests {
             mantissa in i64::MIN..=i64::MAX,
             scale in 0u32..=9
         ) {
-            let original = Decimal::new(mantissa, scale);
+            let original = Number::new(mantissa, scale);
             let s = original.to_string();
             let parsed = AmountFormat::default().parse(&s).unwrap();
             proptest::prop_assert_eq!(parsed, original);

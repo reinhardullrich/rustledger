@@ -1,81 +1,60 @@
-//! `prorate` must be exact where it can be, correctly rounded where it
-//! cannot, and must never hand back a number that is simply wrong (#2346).
+//! Proration preserves exact shares, including repeating fractions.
 
 use rustledger_booking::prorate;
-use rustledger_core::Decimal;
+use rustledger_core::Number;
 
-fn dec(s: &str) -> Decimal {
-    Decimal::from_str_exact(s).expect("literal parses")
+fn dec(s: &str) -> Number {
+    Number::from_str_exact(s).expect("literal parses")
 }
 
 #[test]
 fn multiplies_first_so_a_whole_share_stays_exact() {
-    // The reason multiply-before-divide is the fast path. Dividing first gives
-    // 0.333...(28 digits), and multiplying back by 3 lands on 0.999...9 — a
-    // share of the WHOLE that is not the whole.
+    // Three thirds must reconstruct the whole amount exactly.
     assert_eq!(
-        prorate(Decimal::ONE, Decimal::from(3), Decimal::from(3)),
-        Some(Decimal::ONE)
+        prorate(Number::ONE, Number::from(3), Number::from(3)),
+        Some(Number::ONE)
     );
     assert_eq!(
-        prorate(Decimal::from(10), Decimal::from(3), Decimal::from(4)),
+        prorate(Number::from(10), Number::from(3), Number::from(4)),
         Some(dec("7.5"))
     );
 }
 
 #[test]
-fn computes_a_share_whose_intermediate_product_overflows() {
+fn computes_a_share_with_a_wide_intermediate_product() {
     let value = dec("500000000000000"); // 5e14
     let units = dec("1000000000000000"); // 1e15
-    assert!(
-        value.checked_mul(units).is_none(),
-        "the premise of this test is that the PRODUCT does not fit"
-    );
+    assert!((&value * &units).coefficient().is_none());
 
-    let share = prorate(value, units, units).expect("a representable share");
+    let share = prorate(value.clone(), units.clone(), units).expect("a representable share");
     assert_eq!(share, value);
-    // On the rendering, not just the value: `Decimal` equality ignores scale,
-    // so `assert_eq!` alone passed while the first version returned
-    // `500000000000000.00` — two trailing zeros its divide-first fallback
-    // invented. They would reach the capgains CSV and JSON exports, which emit
-    // the `Decimal` verbatim; TEXT renders through `DisplayContext` at display
-    // precision and would not show them.
     assert_eq!(share.to_string(), "500000000000000");
 }
 
-/// The bug in the first version of this function, and the reason it is not a
-/// divide-first fallback.
-///
-/// When the product overflows, dividing first can UNDERFLOW: `2 / MAX` is
-/// about `2.5e-29`, below `Decimal`'s `1e-28` floor, so it becomes zero and the
-/// share comes back `Some(0)`. Not an error — a wrong answer, presented as
-/// valid. Each operand order fails on one of these two inputs, so both are
-/// pinned.
 #[test]
-fn never_returns_an_underflowed_zero_for_a_nonzero_share() {
+fn cancellation_is_exact_in_either_operand_order() {
     assert_eq!(
-        prorate(Decimal::from(2), Decimal::MAX, Decimal::MAX),
-        Some(Decimal::from(2)),
-        "dividing `value` first underflows here"
+        prorate(Number::from(2), Number::MAX, Number::MAX),
+        Some(Number::from(2)),
+        "the value cancels"
     );
     assert_eq!(
-        prorate(Decimal::MAX, Decimal::from(2), Decimal::MAX),
-        Some(Decimal::from(2)),
-        "dividing `num` first underflows here"
+        prorate(Number::MAX, Number::from(2), Number::MAX),
+        Some(Number::from(2)),
+        "the numerator cancels"
     );
 }
 
 #[test]
-fn refuses_rather_than_inventing_a_share() {
+fn only_zero_denominators_are_undefined() {
     assert_eq!(
-        prorate(Decimal::ONE, Decimal::ONE, Decimal::ZERO),
+        prorate(Number::ONE, Number::ONE, Number::ZERO),
         None,
         "a zero denominator has no share to report"
     );
     assert_eq!(
-        prorate(Decimal::MAX, Decimal::MAX, Decimal::ONE),
-        None,
-        "a share beyond Decimal's range is refused, not clamped"
+        prorate(Number::MAX, Number::MAX, Number::ONE),
+        Some(Number::MAX * Number::MAX)
     );
 }
 
@@ -100,19 +79,12 @@ fn shares_take_pythons_ideal_exponent_scale() {
     }
 }
 
-/// ...and so does the exact `BigDecimal` path, which cannot reach
-/// `checked_div_python_scale` because its product does not fit in a `Decimal`.
-///
-/// It gets there through `with_ideal_scale`, applied to an exact share. It does
-/// NOT get there on its own: `BigDecimal`'s division happens to land on the
-/// ideal exponent at small scales (the first two rows would pass without the
-/// helper), which is what a nine-case sample once suggested, but the third row
-/// — an ordinary 18-decimal token split — comes out `0.25` where Python gives
-/// `0.250000000000000000`. All expected values are Python's.
+/// The Python display fixtures also apply to wide products. Check that
+/// multiplying the resulting share by its denominator restores the full product.
 #[test]
 fn the_exact_slow_path_takes_the_same_scale() {
     for (v, n, d, python) in [
-        // Product 5e29: overflows.
+        // Product 5e29 requires a wide intermediate.
         (
             "500000000000000.00",
             "1000000000000000",
@@ -125,7 +97,7 @@ fn the_exact_slow_path_takes_the_same_scale() {
             "1000000000000000",
             "500000000000000",
         ),
-        // Product needs 36 decimal places: rounded, so not exact.
+        // The product is exact even when the input scales add up to 36.
         (
             "0.500000000000000000",
             "1.000000000000000000",
@@ -133,48 +105,34 @@ fn the_exact_slow_path_takes_the_same_scale() {
             "0.250000000000000000",
         ),
     ] {
-        let product = dec(v).checked_mul(dec(n));
-        assert!(
-            product.is_none_or(|p| p.scale() != dec(v).scale() + dec(n).scale()),
-            "premise: {v} * {n} cannot take the fast path"
-        );
         let share = prorate(dec(v), dec(n), dec(d)).expect("representable");
+        assert_eq!(&share * dec(d), dec(v) * dec(n));
         assert_eq!(share.to_string(), python, "{v} * {n} / {d}");
     }
 }
 
-/// An INEXACT share keeps `rust_decimal`'s precision, which is a deliberate
-/// deviation from Python and is pinned as one (AGENTS.md, "Checklist for a
-/// deliberate Python deviation").
-///
-/// Python rounds these to its 28-significant-digit context; `rust_decimal`
-/// keeps up to 29. #2349's scale fix must not reach into them: the
-/// ideal-exponent step only strips trailing zeros, and an inexact
-/// `rust_decimal` quotient never has one. If this ever fails because someone
-/// switched to Python's 28-digit rounding, that is a behavior change to make on
-/// purpose, not a side effect to accept.
 #[test]
-fn inexact_shares_keep_rust_decimals_precision() {
+fn recurring_shares_keep_exact_fractions() {
     for (v, n, d, rledger, python) in [
         (
             "100",
             "1",
             "3",
-            "33.333333333333333333333333333",
+            "(100 / 3)",
             "33.33333333333333333333333333",
         ),
         (
             "900",
             "1",
             "7",
-            "128.57142857142857142857142857",
+            "(900 / 7)",
             "128.5714285714285714285714286",
         ),
         (
             "10.00",
             "1",
             "3",
-            "3.3333333333333333333333333333",
+            "(10 / 3)",
             "3.333333333333333333333333333",
         ),
     ] {
@@ -211,16 +169,9 @@ fn a_negative_ideal_scale_is_written_out_not_in_exponent_form() {
     }
 }
 
-/// The bottom of the range, on the FAST path.
-///
-/// `checked_mul` does not fail when the product needs more than 28 decimal
-/// places; it rounds and returns `Some`, and for a small product that rounding
-/// is to zero. Before the exactness check these came back `Some(0)` — a
-/// representable share presented as nothing. The expected values are Python's
-/// `decimal` at 60 digits of precision. The second row is 18-decimal token
-/// dust, the shape an ERC-20 ledger produces.
+/// Includes a token with 18 fractional places.
 #[test]
-fn a_product_rounded_to_zero_does_not_become_a_zero_share() {
+fn tiny_products_preserve_nonzero_shares() {
     for (v, n, d, python) in [
         (
             "0.0000000000000001",
@@ -241,50 +192,23 @@ fn a_product_rounded_to_zero_does_not_become_a_zero_share() {
             "0.00000000000000000015",
         ),
     ] {
-        assert!(
-            dec(v).checked_mul(dec(n)).is_some_and(|p| p.is_zero()),
-            "premise: checked_mul silently rounds {v} * {n} to zero"
-        );
+        assert!(!(dec(v) * dec(n)).is_zero());
         let share = prorate(dec(v), dec(n), dec(d)).expect("representable");
         assert_eq!(share, dec(python), "{v} * {n} / {d}");
         assert!(!share.is_zero());
     }
 }
 
-/// The exact path gives only an EXACT share the ideal scale. An inexact one
-/// keeps its rounded digits, trailing zeros included.
-///
-/// `with_ideal_scale` normalizes first, which is right for an exact share and
-/// wrong for an inexact one: the zeros at the end of a rounded result are the
-/// rounding, not padding. About one inexact exact-path share in ten ends in a
-/// zero (1,978 of 19,997 measured on this shape). This one is correctly rounded
-/// at 28 places; Python, which rounds the product and then the quotient to 28
-/// significant digits, prints the same value at 27 (`0.250000000002500000250000000`).
-/// Without the exactness gate, `with_ideal_scale` normalizes it and re-pads to
-/// the ideal scale, giving `0.25000000000250000025000000000`: the same value,
-/// but its trailing zeros would then be padding rather than rounding, a claim
-/// of precision the computation never had.
 #[test]
-fn an_inexact_exact_path_share_keeps_its_rounded_digits() {
+fn wide_share_keeps_every_digit() {
     let (v, n, d) = (dec("1.000000000000000001"), dec("1.00000000001"), dec("4"));
-    assert!(
-        v.checked_mul(n)
-            .is_none_or(|p| p.scale() != v.scale() + n.scale()),
-        "premise: 18 + 11 decimal places cannot take the fast path"
-    );
+    assert!((&v * &n).coefficient().is_none());
     let share = prorate(v, n, d).expect("representable");
-    assert_eq!(share.to_string(), "0.2500000000025000002500000000");
+    assert_eq!(share, dec("0.2500000000025000002500000000025"));
 }
 
-/// A realistic path to an out-of-range scale, pinned end to end.
-///
-/// 18-decimal lots sold by a posting written with one decimal place
-/// (`-2.5 TKN`), at an ETH total under 1: the ideal scale is `18 + 18 - 1 =
-/// 35`. Without the cap in `with_ideal_scale` the share came back at scale 29,
-/// a value `rust_decimal`'s `from_parts` panics on. It is rebuilt from its own
-/// parts here because that is the operation that would panic downstream.
 #[test]
-fn a_huge_ideal_scale_yields_a_valid_decimal() {
+fn prorated_share_keeps_all_written_places_on_reload() {
     let share = prorate(
         dec("0.623456789012345678"),
         dec("1.250000000000000000"),
@@ -292,51 +216,37 @@ fn a_huge_ideal_scale_yields_a_valid_decimal() {
     )
     .expect("representable");
     assert_eq!(share, dec("0.311728394506172839"), "value is exact");
-    assert!(
-        share.scale() <= Decimal::MAX_SCALE,
-        "scale {}",
-        share.scale()
-    );
-    let m = share.mantissa().unsigned_abs();
-    #[allow(clippy::cast_possible_truncation)]
-    let rebuilt = Decimal::from_parts(
-        m as u32,
-        (m >> 32) as u32,
-        (m >> 64) as u32,
-        false,
-        share.scale(),
-    );
+    // 18 + 18 - 1 fractional places, including 17 trailing zeros.
+    let text = format!("0.311728394506172839{}", "0".repeat(17));
+    assert_eq!(share.scale(), 35);
+    assert_eq!(share.to_string(), text);
+    let rebuilt = dec(&text);
     assert_eq!(rebuilt, share);
+    assert_eq!(rebuilt.scale(), 35);
+    assert_eq!(
+        rebuilt * dec("2.5"),
+        dec("0.623456789012345678") * dec("1.25")
+    );
 }
 
-/// The differential proptest's shrunk case. The product `2e-28` is exact, so
-/// the fast path divides it, and `rust_decimal` breaks the tie at
-/// `5e-29` to EVEN, which is zero. A nonzero share must not come back as zero:
-/// the exact quotient rounded once, ties away from zero, is `1e-28`.
+/// A share of 5e-29 used to round to zero at the compact scale limit.
 #[test]
 fn test_prorate_half_floor_tie_is_not_rounded_to_zero() {
     let value = dec("0.0000000000000000000000001");
     let num = dec("0.002");
     let den = dec("4");
     assert_eq!(
-        value.checked_mul(num).and_then(|p| p.checked_div(den)),
-        Some(Decimal::ZERO),
-        "the premise: the fast path's own division rounds this tie to zero"
-    );
-    assert_eq!(
-        prorate(value, num, den),
-        Some(dec("0.0000000000000000000000000001"))
+        prorate(value.clone(), num.clone(), den.clone()),
+        Some(Number::new(5, 29))
     );
     assert_eq!(
         prorate(value, num, -den),
-        Some(dec("-0.0000000000000000000000000001")),
-        "the sign is kept on the rounded share"
+        Some(Number::new(-5, 29)),
+        "the sign is kept on the exact share"
     );
 }
 
-/// The older saved seed: the product `1e-29` needs 29 places and is rounded
-/// to zero by `checked_mul`, which the scale guard catches; the share `1e-28`
-/// is ordinary.
+/// A product with 29 fractional places yields a share with 28.
 #[test]
 fn test_prorate_product_below_the_floor_share_above_it() {
     assert_eq!(
@@ -349,20 +259,15 @@ fn test_prorate_product_below_the_floor_share_above_it() {
     );
 }
 
-/// The other side of the half-floor fall-through: a share genuinely below
-/// half of `1e-28` is still zero, from either path.
+/// Distinguish a tiny positive share from zero.
 #[test]
-fn test_prorate_share_below_half_the_floor_is_zero() {
+fn test_prorate_preserves_subfloor_values() {
     assert_eq!(
-        prorate(
-            dec("0.0000000000000000000000000001"),
-            Decimal::ONE,
-            dec("4")
-        ),
-        Some(Decimal::ZERO)
+        prorate(dec("0.0000000000000000000000000001"), Number::ONE, dec("4")),
+        Some(Number::new(25, 30))
     );
     assert_eq!(
-        prorate(Decimal::ZERO, Decimal::ONE, dec("4")),
-        Some(Decimal::ZERO)
+        prorate(Number::ZERO, Number::ONE, dec("4")),
+        Some(Number::ZERO)
     );
 }

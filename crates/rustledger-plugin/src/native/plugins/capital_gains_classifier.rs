@@ -19,8 +19,8 @@
 //! }"
 //! ```
 
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
 
@@ -276,12 +276,12 @@ fn process_long_short(input: PluginInput) -> PluginOutput {
                     .as_ref()
                     .and_then(|c| c.number.as_ref())
                     .and_then(|cn| cn.per_unit());
-                let missing_number = cost_number.is_none_or(|s| Decimal::from_str(s).is_err());
+                let missing_number = cost_number.is_none_or(|s| Number::from_str(s).is_err());
                 let units_number = p
                     .units
                     .as_ref()
-                    .and_then(|u| Decimal::from_str(&u.number).ok());
-                let missing_date = units_number.is_some_and(|n| n < Decimal::ZERO)
+                    .and_then(|u| Number::from_str(&u.number).ok());
+                let missing_date = units_number.is_some_and(|n| n < Number::ZERO)
                     && p.cost
                         .as_ref()
                         .and_then(|c| c.date.as_ref())
@@ -294,8 +294,8 @@ fn process_long_short(input: PluginInput) -> PluginOutput {
                 continue;
             }
 
-            let mut short_gains = Decimal::ZERO;
-            let mut long_gains = Decimal::ZERO;
+            let mut short_gains = Number::ZERO;
+            let mut long_gains = Number::ZERO;
 
             for posting in &reductions {
                 if let (Some(cost), Some(units), Some(price)) =
@@ -309,18 +309,18 @@ fn process_long_short(input: PluginInput) -> PluginOutput {
                         .number
                         .as_ref()
                         .and_then(|cn| cn.per_unit())
-                        .and_then(|s| Decimal::from_str(s).ok())
-                        .unwrap_or(Decimal::ZERO);
+                        .and_then(|s| Number::from_str(s).ok())
+                        .unwrap_or(Number::ZERO);
                     let price_number = price
                         .amount
                         .as_ref()
-                        .and_then(|a| Decimal::from_str(&a.number).ok())
-                        .unwrap_or(Decimal::ZERO);
-                    let units_number = Decimal::from_str(&units.number).unwrap_or(Decimal::ZERO);
+                        .and_then(|a| Number::from_str(&a.number).ok())
+                        .unwrap_or(Number::ZERO);
+                    let units_number = Number::from_str(&units.number).unwrap_or(Number::ZERO);
 
                     // The income posting's amount, sign and all: a gain
                     // credits (negative), a loss debits (positive).
-                    let gain = (price_number - cost_number) * units_number;
+                    let gain = (price_number - cost_number) * units_number.clone();
 
                     // Closing a written option or any short position is
                     // short-term whatever its holding period (US IRC
@@ -338,7 +338,7 @@ fn process_long_short(input: PluginInput) -> PluginOutput {
                     // acquisition's anniversary is Feb 28 (jiff clamps),
                     // as in reds' relativedelta. Same rule as the
                     // `capgains` report's `is_long_term`.
-                    let closes_short = units_number > Decimal::ZERO;
+                    let closes_short = units_number > Number::ZERO;
                     let is_long_term = !closes_short
                         && cost
                             .date
@@ -370,19 +370,19 @@ fn process_long_short(input: PluginInput) -> PluginOutput {
                 continue;
             }
 
-            let orig_sum: Decimal = orig_postings
+            let orig_sum: Number = orig_postings
                 .iter()
                 .filter_map(|p| p.units.as_ref())
-                .filter_map(|u| Decimal::from_str(&u.number).ok())
+                .filter_map(|u| Number::from_str(&u.number).ok())
                 .sum();
 
             // Adjust for rounding differences
-            let diff = orig_sum - (short_gains + long_gains);
-            if diff.abs() > Decimal::new(1, 6) {
-                let total = short_gains + long_gains;
-                if total != Decimal::ZERO {
-                    short_gains += (short_gains / total) * diff;
-                    long_gains += (long_gains / total) * diff;
+            let diff = orig_sum - (short_gains.clone() + long_gains.clone());
+            if diff.abs() > Number::new(1, 6) {
+                let total = short_gains.clone() + long_gains.clone();
+                if total != Number::ZERO {
+                    short_gains += (short_gains.clone() / total.clone()) * diff.clone();
+                    long_gains += (long_gains.clone() / total) * diff;
                 }
             }
 
@@ -396,7 +396,7 @@ fn process_long_short(input: PluginInput) -> PluginOutput {
 
             let template = orig_postings[0];
 
-            if short_gains != Decimal::ZERO {
+            if short_gains != Number::ZERO {
                 let new_account = template
                     .account
                     .replace(&config.account_to_replace, &config.short_replacement);
@@ -415,7 +415,7 @@ fn process_long_short(input: PluginInput) -> PluginOutput {
                 });
             }
 
-            if long_gains != Decimal::ZERO {
+            if long_gains != Number::ZERO {
                 let new_account = template
                     .account
                     .replace(&config.account_to_replace, &config.long_replacement);
@@ -505,7 +505,7 @@ fn process_gain_loss(input: PluginInput) -> PluginOutput {
             let Some(number) = posting
                 .units
                 .as_ref()
-                .and_then(|units| Decimal::from_str(&units.number).ok())
+                .and_then(|units| Number::from_str(&units.number).ok())
             else {
                 continue;
             };
@@ -536,7 +536,7 @@ fn process_gain_loss(input: PluginInput) -> PluginOutput {
                             ))),
                         );
                     }
-                    let replacement = if number < Decimal::ZERO {
+                    let replacement = if number < Number::ZERO {
                         &rule.gains_replacement
                     } else {
                         &rule.losses_replacement
@@ -589,7 +589,7 @@ fn process_gain_loss(input: PluginInput) -> PluginOutput {
                 let number = posting
                     .units
                     .as_ref()
-                    .and_then(|units| Decimal::from_str(&units.number).ok());
+                    .and_then(|units| Number::from_str(&units.number).ok());
                 let mut new_account = posting.account.clone();
                 let mut rewritten = false;
                 if let Some(number) = number {
@@ -597,7 +597,7 @@ fn process_gain_loss(input: PluginInput) -> PluginOutput {
                         // Each of these matches was made, and answered, in
                         // the first pass above.
                         if matches!(python_match(&config.pattern, &new_account), Ok(true)) {
-                            new_account = if number < Decimal::ZERO {
+                            new_account = if number < Number::ZERO {
                                 // Negative = gains (income is negative)
                                 new_account
                                     .replace(&config.account_to_replace, &config.gains_replacement)
@@ -711,7 +711,7 @@ fn parse_gain_loss_config(config: &str) -> Result<Vec<GainLossConfig>, PluginErr
 }
 
 /// Format a decimal number.
-fn format_decimal(d: Decimal) -> String {
+fn format_decimal(d: Number) -> String {
     let s = d.to_string();
     if s.contains('.') {
         s.trim_end_matches('0').trim_end_matches('.').to_string()

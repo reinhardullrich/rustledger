@@ -13,7 +13,7 @@
 //! the reference.
 
 use rustledger_booking::BookingEngine;
-use rustledger_core::{BookingMethod, Decimal, Directive, Inventory};
+use rustledger_core::{BookingMethod, Directive, Inventory, Number};
 use rustledger_query::{Executor, Value, parse};
 use std::str::FromStr;
 
@@ -56,7 +56,7 @@ fn booked(source: &str) -> Vec<Directive> {
 
 /// A lot as compared: units, commodity, per-unit cost, cost currency and
 /// cost date.
-type Lot = (Decimal, String, Option<(Decimal, String, Option<String>)>);
+type Lot = (Number, String, Option<(Number, String, Option<String>)>);
 
 fn lots_of(inv: &Inventory, commodity: &str) -> Vec<Lot> {
     let mut lots: Vec<Lot> = inv
@@ -64,11 +64,11 @@ fn lots_of(inv: &Inventory, commodity: &str) -> Vec<Lot> {
         .filter(|p| p.units.currency.as_str() == commodity)
         .map(|p| {
             (
-                p.units.number,
+                p.units.number.clone(),
                 p.units.currency.to_string(),
                 p.cost.as_ref().map(|c| {
                     (
-                        c.number,
+                        c.number.clone(),
                         c.currency.to_string(),
                         c.date.map(|d| d.to_string()),
                     )
@@ -97,12 +97,12 @@ fn last_inventory(directives: &[Directive], bql: &str, col: usize) -> Inventory 
     }
 }
 
-fn d(s: &str) -> Decimal {
-    Decimal::from_str(s).expect("literal")
+fn d(s: &str) -> Number {
+    Number::from_str(s).expect("literal")
 }
 
 /// One undated `units X {cost USD}` pool.
-fn pool(units: &str, cost: Decimal) -> Vec<Lot> {
+fn pool(units: &str, cost: Number) -> Vec<Lot> {
     vec![(d(units), "X".into(), Some((cost, "USD".into(), None)))]
 }
 

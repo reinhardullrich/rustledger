@@ -34,9 +34,7 @@
 
 use std::collections::BTreeMap;
 
-use rustledger_core::{
-    Directive, MetaValue, NaiveDate, Transaction, decimal_from_big_exact, to_bigdecimal,
-};
+use rustledger_core::{Directive, MetaValue, NaiveDate, Transaction};
 
 /// The `SimpleFIN` source name: its metadata keys are `simplefin-…` and its
 /// links `^simplefin-<key>/<id>`.
@@ -472,18 +470,18 @@ pub struct SoftBalance {
     /// The commodity.
     pub currency: String,
     /// The amount the feed reports.
-    pub amount: rust_decimal::Decimal,
+    pub amount: rustledger_core::Number,
     /// The day it was true on, in the declared time zone.
     pub date: NaiveDate,
     /// Every pending amount the feed reports on the account (in the
     /// ledger's sign), imported or not: whether `amount` counts them is the
     /// institution's choice, which the feed does not say.
-    pub pending: Vec<rust_decimal::Decimal>,
+    pub pending: Vec<rustledger_core::Number>,
 }
 
 /// Which reading of pending transactions a feed balance agreed under
 /// ([`check_soft_balance`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingReading {
     /// The ledger as it is, its pending entries included.
     AsIs,
@@ -501,19 +499,17 @@ pub enum PendingReading {
         /// How many pending amounts were counted.
         count: usize,
         /// Their sum.
-        total: rust_decimal::Decimal,
+        total: rustledger_core::Number,
     },
 }
 
 /// The outcome of [`check_soft_balance`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoftBalanceCheck {
     /// What the ledger holds at the end of the day, as it is.
-    pub ledger: rust_decimal::Decimal,
+    pub ledger: rustledger_core::Number,
     /// `ledger - amount`.
-    pub difference: rust_decimal::Decimal,
-    /// The largest difference that still agrees.
-    pub tolerance: rust_decimal::Decimal,
+    pub difference: rustledger_core::Number,
     /// Whether the ledger agrees with the feed, under some reading of
     /// pending transactions.
     pub holds: bool,
@@ -521,15 +517,14 @@ pub struct SoftBalanceCheck {
     pub reading: Option<PendingReading>,
     /// The pending entries the ledger holds on the account by then, and
     /// their total there.
-    pub ledger_pending: (usize, rust_decimal::Decimal),
+    pub ledger_pending: (usize, rustledger_core::Number),
 }
 
 /// Check a feed balance against `directives`. Returns `None` if the result
 /// cannot be represented without rounding.
 ///
 /// `directives` is the ledger's balance view with the new entries. The check
-/// includes sub-accounts and uses [`rustledger_booking::balance_tolerance`]
-/// as `rledger verify` does. A mismatch is a warning
+/// includes sub-accounts and compares the exact amounts. A mismatch is a warning
 /// for the caller to show: a feed balance is never an assertion (#3397).
 ///
 /// Some institutions count pending transactions in their balance and some
@@ -542,10 +537,9 @@ pub struct SoftBalanceCheck {
 pub fn check_soft_balance<'a>(
     balance: &SoftBalance,
     directives: impl IntoIterator<Item = &'a Directive>,
-    tolerance_multiplier: rust_decimal::Decimal,
-) -> Option<SoftBalanceCheck> {
-    let mut ledger = bigdecimal::BigDecimal::default();
-    let mut marked = bigdecimal::BigDecimal::default();
+) -> SoftBalanceCheck {
+    let mut ledger = rustledger_core::Number::default();
+    let mut marked = rustledger_core::Number::default();
     let mut marked_count = 0usize;
     for d in directives {
         if let Directive::Transaction(t) = d
@@ -554,20 +548,15 @@ pub fn check_soft_balance<'a>(
             let moved =
                 crate::reconcile::transaction_tree_total(t, &balance.account, &balance.currency);
             ledger += &moved;
-            if moved != 0 && !pending_markers(t).is_empty() {
+            if !moved.is_zero() && !pending_markers(t).is_empty() {
                 marked += moved;
                 marked_count += 1;
             }
         }
     }
-    let tolerance =
-        rustledger_booking::balance_tolerance(balance.amount, None, tolerance_multiplier);
-    let agrees = |total: &bigdecimal::BigDecimal| {
-        (total - to_bigdecimal(balance.amount)).abs() <= to_bigdecimal(tolerance)
-    };
+    let agrees = |total: &rustledger_core::Number| *total == balance.amount;
     let posted = &ledger - &marked;
-    let feed_pending: bigdecimal::BigDecimal =
-        balance.pending.iter().copied().map(to_bigdecimal).sum();
+    let feed_pending: rustledger_core::Number = balance.pending.iter().cloned().sum();
     let reading = if agrees(&ledger) {
         Some(PendingReading::AsIs)
     } else if marked_count > 0 && agrees(&posted) {
@@ -577,19 +566,18 @@ pub fn check_soft_balance<'a>(
     } else if !balance.pending.is_empty() && agrees(&(posted + &feed_pending)) {
         Some(PendingReading::WithFeedPending {
             count: balance.pending.len(),
-            total: decimal_from_big_exact(&feed_pending)?,
+            total: feed_pending,
         })
     } else {
         None
     };
-    Some(SoftBalanceCheck {
-        ledger: decimal_from_big_exact(&ledger)?,
-        difference: decimal_from_big_exact(&(ledger - to_bigdecimal(balance.amount)))?,
-        tolerance,
+    SoftBalanceCheck {
+        difference: &ledger - &balance.amount,
+        ledger,
         holds: reading.is_some(),
         reading,
-        ledger_pending: (marked_count, decimal_from_big_exact(&marked)?),
-    })
+        ledger_pending: (marked_count, marked),
+    }
 }
 
 /// The metadata key marking an entry imported while pending: one key for
@@ -802,22 +790,22 @@ pub fn feed_update(
 }
 
 /// What [`locate_balance_difference`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DifferenceLocation {
     /// The first day of the feed window: the account's earliest posted
     /// feed transaction.
     pub window_start: NaiveDate,
     /// The balance the feed implies at the end of the day before the
     /// window: its balance less every posted transaction it reports.
-    pub implied_opening: rust_decimal::Decimal,
+    pub implied_opening: rustledger_core::Number,
     /// What the ledger holds at the end of that day.
-    pub ledger_opening: rust_decimal::Decimal,
+    pub ledger_opening: rustledger_core::Number,
     /// The part of the difference already there before the window
     /// (`ledger_opening - implied_opening`).
-    pub before: rust_decimal::Decimal,
+    pub before: rustledger_core::Number,
     /// The part that arises inside the window (the whole difference less
     /// `before`).
-    pub inside: rust_decimal::Decimal,
+    pub inside: rustledger_core::Number,
     /// Whether `before` is within the tolerance (nothing before the window).
     pub before_agrees: bool,
     /// Whether `inside` is within the tolerance (nothing inside it).
@@ -842,30 +830,30 @@ pub struct DifferenceLocation {
 pub fn locate_balance_difference<'a>(
     balance: &SoftBalance,
     check: &SoftBalanceCheck,
-    posted: &[(NaiveDate, rust_decimal::Decimal)],
+    posted: &[(NaiveDate, rustledger_core::Number)],
     directives: impl IntoIterator<Item = &'a Directive>,
 ) -> Option<DifferenceLocation> {
-    let in_window: Vec<&(NaiveDate, rust_decimal::Decimal)> =
+    let in_window: Vec<&(NaiveDate, rustledger_core::Number)> =
         posted.iter().filter(|(d, _)| *d <= balance.date).collect();
     let window_start = in_window.iter().map(|(d, _)| *d).min()?;
-    let sum: bigdecimal::BigDecimal = in_window.iter().map(|(_, n)| to_bigdecimal(*n)).sum();
-    let implied_opening = decimal_from_big_exact(&(to_bigdecimal(balance.amount) - sum))?;
-    let ledger_opening = decimal_from_big_exact(&crate::reconcile::account_tree_total(
+    let sum: rustledger_core::Number = in_window.iter().map(|(_, n)| n.clone()).sum();
+    let implied_opening = &balance.amount - sum;
+    let ledger_opening = crate::reconcile::account_tree_total(
         directives,
         &balance.account,
         &balance.currency,
         |d| d < window_start,
-    ))?;
-    let before = rustledger_core::checked_sub_exact(ledger_opening, implied_opening)?;
-    let inside = rustledger_core::checked_sub_exact(check.difference, before)?;
+    );
+    let before = &ledger_opening - &implied_opening;
+    let inside = &check.difference - &before;
     Some(DifferenceLocation {
         window_start,
         implied_opening,
         ledger_opening,
+        before_agrees: before.is_zero(),
+        inside_agrees: inside.is_zero(),
         before,
         inside,
-        before_agrees: before.abs() <= check.tolerance,
-        inside_agrees: inside.abs() <= check.tolerance,
     })
 }
 
@@ -972,7 +960,6 @@ pub fn pair_feed_transfers(
 
     let config = TransferConfig {
         date_window_days: i64::from(window_days),
-        amount_tolerance: rust_decimal::Decimal::ZERO,
     };
     let first_account =
         |t: &Transaction| t.postings.first().map(|p| p.account.as_str().to_string());
@@ -1113,7 +1100,7 @@ const fn describe(value: &MetaValue) -> &'static str {
         MetaValue::Tag(_) => "a tag",
         MetaValue::Link(_) => "a link",
         MetaValue::Date(_) => "a date",
-        MetaValue::Number(_) | MetaValue::Int(_) => "a number",
+        MetaValue::Number(_) => "a number",
         MetaValue::Bool(_) => "a boolean",
         MetaValue::Amount(_) => "an amount",
         MetaValue::None => "an empty value",
@@ -1328,7 +1315,7 @@ mod tests {
         Transaction::new(date(day), "x")
             .with_synthesized_posting(rustledger_core::Posting::new(
                 account,
-                rustledger_core::Amount::new(rust_decimal::Decimal::new(amount, 2), "USD"),
+                rustledger_core::Amount::new(rustledger_core::Number::new(amount, 2), "USD"),
             ))
             .with_synthesized_posting(rustledger_core::Posting::auto("Expenses:Unknown"))
             .with_link(link)
@@ -1433,7 +1420,7 @@ mod tests {
         SoftBalance {
             account: "Assets:Checking".into(),
             currency: "USD".into(),
-            amount: rust_decimal::Decimal::new(amount, 2),
+            amount: rustledger_core::Number::new(amount, 2),
             date: date("2026-12-09"),
             pending: Vec::new(),
         }
@@ -1454,9 +1441,9 @@ mod tests {
                 "w",
             )));
         }
-        let posted = [(date("2026-11-27"), rust_decimal::Decimal::new(-2500, 2))];
+        let posted = [(date("2026-11-27"), rustledger_core::Number::new(-2500, 2))];
         let b = balance(feed);
-        let check = check_soft_balance(&b, &ledger, rust_decimal::Decimal::ONE).unwrap();
+        let check = check_soft_balance(&b, &ledger);
         assert!(!check.holds);
         locate_balance_difference(&b, &check, &posted, &ledger).unwrap()
     }
@@ -1469,13 +1456,13 @@ mod tests {
         assert_eq!(before.window_start, date("2026-11-27"));
         assert_eq!(
             before.implied_opening,
-            rust_decimal::Decimal::new(102_500, 2)
+            rustledger_core::Number::new(102_500, 2)
         );
         assert_eq!(
             before.ledger_opening,
-            rust_decimal::Decimal::new(100_000, 2)
+            rustledger_core::Number::new(100_000, 2)
         );
-        assert_eq!(before.before, rust_decimal::Decimal::new(-2500, 2));
+        assert_eq!(before.before, rustledger_core::Number::new(-2500, 2));
         assert!(!before.before_agrees && before.inside_agrees);
         // The ledger agrees before the window but holds an extra -10.00.
         let inside = located(
@@ -1484,7 +1471,7 @@ mod tests {
             100_000,
         );
         assert!(inside.before_agrees && !inside.inside_agrees);
-        assert_eq!(inside.inside, rust_decimal::Decimal::new(-1000, 2));
+        assert_eq!(inside.inside, rustledger_core::Number::new(-1000, 2));
         // Both at once.
         let both = located(
             100_000,
@@ -1495,13 +1482,13 @@ mod tests {
         assert_eq!(
             (both.before, both.inside),
             (
-                rust_decimal::Decimal::new(-2500, 2),
-                rust_decimal::Decimal::new(-1000, 2)
+                rustledger_core::Number::new(-2500, 2),
+                rustledger_core::Number::new(-1000, 2)
             )
         );
         // No feed transaction: no window to place it in.
         let b = balance(100_000);
-        let check = check_soft_balance(&b, &[], rust_decimal::Decimal::ONE).unwrap();
+        let check = check_soft_balance(&b, &[]);
         assert_eq!(locate_balance_difference(&b, &check, &[], &[]), None);
     }
 
@@ -1688,47 +1675,44 @@ mod tests {
         let mut hold = leg("Assets:Checking", "2026-12-02", -2000, "simplefin-chk/H");
         hold.meta.insert(PENDING_MARKER_KEY, MetaValue::Bool(true));
         let hold = Directive::Transaction(hold.with_flag('!'));
-        let one = rust_decimal::Decimal::ONE;
         // The bank's -50.00 leaves the imported -20.00 hold out.
         let mut b = balance(-5000);
-        b.pending = vec![rust_decimal::Decimal::new(-2000, 2)];
-        let check = check_soft_balance(&b, [&posted, &hold], one).unwrap();
+        b.pending = vec![rustledger_core::Number::new(-2000, 2)];
+        let check = check_soft_balance(&b, [&posted, &hold]);
         assert!(check.holds);
         assert_eq!(
             check.reading,
             Some(PendingReading::WithoutPending { count: 1 })
         );
-        assert_eq!(check.ledger, rust_decimal::Decimal::new(-7000, 2));
+        assert_eq!(check.ledger, rustledger_core::Number::new(-7000, 2));
         // The bank's -70.00 counts a hold that was not imported.
         let b = SoftBalance {
-            amount: rust_decimal::Decimal::new(-7000, 2),
+            amount: rustledger_core::Number::new(-7000, 2),
             ..b
         };
-        let check = check_soft_balance(&b, [&posted], one).unwrap();
+        let check = check_soft_balance(&b, [&posted]);
         assert_eq!(
             check.reading,
             Some(PendingReading::WithFeedPending {
                 count: 1,
-                total: rust_decimal::Decimal::new(-2000, 2)
+                total: rustledger_core::Number::new(-2000, 2)
             })
         );
         // As it is.
         assert_eq!(
-            check_soft_balance(&b, [&posted, &hold], one)
-                .unwrap()
-                .reading,
+            check_soft_balance(&b, [&posted, &hold]).reading,
             Some(PendingReading::AsIs)
         );
         // Neither reading: a real difference.
         let b = SoftBalance {
-            amount: rust_decimal::Decimal::new(-6000, 2),
+            amount: rustledger_core::Number::new(-6000, 2),
             ..b
         };
-        let check = check_soft_balance(&b, [&posted, &hold], one).unwrap();
+        let check = check_soft_balance(&b, [&posted, &hold]);
         assert!(!check.holds && check.reading.is_none());
         assert_eq!(
             check.ledger_pending,
-            (1, rust_decimal::Decimal::new(-2000, 2))
+            (1, rustledger_core::Number::new(-2000, 2))
         );
     }
 

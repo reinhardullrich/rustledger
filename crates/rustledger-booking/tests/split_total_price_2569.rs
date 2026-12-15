@@ -12,10 +12,10 @@
 //! Each split now carries `@ T / |units sold|`, divided once by the rule an
 //! unsplit posting's `@@` goes through (`rustledger_core::per_unit_price`).
 
-use rust_decimal_macros::dec;
 use rustledger_booking::{BookingEngine, normalize_prices};
+use rustledger_core::dec;
 use rustledger_core::{
-    Amount, BookingMethod, CostNumber, CostSpec, Decimal, IncompleteAmount, Posting,
+    Amount, BookingMethod, CostNumber, CostSpec, IncompleteAmount, Number, Posting,
     PriceAnnotation, PriceKind, Transaction,
 };
 
@@ -27,7 +27,7 @@ fn txn(day: u32, postings: Vec<Posting>) -> Transaction {
     )
 }
 
-fn buy(day: u32, n: Decimal, cost: Decimal) -> Transaction {
+fn buy(day: u32, n: Number, cost: Number) -> Transaction {
     txn(
         day,
         vec![
@@ -42,13 +42,13 @@ fn buy(day: u32, n: Decimal, cost: Decimal) -> Transaction {
 }
 
 /// `-sold X {} @@ total USD`, cash for the total, gains elided.
-fn sale(sold: Decimal, total: Decimal) -> Transaction {
+fn sale(sold: Number, total: Number) -> Transaction {
     txn(
         28,
         vec![
             Posting::new("Assets:B", Amount::new(-sold, "X"))
                 .with_cost(CostSpec::empty())
-                .with_price(PriceAnnotation::total(Amount::new(total, "USD"))),
+                .with_price(PriceAnnotation::total(Amount::new(total.clone(), "USD"))),
             Posting::new("Assets:Cash", Amount::new(total, "USD")),
             Posting::auto("Income:G"),
         ],
@@ -60,14 +60,14 @@ fn sale(sold: Decimal, total: Decimal) -> Transaction {
 /// loader's finalize step.
 fn split_prices(
     method: BookingMethod,
-    lots: &[(Decimal, Decimal)],
-    sold: Decimal,
-    total: Decimal,
-) -> Vec<(Decimal, PriceKind, Decimal)> {
+    lots: &[(Number, Number)],
+    sold: Number,
+    total: Number,
+) -> Vec<(Number, PriceKind, Number)> {
     let mut engine = BookingEngine::with_method(method);
     for (day, (n, cost)) in (1..).zip(lots) {
         engine
-            .book_interpolate_apply(&mut buy(day, *n, *cost))
+            .book_interpolate_apply(&mut buy(day, n.clone(), cost.clone()))
             .expect("buy books");
     }
     let mut sale = sale(sold, total);
@@ -86,7 +86,11 @@ fn split_prices(
                 .and_then(IncompleteAmount::as_amount)
                 .expect("a complete price");
             assert_eq!(amount.currency.as_str(), "USD");
-            (p.amount().expect("units").number, price.kind, amount.number)
+            (
+                p.amount().expect("units").number.clone(),
+                price.kind,
+                amount.number.clone(),
+            )
         })
         .collect()
 }
@@ -112,7 +116,7 @@ fn the_issue_case_prices_each_split_at_the_whole_sale_per_unit() {
 /// total shows, whatever the lot sizes and however the total divides.
 #[test]
 fn every_split_shows_the_unsplit_sale_price() {
-    let cases: &[(&[(Decimal, Decimal)], Decimal, Decimal)] = &[
+    let cases: &[(&[(Number, Number)], Number, Number)] = &[
         // Uneven lots, a total that does not divide evenly.
         (
             &[(dec!(1), dec!(5)), (dec!(2), dec!(6)), (dec!(4), dec!(7))],
@@ -158,19 +162,24 @@ fn every_split_shows_the_unsplit_sale_price() {
     ] {
         for (lots, sold, total) in cases {
             // STRICT sells only every lot a `{}` spec matches.
-            let lots_total: Decimal = lots.iter().map(|(n, _)| *n).sum();
+            let lots_total: Number = lots.iter().map(|(n, _)| n.clone()).sum();
             if method == BookingMethod::Strict && *sold != lots_total {
                 continue;
             }
-            let unsplit = split_prices(method, &[(*sold, dec!(1))], *sold, *total);
+            let unsplit = split_prices(
+                method,
+                &[(sold.clone(), dec!(1))],
+                sold.clone(),
+                total.clone(),
+            );
             assert_eq!(unsplit.len(), 1);
-            let (_, unsplit_kind, unsplit_price) = unsplit[0];
+            let (_, unsplit_kind, unsplit_price) = unsplit[0].clone();
             assert_eq!(unsplit_kind, PriceKind::Unit);
 
-            let splits = split_prices(method, lots, *sold, *total);
+            let splits = split_prices(method, lots, sold.clone(), total.clone());
             assert!(splits.len() > 1, "{method:?} {lots:?}: the sale splits");
-            let split_units: Decimal = splits.iter().map(|(u, _, _)| *u).sum();
-            assert_eq!(split_units, -*sold, "{method:?} {lots:?}");
+            let split_units: Number = splits.iter().map(|(u, _, _)| u.clone()).sum();
+            assert_eq!(split_units, -sold.clone(), "{method:?} {lots:?}");
             for (units, kind, price) in &splits {
                 assert_eq!(*kind, PriceKind::Unit, "{method:?} {lots:?} {units}");
                 assert_eq!(
@@ -183,13 +192,8 @@ fn every_split_shows_the_unsplit_sale_price() {
     }
 }
 
-/// When `T / |units sold|` cannot be represented, each split carries its
-/// exact pro-rata share of the total as its own `@@`, so the splits still
-/// add up to what the sale fetched instead of each claiming all of it.
 #[test]
-fn an_unrepresentable_per_unit_price_keeps_each_splits_share_of_the_total() {
-    // Overflow: 7e27 over 0.01 units is 7e29 per unit, past `Decimal::MAX`
-    // (~7.9e28).
+fn split_unit_prices_beyond_compact_range_recover_each_lot_share() {
     let splits = split_prices(
         BookingMethod::Fifo,
         &[(dec!(0.004), dec!(1)), (dec!(0.006), dec!(1))],
@@ -197,24 +201,21 @@ fn an_unrepresentable_per_unit_price_keeps_each_splits_share_of_the_total() {
         dec!(7000000000000000000000000000),
     );
     assert_eq!(splits.len(), 2);
-    let shares: Vec<String> = splits
-        .iter()
-        .map(|(_, kind, price)| {
-            assert_eq!(*kind, PriceKind::Total, "the share stays a total");
-            price.to_string()
-        })
-        .collect();
+    let wide = dec!(700000000000000000000000000000);
+    let mut shares = Vec::new();
+    for (n, kind, price) in splits {
+        assert_eq!(kind, PriceKind::Unit);
+        assert_eq!(price, wide);
+        shares.push(n.abs() * price);
+    }
     assert_eq!(
         shares,
-        // `prorate`'s scale is Python's ideal exponent: 0 + 3 - 2 places.
         [
-            "2800000000000000000000000000.0",
-            "4200000000000000000000000000.0"
+            dec!(2800000000000000000000000000),
+            dec!(4200000000000000000000000000)
         ]
     );
 
-    // Underflow: 0.01 over 1e27 units is 1e-29 per unit, which `Decimal`
-    // rounds to 0 without failing. A zero price for money paid is invented.
     let splits = split_prices(
         BookingMethod::Fifo,
         &[
@@ -224,23 +225,17 @@ fn an_unrepresentable_per_unit_price_keeps_each_splits_share_of_the_total() {
         dec!(1000000000000000000000000000),
         dec!(0.01),
     );
-    let shares: Vec<(PriceKind, String)> = splits
-        .iter()
-        .map(|(_, kind, price)| (*kind, price.to_string()))
-        .collect();
-    assert_eq!(
-        shares,
-        [
-            (PriceKind::Total, "0.004".to_string()),
-            (PriceKind::Total, "0.006".to_string())
-        ]
-    );
+    let mut shares = Vec::new();
+    for (n, kind, price) in splits {
+        assert_eq!(kind, PriceKind::Unit);
+        assert_eq!(price, Number::new(1, 29));
+        shares.push(n.abs() * price);
+    }
+    assert_eq!(shares, [dec!(0.004), dec!(0.006)]);
 }
 
-/// An unsplit `@@` that underflows is left as written by `normalize_prices`
-/// rather than becoming a price of zero.
 #[test]
-fn normalize_prices_keeps_a_total_that_underflows() {
+fn normalize_prices_preserves_the_exact_tiny_unit_price() {
     let mut t = txn(
         1,
         vec![
@@ -254,9 +249,9 @@ fn normalize_prices_keeps_a_total_that_underflows() {
     );
     normalize_prices(&mut t);
     let price = t.postings[0].price.as_deref().expect("price kept");
-    assert_eq!(price.kind, PriceKind::Total);
+    assert_eq!(price.kind, PriceKind::Unit);
     assert_eq!(
         price.amount.as_ref().and_then(IncompleteAmount::as_amount),
-        Some(&Amount::new(dec!(0.01), "USD"))
+        Some(&Amount::new(Number::new(1, 29), "USD"))
     );
 }

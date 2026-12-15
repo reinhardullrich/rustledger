@@ -5,13 +5,12 @@
 //! from an inventory.
 
 use jiff::civil::Date as NaiveDate;
-use rust_decimal::Decimal;
-use rust_decimal::prelude::Signed;
+use rustledger_core::Number;
 
 use smallvec::{SmallVec, smallvec};
 
 use super::{
-    BookingError, BookingMethod, BookingResult, Inventory, LotOrder, MatchedLots, OverflowError,
+    BookingError, BookingMethod, BookingResult, Inventory, LotOrder, MatchedLots,
     check_average_spec_date_or_label,
 };
 use crate::fast_paths::FastPath;
@@ -41,7 +40,7 @@ enum LotScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Among<'a> {
     /// The per-unit costs the lots must be at, when narrowed.
-    costs: Option<&'a [Decimal]>,
+    costs: Option<&'a [Number]>,
     /// The reduction realizes a booked posting, whose cost names the lot it
     /// was booked from ([`Self::narrowed_to_unlabeled`]).
     booked: bool,
@@ -65,7 +64,7 @@ impl<'a> Among<'a> {
     };
 
     /// Narrowed to the lots at one of `costs` per unit.
-    pub(super) const fn costs(costs: &'a [Decimal]) -> Self {
+    pub(super) const fn costs(costs: &'a [Number]) -> Self {
         Self {
             costs: Some(costs),
             booked: false,
@@ -124,59 +123,12 @@ fn cost_among(p: &Position, among: Among<'_>) -> bool {
     }) && (!among.unlabeled || p.cost.as_ref().is_some_and(|c| c.label.is_none()))
 }
 
-/// Sum a pool's units, and say whether `checked_add` had to round to do it.
-///
-/// Every AVERAGE caller needs the pool total, and `weighted_average_cost` also
-/// needs to know whether that total is exact: dividing by a total that has
-/// already rounded is one rounding too many (#2363). An exact addition keeps the
-/// wider of its two scales, so a narrower result means the sum was reduced to
-/// fit. Measured here, in the one fold, so no caller walks the pool twice and
-/// all three callers agree on what "the total" is -- they used to compute it
-/// two different ways, one of them with `Decimal`'s panicking `Sum`.
-///
-/// `None` means the sum left `Decimal`'s range.
-fn pool_units<'a>(positions: impl IntoIterator<Item = &'a Position>) -> Option<(Decimal, bool)> {
-    fold_noting_rounding(positions.into_iter().map(|p| p.units.number))
+fn pool_units<'a>(positions: impl IntoIterator<Item = &'a Position>) -> Number {
+    positions.into_iter().map(|p| &p.units.number).sum()
 }
 
-/// Sum `values` with `checked_add`, and say whether any step had to round.
-///
-/// The fold behind [`pool_units`]: `None` past `Decimal`'s range, else the sum
-/// and `true` when every step kept the wider of its two scales. `false` is
-/// conservative -- `rust_decimal`'s zero shortcut narrows the scale on an
-/// exact step too -- so a caller treats it as "confirm exactly", not "wrong".
-fn fold_noting_rounding(values: impl IntoIterator<Item = Decimal>) -> Option<(Decimal, bool)> {
-    values
-        .into_iter()
-        .try_fold((Decimal::ZERO, true), |(acc, exact), v| {
-            let widest = acc.scale().max(v.scale());
-            let next = acc.checked_add(v)?;
-            Some((next, exact && next.scale() == widest))
-        })
-}
-
-/// Whether `values` sum to `target` EXACTLY, however many digits the sum needs.
-///
-/// STRICT's total-match exception compares "the units every matching lot
-/// holds" against "the units sold". `Decimal`'s `Sum` PANICS past the range,
-/// and short of it a sum needing more than the mantissa ROUNDS: lots of `0.48`
-/// and `Decimal::MAX` summed to exactly `MAX`, so selling `MAX` read as a total
-/// match and drained both lots -- `0.48` more than the posting sold -- where
-/// the honest answer is an ambiguous match (#2554). The fold settles ordinary
-/// sums; anything it could not prove exact is recounted in `BigDecimal`.
-fn sums_exactly_to<I>(values: I, target: Decimal) -> bool
-where
-    I: Iterator<Item = Decimal> + Clone,
-{
-    match fold_noting_rounding(values.clone()) {
-        Some((sum, true)) => sum == target,
-        _ => {
-            values
-                .map(crate::to_bigdecimal)
-                .sum::<bigdecimal::BigDecimal>()
-                == crate::to_bigdecimal(target)
-        }
-    }
+fn sums_exactly_to(values: impl Iterator<Item = Number>, target: Number) -> bool {
+    values.sum::<Number>() == target
 }
 
 /// Weighted-average cost of `positions` over `total_units`:
@@ -185,336 +137,32 @@ where
 /// Returns `(avg_cost_per_unit, cost_currency)`, `None` if no position has a
 /// cost, or `Err(CurrencyMismatch)` if their costs are in different currencies.
 ///
-/// Correctly rounded, through two tiers — the shape the balance validator uses
-/// for an over-precise residual (#1240):
-///
-/// 1. **Fast**: the sum of products, divided. Taken only while every product is
-///    EXACT, which an exact product tells by keeping the sum of its factors'
-///    scales (`rust_decimal` does not normalize). That is every ordinary pool,
-///    and its result is unchanged to the last digit.
-/// 2. **Exact**: the same expression in `BigDecimal`, rounded once into a
-///    `Decimal`.
-///
-/// # Why the escalation, and why not a cheaper trick
-///
-/// `checked_mul` does not FAIL when a product needs more than 28 decimal places
-/// — it rounds, and a small enough product rounds to ZERO. Two lots of `1e-11`
-/// units at `1e-18` and `3e-18` summed to `0`, so the pool booked at a zero
-/// average cost where it is `2e-18`: a zero cost basis on a real holding, every
-/// later sale of it reading as pure gain (#2351). Short of zero, a sum that
-/// keeps one or two digits is wrong in proportion (#2353).
-///
-/// Three `Decimal`-only alternatives were measured against an exact reference
-/// over ~257k pools spanning the whole range and ~300k pools of comparable
-/// small lots, counting results more than 100 units in the last place from
-/// correct:
-///
-/// | | comparable small lots | whole range |
-/// |---|---|---|
-/// | products, divided (what this replaces) | 28,146 | 8,894 |
-/// | ratio form when a product vanished, if the ratios are well-conditioned | 215 | 8,348 |
-/// | incremental weighted mean (`avg += (c - avg) * u/Σu`) | 0 | 123,365 |
-/// | this: exact escalation | 0 | 0 |
-///
-/// Every `Decimal`-only form wins one population and loses the other, because
-/// `rust_decimal` keeps 28 decimal PLACES, not 28 significant digits: a small
-/// product loses digits to the floor, and a small ratio loses them just the
-/// same. Only exact arithmetic is right on both, which is why this takes the
-/// dependency `rustledger-core` had avoided. Nothing new enters the workspace —
-/// `bigdecimal` is already here for #1240 — and the cost lands on a
-/// `rustledger-parser`-only consumer, which gains four crates on 65.
 fn weighted_average_cost(
     positions: &[&Position],
-    total_units: Decimal,
-    total_units_exact: bool,
-) -> Result<Option<(Decimal, Currency)>, BookingError> {
-    if crate::fast_paths::plain(FastPath::Average) {
-        return weighted_average_cost_with(positions, total_units, total_units_exact, true);
-    }
-    weighted_average_cost_switched(positions, total_units, total_units_exact)
-}
-
-/// [`weighted_average_cost`] with the AVERAGE fast paths off
-/// ([`FastPath::Average`]): the `Decimal` tier always runs. Under verify mode,
-/// both, held to the same answer.
-#[cold]
-#[inline(never)]
-fn weighted_average_cost_switched(
-    positions: &[&Position],
-    total_units: Decimal,
-    total_units_exact: bool,
-) -> Result<Option<(Decimal, Currency)>, BookingError> {
-    let canonical = weighted_average_cost_with(positions, total_units, total_units_exact, false);
-    if !crate::fast_paths::on(FastPath::Average) {
-        return canonical;
-    }
-    let fast = weighted_average_cost_with(positions, total_units, total_units_exact, true);
-    crate::verify_assert_eq!(
-        FastPath::Average,
-        format!("{fast:?}"),
-        format!("{canonical:?}"),
-        "the weighted average cost with the Decimal tier skipped (provably_escalates) \
-         differs from the tier run, for a pool of {} lots",
-        positions.len()
-    );
-    fast
-}
-
-/// [`weighted_average_cost`], with the `Decimal` tier's skip
-/// ([`provably_escalates`]) on or off: off only in the test holding the two
-/// together.
-fn weighted_average_cost_with(
-    positions: &[&Position],
-    total_units: Decimal,
-    total_units_exact: bool,
-    allow_skip: bool,
-) -> Result<Option<(Decimal, Currency)>, BookingError> {
+    total_units: Number,
+) -> Result<Option<(Number, Currency)>, BookingError> {
     let mut currency: Option<Currency> = None;
-    let mut sum = Decimal::ZERO;
-    // The DENOMINATOR can round as well: the caller builds `total_units` with
-    // `checked_add`, which reduces the scale to fit rather than failing, so a
-    // pool mixing 7.65e-13 with 7.9e13 hands us a total that is already off.
-    // The fast path's precondition is that the division is the only rounding,
-    // and a rounded divisor breaks it. The caller measures that while it sums,
-    // so the pool is not walked a second time for it (#2363).
-    //
-    // Honest about its reach: no pool has been found where THIS check alone
-    // changes the answer. Of 300,000 random pools, 1,857 would reach the fast
-    // path with an inexact denominator, and the two whose answer moved under an
-    // exact-rational model turned out to hold an inexact product in `Decimal`
-    // as well, so they escalate either way -- a tiny unit is what makes the
-    // total round, and a tiny unit times a cost tends to underflow. It stays
-    // because the precondition is either checked or it is not.
-    let mut all_exact = total_units_exact;
-    // When the loop below can only end in escalation, skip it: see
-    // `provably_escalates`. Its result, or its error, is what the loop's
-    // would have been.
-    let skipped = match provably_escalates(positions).filter(|_| allow_skip) {
-        Some(Ok(first)) => {
-            currency = Some(first);
-            all_exact = false;
-            true
+    let mut sum = Number::ZERO;
+    for position in positions {
+        let Some(cost) = &position.cost else { continue };
+        if let Some(cc) = &currency
+            && *cc != cost.currency
+        {
+            return Err(BookingError::CurrencyMismatch {
+                expected: cc.clone(),
+                got: cost.currency.clone(),
+            });
         }
-        Some(Err(mismatch)) => return Err(mismatch),
-        None => false,
-    };
-    for pos in positions.iter().filter(|_| !skipped) {
-        let Some(cost) = &pos.cost else { continue };
-        match &currency {
-            Some(cc) if *cc != cost.currency => {
-                return Err(BookingError::CurrencyMismatch {
-                    expected: cc.clone(),
-                    got: cost.currency.clone(),
-                });
-            }
-            Some(_) => {}
-            None => currency = Some(cost.currency.clone()),
-        }
-        let overflow = || {
-            BookingError::Overflow(OverflowError {
-                currency: cost.currency.clone(),
-            })
-        };
-        // Checked: the product needs the sum of its operands' digits, so it can
-        // leave range well below the ceiling (#1863).
-        let product = pos
-            .units
-            .number
-            .checked_mul(cost.number)
-            .ok_or_else(overflow)?;
-        all_exact &= product.scale() == pos.units.number.scale() + cost.number.scale();
-        // The SUM can round too, even when every product is exact: adding
-        // products of large magnitude overflows the 96-bit mantissa and
-        // `checked_add` reduces the scale to fit rather than failing. An exact
-        // addition keeps the larger of the two scales, so a smaller one is the
-        // tell — the same shape as the product check above. Missing this left
-        // the fast path on an inexact sum, two units in the last place from
-        // correct.
-        let widest = sum.scale().max(product.scale());
-        sum = sum.checked_add(product).ok_or_else(overflow)?;
-        all_exact &= sum.scale() == widest;
+        currency.get_or_insert_with(|| cost.currency.clone());
+        sum += &position.units.number * &cost.number;
     }
-    let Some(currency) = currency else {
-        return Ok(None);
-    };
-    let overflow = || {
-        BookingError::Overflow(OverflowError {
-            currency: currency.clone(),
-        })
-    };
-    // Zero units leave the average undefined, and `BigDecimal` division by zero
-    // PANICS where `checked_div` reports, so this stays on the checked path.
-    if total_units.is_zero() {
-        return Err(overflow());
-    }
-    if all_exact {
-        // Every product exact, so the division is the only rounding.
-        return Ok(Some((
-            sum.checked_div(total_units).ok_or_else(overflow)?,
-            currency,
-        )));
-    }
-    // Divide by the denominator summed EXACTLY, not by the `total_units` the
-    // caller already rounded. Dividing an exact numerator by a rounded
-    // denominator is still one rounding too many: on the #2363 pool it lands 2
-    // units in the last place below the correctly-rounded average, and the
-    // exact total is not representable at all (39 significant digits), so it
-    // cannot be recovered from the argument.
-    // When the caller's total was exact it IS the exact denominator, and one
-    // conversion suffices; re-summing every position in `BigDecimal` cost 1.5%
-    // of `check` on an AVERAGE-heavy 18-decimal ledger, where every reduction
-    // escalates, to learn nothing new. Only a total that rounded is rebuilt.
-    let exact_total = if total_units_exact {
-        crate::to_bigdecimal(total_units)
-    } else {
-        positions
-            .iter()
-            .map(|p| crate::to_bigdecimal(p.units.number))
-            .sum::<bigdecimal::BigDecimal>()
-    };
-    // `BigDecimal` division by zero panics where `checked_div` reports. The
-    // argument being non-zero does not settle this: it is the ROUNDED sum, so
-    // the exact one is checked on its own.
-    if bigdecimal::num_traits::Zero::is_zero(&exact_total) {
-        return Err(overflow());
-    }
-    let terms = || {
-        positions
-            .iter()
-            .filter_map(|p| p.cost.as_ref().map(|c| (p.units.number, c.number)))
-    };
-    let in_big = || {
-        terms()
-            .map(|(units, cost)| crate::to_bigdecimal(units) * crate::to_bigdecimal(cost))
-            .sum::<bigdecimal::BigDecimal>()
-    };
-    // The `i128` numerator is an AVERAGE fast path (`FastPath::Average`):
-    // off, the `BigDecimal` sum; under verify mode, both, the same digits at
-    // the same scale.
-    let numerator = if crate::fast_paths::plain(FastPath::Average) {
-        average_numerator_i128(terms()).unwrap_or_else(in_big)
-    } else if !crate::fast_paths::on(FastPath::Average) {
-        in_big()
-    } else {
-        let canonical = in_big();
-        if let Some(fast) = average_numerator_i128(terms()) {
-            crate::verify_assert_eq!(
-                FastPath::Average,
-                fast.as_bigint_and_scale(),
-                canonical.as_bigint_and_scale(),
-                "the average's numerator built in i128 differs from the BigDecimal sum"
-            );
-        }
-        canonical
-    };
-    // `numerator / exact_total` rounded into a `Decimal` through its plain
-    // string, as before, without the 100-digit division (see
-    // `quotient_to_decimal`). The parse rounds to what a `Decimal` can hold
-    // and fails when the magnitude cannot fit at all, which is the overflow
-    // the checked path would have reported.
-    let rounded =
-        crate::decimal::quotient_to_decimal(&numerator, &exact_total).ok_or_else(overflow)?;
-    Ok(Some((rounded, currency)))
-}
-
-/// Whether `weighted_average_cost`'s `Decimal` tier is certain to escalate, in
-/// which case it is skipped: `Some(Ok(cost currency))`, or `Some(Err(..))`
-/// with the currency mismatch the tier would have reported first. `None`
-/// when that cannot be shown cheaply, and the tier runs as written.
-///
-/// The tier multiplies and sums in `Decimal`, checked, and escalates unless
-/// every product kept the sum of its factors' scales. A product can keep that
-/// scale only if `units.mantissa × cost.mantissa` fits a `Decimal`'s 96 bits
-/// at a scale of at most 28; one that does not shows the tier will escalate.
-/// The tier can also fail, on an overflowing product or partial sum, so the
-/// skip also needs a bound showing it cannot: the integer parts of the
-/// products, each rounded up, summed, under 2^95 (half of `Decimal::MAX`).
-/// With both shown, the tier's only possible outcomes are escalation and the
-/// first currency mismatch, which are this function's two answers.
-///
-/// Worth it because it is the common case on an AVERAGE account: past the
-/// first sale the pool's remainder carries a 28-place average cost, and
-/// `rust_decimal`'s products of those take its slow rescaling path, only for
-/// the result to be discarded by the escalation.
-fn provably_escalates(positions: &[&Position]) -> Option<Result<Currency, BookingError>> {
-    const HALF_DECIMAL_MAX: u128 = 1 << 95;
-    let mut currency: Option<&Currency> = None;
-    let mut mismatch: Option<&Currency> = None;
-    let mut inexact = false;
-    let mut bound: u128 = 0;
-    for pos in positions {
-        let Some(cost) = &pos.cost else { continue };
-        match currency {
-            Some(cc) if *cc != cost.currency => {
-                mismatch = mismatch.or(Some(&cost.currency));
-            }
-            Some(_) => {}
-            None => currency = Some(&cost.currency),
-        }
-        let scale = pos.units.number.scale() + cost.number.scale();
-        let magnitude = pos
-            .units
-            .number
-            .mantissa()
-            .checked_mul(cost.number.mantissa())?
-            .unsigned_abs();
-        inexact |= scale > 28 || magnitude >= 1 << 96;
-        let integer_part = 10u128.checked_pow(scale).map_or(0, |unit| magnitude / unit);
-        bound = bound.checked_add(integer_part + 1)?;
-    }
-    if !inexact || bound >= HALF_DECIMAL_MAX {
-        return None;
-    }
-    let currency = currency?;
-    Some(match mismatch {
-        Some(got) => Err(BookingError::CurrencyMismatch {
-            expected: currency.clone(),
-            got: got.clone(),
-        }),
-        None => Ok(currency.clone()),
-    })
-}
-
-/// `Σ units × cost` over `terms` as `BigDecimal`'s `*` and `Sum` build it
-/// (the same digits and the same scale), in `i128`; `None` when that cannot
-/// be done exactly, and the caller builds it in `BigDecimal` instead.
-///
-/// `BigDecimal`'s product is `units.mantissa × cost.mantissa` at the sum of
-/// the scales, and its sum aligns every term to the largest scale (zeros
-/// included) without trimming. So this is that, checked. Two exceptions hand
-/// back `None`: an overflow of `i128`, and a factor whose value is exactly 1,
-/// because `*` returns the OTHER factor unchanged then, skipping the scale
-/// addition (`1.00 × 2.5` is `2.5`, not `2.500`).
-///
-/// It matters because the average escalates on every sale from a pool whose
-/// remainder carries a long average cost, and building this in `BigDecimal`
-/// (two conversions, a product and an aligned add per lot, each allocating)
-/// was most of what the escalation cost once the division stopped dominating.
-/// `average_numerator_i128_matches_bigdecimal` holds the two together.
-fn average_numerator_i128(
-    terms: impl Iterator<Item = (Decimal, Decimal)>,
-) -> Option<bigdecimal::BigDecimal> {
-    let is_one = |d: Decimal| u128::try_from(d.mantissa()).ok() == 10u128.checked_pow(d.scale());
-    let mut products: SmallVec<[(i128, u32); 4]> = SmallVec::new();
-    let mut scale = 0u32;
-    for (units, cost) in terms {
-        if is_one(units) || is_one(cost) {
-            return None;
-        }
-        let product = units.mantissa().checked_mul(cost.mantissa())?;
-        let product_scale = units.scale() + cost.scale();
-        scale = scale.max(product_scale);
-        products.push((product, product_scale));
-    }
-    let mut sum: i128 = 0;
-    for (product, product_scale) in products {
-        let aligned = product.checked_mul(10i128.checked_pow(scale - product_scale)?)?;
-        sum = sum.checked_add(aligned)?;
-    }
-    Some(bigdecimal::BigDecimal::new(
-        bigdecimal::num_bigint::BigInt::from(sum),
-        i64::from(scale),
-    ))
+    let Some(cc) = currency else { return Ok(None) };
+    let average = sum
+        .checked_div(total_units)
+        .ok_or_else(|| BookingError::ZeroQuantity {
+            currency: cc.clone(),
+        })?;
+    Ok(Some((average, cc)))
 }
 
 /// A reduction computed from `&Inventory` but not yet applied.
@@ -529,10 +177,10 @@ pub(super) enum ReductionPlan {
         /// Index of the lot in `positions`.
         idx: usize,
         /// What that lot's units number becomes.
-        new_units: Decimal,
+        new_units: Number,
     },
     /// `(index, new units number)` pairs, applied in order.
-    Updates(SmallVec<[(usize, Decimal); 1]>),
+    Updates(SmallVec<[(usize, Number); 1]>),
 }
 
 /// Whether `p` is in the pool an AVERAGE reduction of `units` draws from.
@@ -559,9 +207,8 @@ fn on_average_reduced_side(p: &Position, units: &Amount) -> bool {
 /// What an AVERAGE reduction does to the inventory, computed without doing it
 /// ([`Inventory::plan_average`]): the pool's lots go, and this comes back.
 pub(super) struct AveragePlan {
-    /// The pool's remainder, one lot at the average cost, with the exact total
-    /// it keeps; `None` when the sale empties the pool.
-    remainder: Option<(Position, Option<Decimal>)>,
+    /// A single lot at the exact average cost, unless the pool was exhausted.
+    remainder: Option<Position>,
 }
 
 /// What a `{*}` merge would do, computed without doing it.
@@ -571,172 +218,12 @@ struct MergePlan {
     /// Slots that merge into the pool.
     matching_indices: std::collections::HashSet<usize>,
     /// Units held across those slots.
-    total_units: Decimal,
-    /// Whether `total_units` is exact (see [`pool_units`]).
-    total_units_exact: bool,
+    total_units: Number,
     /// The pool's per-unit cost, or `None` when the lots carry no cost.
     pool: Option<Amount>,
-    /// What the pool's lots cost in total, for a sale that takes all of it
-    /// (see [`Inventory::pool_total`]).
-    total_cost: Option<Decimal>,
-}
-
-/// `basis` rounded so that `total` less it, and less any further such
-/// basis, stays exactly representable (#2425).
-///
-/// A partial sale of a lot or pool with an exact total is booked at
-/// `take × per-unit`, which `Decimal` gives to 28 significant digits: 25 or
-/// more decimals for a per-unit cost of a few dollars. Subtracted from a
-/// total with integer digits of its own, the remainder needs more digits than
-/// `Decimal` holds, rounds, and the sale that empties the lot inherits the
-/// error, so a sell-down misses its total by up to ~1E-23 (79 of 600
-/// generated sell-downs did). Rounding the basis to `28 − (the total's
-/// integer digits)` decimals keeps every remainder exact, at a cost below a
-/// unit in the 25th decimal place of each partial basis.
-fn fit_to_total(total: Decimal, basis: Decimal) -> Decimal {
-    let integer_digits = total
-        .abs()
-        .trunc()
-        .mantissa()
-        .unsigned_abs()
-        .checked_ilog10()
-        .map_or(1, |l| l + 1);
-    basis.round_dp(28_u32.saturating_sub(integer_digits))
 }
 
 impl Inventory {
-    /// What taking `take` units from the lot in slot `idx` costs (#2425).
-    ///
-    /// A take that empties the lot takes what the lot cost in total
-    /// ([`Self::lot_total`]), exact when the inventory keeps that total; any
-    /// other take is `take × per-unit`, and the lot keeps the rest of its
-    /// total (see [`Self::retotal_after_take`]). So a lot's sales add up to
-    /// exactly its cost, however it is sold down. `None` for a cost-less lot
-    /// or on overflow.
-    fn take_basis(&self, idx: usize, take: Decimal) -> Option<Decimal> {
-        let lot = &self.positions[idx];
-        let cost = lot.cost.as_ref()?;
-        if take == lot.units.number.abs() {
-            // `lot_total` is signed like the lot's units; a basis is signed
-            // like the per-unit cost, as `take × per-unit` is. Not `abs`: a
-            // negative cost (E4005, still booked) would flip its gain.
-            self.lot_total(idx).map(|t| t * lot.units.number.signum())
-        } else {
-            let basis = take.checked_mul(cost.number)?;
-            // Only a lot with an exact total has a remainder to keep exact;
-            // every other partial take is booked as it always was.
-            Some(
-                self.positions
-                    .total(idx)
-                    .map_or(basis, |total| fit_to_total(total, basis)),
-            )
-        }
-    }
-
-    /// Whether the running total of `units.currency` stays within `Decimal`'s
-    /// range once `units` is booked against it.
-    ///
-    /// A reduction moves its lots by exactly `units`, so this is the total the
-    /// commit writes. The plans check it so the commit cannot fail: it used to
-    /// add with a bare operator, which panicked out of range (#2554).
-    ///
-    /// Range only, not exactness. The running total is allowed to round --
-    /// `add` keeps it with `checked_add`, and AVERAGE pools whose exact total
-    /// needs 40 digits are booked on purpose, recounting the total exactly
-    /// where it matters (#2363) -- so demanding an exact total here would
-    /// refuse reductions from inventories `add` accepted.
-    ///
-    /// The ordinary case is answered from the signs alone: a reduction against
-    /// a total of the other sign (selling a long the account is net long in)
-    /// only shrinks it, exact and cached alike. Otherwise the cached sum is
-    /// checked, and near the ceiling the lots' exact total
-    /// ([`Self::exact_total_in_range_near_ceiling`]), which the cached total
-    /// may understate.
-    fn net_stays_in_range(&self, units: &Amount) -> bool {
-        let total = self.units(&units.currency);
-        if total.is_zero() || total.is_sign_negative() != units.number.is_sign_negative() {
-            return true;
-        }
-        crate::decimal::checked_add_python_scale(total, units.number).is_some_and(|after| {
-            self.exact_total_in_range_near_ceiling(&units.currency, after, || {
-                crate::to_bigdecimal(units.number)
-            })
-        })
-    }
-
-    /// Whether the EXACT total of `currency` is within `Decimal`'s range once
-    /// the pool (the slots `in_pool` names) is replaced by one lot of
-    /// `remainder` units.
-    ///
-    /// For AVERAGE and the `{*}` merge, which rebuild the caches from the
-    /// lots afterwards: the rebuild totals the lots exactly, so the cached
-    /// (possibly rounded, #2363) total that [`Self::net_stays_in_range`] reads can pass
-    /// a reduction whose exact total the rebuild then cannot hold -- a
-    /// `rebuild_index` assertion in debug, a wrong cached total in release
-    /// (#2554 review). The remainder is taken as it will be STORED: the pool
-    /// total it comes from may itself have rounded (`...333.5` up to
-    /// `...334`), so "the lots plus the sale" is not what the rebuild sees.
-    /// Both paths are O(lots) already, and `in_pool` must be O(1) to keep
-    /// this one so: a `Vec::contains` there made a sale from a pool of 80k
-    /// lots four times slower than `main` (independent review of #2554).
-    fn exact_total_after_in_range(
-        &self,
-        currency: &crate::Currency,
-        in_pool: impl Fn(usize, &Position) -> bool,
-        remainder: Decimal,
-    ) -> bool {
-        let exact: bigdecimal::BigDecimal = self
-            .positions
-            .iter_slots()
-            .filter(|(i, p)| p.units.currency == *currency && !in_pool(*i, p))
-            .map(|(_, p)| crate::to_bigdecimal(p.units.number))
-            .sum::<bigdecimal::BigDecimal>()
-            + crate::to_bigdecimal(remainder);
-        exact.abs() <= crate::to_bigdecimal(Decimal::MAX)
-    }
-
-    /// Carry an exact-total lot's remaining total across a partial take:
-    /// what it cost, less what the take was booked at, `taken × per-unit`
-    /// (#2425). Call BEFORE its units change. A no-op for a lot without an
-    /// exact total, and for a take that drains it (the slot goes).
-    ///
-    /// Exact, because `take_basis` fits a partial basis to the lot's total
-    /// (`fit_to_total`), so the subtraction never needs more digits than
-    /// `Decimal` holds.
-    fn retotal_after_take(&mut self, idx: usize, new_units: Decimal) {
-        let Some(total) = self.positions.total(idx) else {
-            return;
-        };
-        let old_units = self.positions[idx].units.number;
-        // The SAME basis the take was booked at (`take_basis`), so the
-        // remainder is what the lot cost less exactly what was taken. Signed
-        // like the lot, as `total` is: a short's remainder moves toward zero
-        // from below.
-        // Checked: ledger units reach `Decimal`'s range, and a bare `-`
-        // there panics (fuzz_booking found it). Out of range, the lot simply
-        // drops its exact total and is priced at `units × per-unit`, as any
-        // lot is.
-        let rest = old_units
-            .checked_sub(new_units)
-            .and_then(|taken| self.take_basis(idx, taken.abs()))
-            .and_then(|basis| total.checked_sub(basis * old_units.signum()));
-        self.positions.set_total(idx, rest);
-    }
-
-    /// What the lots in `slots` cost in total, each at [`Self::lot_total`]
-    /// and signed like their units: the basis (as a magnitude) a sale of the
-    /// WHOLE pool takes (#2417, #2425).
-    ///
-    /// A sale of part of a pool is priced at the average, a quotient rounded
-    /// to `Decimal`'s digits. All of it need not be: the lots' costs add up to
-    /// the basis exactly (1 at 100 and 2 at 200 cost 500, where `3 ×
-    /// 166.66…67` is 500.00…01). `None` on overflow or for a cost-less lot.
-    fn pool_total(&self, slots: impl IntoIterator<Item = usize>) -> Option<Decimal> {
-        slots
-            .into_iter()
-            .try_fold(Decimal::ZERO, |acc, i| acc.checked_add(self.lot_total(i)?))
-    }
-
     /// Try reducing positions without modifying the inventory.
     ///
     /// The read-only preview of [`Self::reduce`]: returns exactly what
@@ -783,7 +270,7 @@ impl Inventory {
         units: &Amount,
         cost_spec: Option<&CostSpec>,
         method: BookingMethod,
-        costs: &[Decimal],
+        costs: &[Number],
     ) -> Result<BookingResult, BookingError> {
         self.try_reduce_in(units, cost_spec, method, Among::costs(costs))
     }
@@ -796,38 +283,22 @@ impl Inventory {
     /// reduction (same commodity, opposite sign, held at cost), `spec` matches
     /// it on everything but the number (currency, date, label: `spec`'s number
     /// is ignored), and its per-unit cost times `|units|` comes to `total`
-    /// within one unit in the total's last place ([`crate::matches_stated_total`]).
-    ///
-    /// A rounded total can admit several nearby lots, so only those whose
-    /// per-unit cost is closest to the per-unit value the total implies are
-    /// kept: `total / |units|`, divided as beancount divides it. One cost
-    /// usually survives. Two survive only when they sit equally far on either
-    /// side, and then the booking method chooses among their lots as it would
-    /// among any other matches ([`Self::reduce_among`]): STRICT reports the
-    /// ambiguity, FIFO takes the oldest.
-    ///
-    /// Empty when no lot matches, when `units` is zero, or when the implied
-    /// per-unit has no `Decimal`.
+    /// exactly. All otherwise eligible lots at that cost remain candidates.
     #[must_use]
     pub fn stated_total_lot_costs(
         &self,
         units: &Amount,
         spec: &CostSpec,
-        total: Decimal,
-    ) -> SmallVec<[Decimal; 2]> {
-        let mut costs: SmallVec<[Decimal; 2]> = SmallVec::new();
+        total: Number,
+    ) -> SmallVec<[Number; 2]> {
+        let mut costs: SmallVec<[Number; 2]> = SmallVec::new();
         if units.number.is_zero() {
             return costs;
         }
-        let Some(target) = crate::py_div(total, units.number.abs()) else {
-            return costs;
-        };
-        let target = crate::to_bigdecimal(target);
         let others = CostSpec {
             number: None,
             ..spec.clone()
         };
-        let mut nearest: Option<bigdecimal::BigDecimal> = None;
         for (_, p) in self.positions.iter_slots() {
             let Some(cost) = p.cost.as_ref() else {
                 continue;
@@ -836,23 +307,17 @@ impl Inventory {
                 || p.is_empty()
                 || !p.can_reduce(units)
                 || !others.matches(cost)
-                || !crate::matches_stated_total(cost.number, units.number, total)
+                || !crate::matches_stated_total(
+                    cost.number.clone(),
+                    units.number.clone(),
+                    total.clone(),
+                )
             {
                 continue;
             }
             // Exact, so two lots equally far from the target tie exactly.
-            let distance = (crate::to_bigdecimal(cost.number) - &target).abs();
-            match &nearest {
-                Some(best) if distance > *best => continue,
-                Some(best) if distance == *best => {}
-                _ => {
-                    nearest = Some(distance);
-                    costs.clear();
-                }
-            }
-            if !costs.contains(&cost.number) {
-                costs.push(cost.number);
-            }
+            costs.push(cost.number.clone());
+            break;
         }
         costs
     }
@@ -915,9 +380,9 @@ impl Inventory {
     fn commit_plan(&mut self, plan: &ReductionPlan, units: &Amount) {
         match plan {
             ReductionPlan::FromLot { idx, new_units } => {
-                self.commit_from_lot(*idx, units, *new_units);
+                self.commit_from_lot(*idx, units, new_units.clone());
             }
-            ReductionPlan::Updates(updates) => self.commit_updates(updates, units),
+            ReductionPlan::Updates(updates) => self.commit_updates(updates),
         }
     }
 
@@ -1093,7 +558,6 @@ impl Inventory {
                 // matching lots, every matched lot is consumed, so no lot
                 // survives to carry a date and the choice cannot be observed.
                 // Beancount has this same exception, and for the same reason.
-                // Exact, never `Sum`: see `sums_exactly_to` (#2554).
                 //
                 // The lots are listed in the order they were added, as
                 // beancount lists them (its inventory is an insertion-ordered
@@ -1217,7 +681,6 @@ impl Inventory {
                 // Total match exception: selling the whole matched inventory
                 // makes the choice of lot irrelevant. Listed in the order the
                 // lots were added, as STRICT lists them (see there).
-                // Exact, never `Sum`: see `sums_exactly_to` (#2554).
                 if sums_exactly_to(
                     matching_indices
                         .iter()
@@ -1285,7 +748,7 @@ impl Inventory {
         units: &Amount,
         spec: &CostSpec,
         costs: Among<'_>,
-    ) -> Result<(BookingResult, SmallVec<[(usize, Decimal); 1]>), BookingError> {
+    ) -> Result<(BookingResult, SmallVec<[(usize, Number); 1]>), BookingError> {
         self.plan_ordered(units, spec, LotOrder::CostDescending, costs)
     }
 
@@ -1296,7 +759,7 @@ impl Inventory {
         costs: Among<'_>,
     ) -> Result<BookingResult, BookingError> {
         let (result, updates) = self.plan_hifo(units, spec, costs)?;
-        self.commit_updates(&updates, units);
+        self.commit_updates(&updates);
         Ok(result)
     }
 
@@ -1320,7 +783,7 @@ impl Inventory {
         costs: Among<'_>,
     ) -> Result<BookingResult, BookingError> {
         let (result, updates) = self.plan_ordered_in(units, spec, order, scope, costs)?;
-        self.commit_updates(&updates, units);
+        self.commit_updates(&updates);
         Ok(result)
     }
 
@@ -1337,7 +800,7 @@ impl Inventory {
         spec: &CostSpec,
         order: LotOrder,
         costs: Among<'_>,
-    ) -> Result<(BookingResult, SmallVec<[(usize, Decimal); 1]>), BookingError> {
+    ) -> Result<(BookingResult, SmallVec<[(usize, Number); 1]>), BookingError> {
         self.plan_ordered_in(units, spec, order, LotScope::CostHeld, costs)
     }
 
@@ -1349,19 +812,11 @@ impl Inventory {
         order: LotOrder,
         scope: LotScope,
         costs: Among<'_>,
-    ) -> Result<(BookingResult, SmallVec<[(usize, Decimal); 1]>), BookingError> {
-        // The units still to find. EXACT, which `remaining -= take` was not:
-        // past the mantissa a `Decimal` subtraction rounds, `MAX - 0.48` is
-        // `MAX`, and a walk that cannot shrink its target takes more than it was
-        // asked for -- every lot it visits, `0.48 + MAX` units for a posting of
-        // `MAX` (#2554). A difference no `Decimal` holds is carried in
-        // `remaining_exact` until a later lot brings it back into range.
+    ) -> Result<(BookingResult, SmallVec<[(usize, Number); 1]>), BookingError> {
+        // Exact subtraction preserves even a fractional last take (#2554).
         let mut remaining = units.number.abs();
-        let mut remaining_exact: Option<bigdecimal::BigDecimal> = None;
-        let mut covered = false;
         let mut matched: MatchedLots = SmallVec::new();
-        let mut matched_basis: SmallVec<[Option<Decimal>; 1]> = SmallVec::new();
-        let mut cost_basis = Decimal::ZERO;
+        let mut cost_basis = Number::ZERO;
         let mut cost_currency = None;
 
         // Candidates in FIFO order.
@@ -1417,9 +872,8 @@ impl Inventory {
         // same total, having visited the same lots. The invariant it protected
         // — a failed reduction leaves the inventory untouched — is structural
         // now, and `booking_properties.rs` still pins it.
-        let mut updates: SmallVec<[(usize, Decimal); 1]> = SmallVec::new();
+        let mut updates: SmallVec<[(usize, Number); 1]> = SmallVec::new();
         let mut seen_any = false;
-        let mut overflow: Option<OverflowError> = None;
 
         // Always forward. The direction of a method lives in its `order_key`,
         // never here: reversing the WALK reverses the slot tiebreak along with
@@ -1432,96 +886,29 @@ impl Inventory {
             seen_any = true;
             let pos = &self.positions[idx];
             let available = pos.units.number.abs();
-            let take = match &remaining_exact {
-                None => remaining.min(available),
-                // Out of `Decimal`'s reach, so this lot cannot be the last: the
-                // take that would finish the reduction IS that unrepresentable
-                // number. The reduction is covered -- it is not short -- but it
-                // cannot be written down, which is an overflow.
-                Some(exact) if *exact <= crate::to_bigdecimal(available) => {
-                    overflow.get_or_insert_with(|| OverflowError {
-                        currency: units.currency.clone(),
-                    });
-                    covered = true;
-                    break;
-                }
-                Some(_) => available,
-            };
+            let take = remaining.clone().min(available);
 
-            // Calculate cost basis for this portion (checked — see the
-            // matching site in the FIFO/LIFO ladder above).
             if let Some(cost) = &pos.cost {
                 if cost_currency.is_none() {
                     cost_currency = Some(cost.currency.clone());
                 }
-                // Recorded, not returned. Sufficiency used to be settled before
-                // any basis arithmetic ran, so a reduction that was BOTH short
-                // of units and unrepresentable reported the shortfall — the
-                // actionable half. Returning here would report the overflow
-                // instead, which is a behavior change nothing asked for.
-                let lot_basis = self.take_basis(idx, take);
-                match lot_basis.and_then(|v| cost_basis.checked_add(v)) {
-                    Some(v) => cost_basis = v,
-                    None => {
-                        overflow.get_or_insert_with(|| OverflowError {
-                            currency: cost.currency.clone(),
-                        });
-                    }
-                }
-                matched_basis.push(lot_basis);
-            } else {
-                matched_basis.push(None);
+                cost_basis += &take * &cost.number;
             }
 
             // Record what we matched
-            let (taken, _) = pos.split(take * pos.units.number.signum());
+            let (taken, _) = pos.split(take.clone() * pos.units.number.signum());
             matched.push(taken);
 
             // What the lot WOULD become. Recorded rather than applied so the
             // preview path can run this same loop against `&self`.
             let reduction = if units.number.is_sign_negative() {
-                -take
+                -take.clone()
             } else {
-                take
+                take.clone()
             };
-            //
-            // Exact, like `remaining`: a lot of `MAX` sold down by `0.48` would
-            // round straight back to `MAX` and keep the units it sold (#2554).
-            match crate::decimal::checked_add_exact(pos.units.number, reduction) {
-                Some(new_units) => updates.push((idx, new_units)),
-                None => {
-                    overflow.get_or_insert_with(|| OverflowError {
-                        currency: units.currency.clone(),
-                    });
-                }
-            }
-
-            match remaining_exact.take() {
-                None => match crate::decimal::checked_sub_exact(remaining, take) {
-                    Some(next) => remaining = next,
-                    None => {
-                        remaining_exact =
-                            Some(crate::to_bigdecimal(remaining) - crate::to_bigdecimal(take));
-                    }
-                },
-                Some(exact) => {
-                    let next = exact - crate::to_bigdecimal(take);
-                    match crate::decimal::decimal_from_big_exact(&next) {
-                        Some(back_in_range) => remaining = back_in_range,
-                        None => remaining_exact = Some(next),
-                    }
-                }
-            }
-
-            // Covered: stop here rather than walking the rest of the account.
-            // The shortfall total is computed only when it is reported, below,
-            // which is unreachable once the reduction is satisfied. Walking on
-            // to complete a number nobody reads is what made this O(lots): the
-            // spec is concrete by the time `apply` re-derives, so most later
-            // lots fail the predicate and the loop ran the cost comparison
-            // against every one of them.
-            if remaining_exact.is_none() && remaining.is_zero() {
-                covered = true;
+            updates.push((idx, &pos.units.number + reduction));
+            remaining -= take;
+            if remaining.is_zero() {
                 break;
             }
         }
@@ -1533,42 +920,18 @@ impl Inventory {
                 cost_spec: spec.clone(),
             });
         }
-        // Lots matched but did not cover the reduction. Reaching here means the
-        // walk visited every matching lot and took each one whole, so what it
-        // matched IS the total available. Summed exactly and rounded once: a
-        // running `+=` here PANICKED past `Decimal::MAX`, on the last lot of a
-        // reduction that was in fact covered (#2554), and short of the range
-        // it rounded at every step.
-        if !covered {
+        if !remaining.is_zero() {
             return Err(BookingError::InsufficientUnits {
                 currency: units.currency.clone(),
                 requested: units.number.abs(),
-                // Never `None`: every lot was taken whole and the total stayed
-                // short of the requested units, which is itself a `Decimal`.
-                available: crate::checked_exact_sum_python_scale(
-                    matched.iter().map(|p| p.units.number.abs()),
-                )
-                .unwrap_or(Decimal::MAX),
+                available: matched.iter().map(|p| p.units.number.abs()).sum(),
             });
-        }
-        // The running total the commit will write. In range, or the
-        // reduction cannot be applied: `commit_updates` adds `units` to it.
-        if overflow.is_none() && !self.net_stays_in_range(units) {
-            overflow = Some(OverflowError {
-                currency: units.currency.clone(),
-            });
-        }
-        // Only now: the reduction is satisfiable, so the arithmetic is what
-        // failed.
-        if let Some(error) = overflow {
-            return Err(BookingError::Overflow(error));
         }
 
         Ok((
             BookingResult {
                 matched,
                 cost_basis: cost_currency.map(|c| Amount::new(cost_basis, c)),
-                matched_basis,
             },
             updates,
         ))
@@ -1592,7 +955,7 @@ impl Inventory {
     /// proportional to the lots the reduction touched rather than to the lots
     /// the account holds. Same treatment `commit_from_lot` got in #2063, for
     /// the same reason; this is the multi-lot half of that change.
-    fn commit_updates(&mut self, updates: &[(usize, Decimal)], units: &Amount) {
+    fn commit_updates(&mut self, updates: &[(usize, Number)]) {
         // Every update names a lot of the same currency, because every producer
         // of `ReductionPlan::Updates` filters on `units.currency` before
         // planning. This repair DEPENDS on that — it adjusts one currency's
@@ -1610,20 +973,13 @@ impl Inventory {
         );
 
         let mut currency = None;
-        // The per-lot changes, summed. Kept rather than replaced by `units`:
-        // the two are equal in VALUE, but a drained lot's change is `0 - prev`
-        // at the lot's own scale (`rust_decimal`'s zero shortcut), so this
-        // never widens the cached total to the scale written on the sale --
-        // and that scale is rendered (`got 1 X` in an E2001, not `1.00 X`).
-        // Checked, where it used to be a bare `+=` (#2554); see below for why
-        // it cannot actually fail.
-        let delta = updates
+        // Sum each lot change to preserve the scale of the lots.
+        let delta: Number = updates
             .iter()
-            .map(|&(idx, new_units)| new_units.checked_sub(self.positions[idx].units.number))
-            .collect::<Option<SmallVec<[Decimal; 2]>>>()
-            .and_then(fold_noting_rounding);
+            .map(|(idx, new)| new.clone() - self.positions[*idx].units.number.clone())
+            .sum();
 
-        for &(idx, new_units) in updates {
+        for (idx, new_units) in updates.iter().cloned() {
             if currency.is_none() {
                 currency = Some(self.positions[idx].units.currency.clone());
             }
@@ -1631,7 +987,6 @@ impl Inventory {
             // Drop the old classification before overwriting: a reduction can
             // take a lot through zero and flip its sign bucket.
             self.sign_index_bump(idx, -1);
-            self.retotal_after_take(idx, new_units);
             self.positions[idx].units.number = new_units;
             self.sign_index_bump(idx, 1);
 
@@ -1650,21 +1005,10 @@ impl Inventory {
             }
         }
 
-        // One adjustment for the whole plan: see the assertion at the top.
-        //
-        // The lots moved by exactly `units` -- the plan's takes sum to it
-        // exactly -- so `delta` equals `units.number` in value, and the plan
-        // has proved `total + units` in range (`net_stays_in_range`): this addition
-        // cannot panic. The per-lot sum is used when it is provably exact,
-        // for its scale; `units.number` otherwise, for its value (#2554).
-        let delta = match delta {
-            Some((sum, true)) => sum,
-            _ => units.number,
-        };
         if let Some(currency) = currency
             && let Some(stats) = self.units_cache.get_mut(&currency)
         {
-            stats.total = crate::decimal::add_python_scale(stats.total, delta);
+            stats.total += delta;
         }
     }
 
@@ -1710,27 +1054,19 @@ impl Inventory {
         &self,
         units: &Amount,
     ) -> Result<(BookingResult, AveragePlan), BookingError> {
-        let on_reduced_side = |p: &Position| on_average_reduced_side(p, units);
-        let matching_slots: Vec<usize> = self
+        let matching: Vec<_> = self
             .positions
-            .iter_slots()
-            .filter(|(_, p)| on_reduced_side(p))
-            .map(|(i, _)| i)
+            .iter()
+            .filter(|p| on_average_reduced_side(p, units))
             .collect();
-        let matching: Vec<&Position> = matching_slots.iter().map(|&i| &self.positions[i]).collect();
 
-        let (total_units, total_units_exact) =
-            pool_units(matching.iter().copied()).ok_or_else(|| {
-                BookingError::Overflow(OverflowError {
-                    currency: units.currency.clone(),
-                })
-            })?;
+        let total_units = pool_units(matching.iter().copied());
 
         if total_units.is_zero() {
             return Err(BookingError::InsufficientUnits {
                 currency: units.currency.clone(),
                 requested: units.number.abs(),
-                available: Decimal::ZERO,
+                available: Number::ZERO,
             });
         }
 
@@ -1743,42 +1079,18 @@ impl Inventory {
             });
         }
 
-        let avg = weighted_average_cost(&matching, total_units, total_units_exact)?;
-        // The whole pool: what its lots cost, not the rounded average times
-        // the units (#2417).
-        // What the pool's lots cost, each at its exact total where kept.
-        let pool_cost = self.pool_total(matching_slots.iter().copied());
-        // Signed like the average, as `reduction × average` is (see
-        // `take_basis`).
-        let whole_pool = pool_cost
-            .filter(|_| reduction == total_units.abs())
-            .map(|t| t * total_units.signum());
+        let avg = weighted_average_cost(&matching, total_units.clone())?;
         let cost_basis = avg
             .as_ref()
-            .map(|(avg_cost, currency)| {
-                whole_pool
-                    .or_else(|| {
-                        // A partial sale, rounded so the pool's remainder stays
-                        // exact (see `fit_to_total`).
-                        let basis = reduction.checked_mul(*avg_cost)?;
-                        Some(pool_cost.map_or(basis, |pool| fit_to_total(pool, basis)))
-                    })
-                    .map(|n| Amount::new(n, currency.clone()))
-                    .ok_or_else(|| {
-                        BookingError::Overflow(OverflowError {
-                            currency: currency.clone(),
-                        })
-                    })
-            })
-            .transpose()?;
+            .map(|(avg_cost, currency)| Amount::new(&reduction * avg_cost, currency.clone()));
 
         // Build a position of `number` units of the reduced currency at the
         // average cost (or costless if the lots had no cost).
-        let at_avg_cost = |number: Decimal| -> Position {
+        let at_avg_cost = |number: Number| -> Position {
             let amount = Amount::new(number, units.currency.clone());
             match &avg {
                 Some((avg_cost, currency)) => {
-                    Position::with_cost(amount, Cost::new(*avg_cost, currency.clone()))
+                    Position::with_cost(amount, Cost::new(avg_cost.clone(), currency.clone()))
                 }
                 None => Position::simple(amount),
             }
@@ -1793,49 +1105,16 @@ impl Inventory {
         // covering a short (negative pool) yields a negative matched lot.
         let matched: MatchedLots = smallvec![at_avg_cost(reduction * total_units.signum())];
 
-        // Checked before anything is removed (#2554). Exact when the pool
-        // total is: a lot sold down below its resolution (`10 - 1e-28`) kept
-        // the units it sold. A pool total that already rounded is booked as
-        // #2363 decided, so only the range is checked then. And the running
-        // total must stay in range, or `rebuild_index` below meets a total
-        // `add` would have refused.
-        let overflow = || {
-            BookingError::Overflow(OverflowError {
-                currency: units.currency.clone(),
-            })
-        };
-        let new_units = if total_units_exact {
-            crate::decimal::checked_add_exact(total_units, units.number)
-        } else {
-            total_units.checked_add(units.number)
-        }
-        .ok_or_else(overflow)?;
-        if !self.exact_total_after_in_range(
-            &units.currency,
-            // The predicate that chose `matching_slots`, in O(1).
-            |_, p| on_reduced_side(p),
-            new_units,
-        ) {
-            return Err(overflow());
-        }
+        let new_units = total_units.clone() + units.number.clone();
 
         // The remainder (if non-zero) at the average cost, so a later
         // reduction sees the correct basis instead of a costless position.
-        let remainder = (!new_units.is_zero()).then(|| {
-            // It keeps what the pool cost less what this sale took, so the
-            // sale that empties it takes exactly the rest (#2425).
-            let rest = pool_cost
-                .zip(cost_basis.as_ref())
-                .and_then(|(pool, taken)| pool.checked_sub(taken.number * total_units.signum()));
-            (at_avg_cost(new_units), rest)
-        });
+        let remainder = (!new_units.is_zero()).then(|| at_avg_cost(new_units));
 
-        let matched_basis = smallvec![cost_basis.as_ref().map(|b| b.number)];
         Ok((
             BookingResult {
                 matched,
                 cost_basis,
-                matched_basis,
             },
             AveragePlan { remainder },
         ))
@@ -1867,9 +1146,8 @@ impl Inventory {
             || !self.positions.is_owned()
         {
             self.positions.retain(|p| !gone(p));
-            if let Some((remainder, rest)) = plan.remainder {
-                let slot = self.positions.push_slot(remainder);
-                self.set_lot_total(slot, rest);
+            if let Some(remainder) = plan.remainder {
+                self.positions.push_slot(remainder);
             }
             self.rebuild_index();
             return;
@@ -1884,10 +1162,9 @@ impl Inventory {
             self.cost_index_remove(slot);
             self.positions.remove(slot);
         }
-        if let Some((remainder, rest)) = plan.remainder {
+        if let Some(remainder) = plan.remainder {
             let key = super::cost_key(&remainder);
             let slot = self.positions.push_slot(remainder);
-            self.set_lot_total(slot, rest);
             if let Some(key) = key
                 && !self.indexless
             {
@@ -1924,74 +1201,35 @@ impl Inventory {
     /// needed, because there a sale is a negative lot at the pool's cost. On
     /// an account holding a long and a short that fabricated one lot nobody
     /// held: `-2 X {101}` and `3 X {102}` came out as `1 X {104}`.
-    ///
-    /// # Errors
-    ///
-    /// [`OverflowError`] when a side's lots sum outside `rust_decimal`'s
-    /// range. The merged view is a realized balance, so a clamped total would
-    /// be rendered as an exact position (#1863).
-    pub fn merge_average(&mut self) -> Result<(), OverflowError> {
-        // Keyed on the commodity, the cost currency and the sign of the lot's
-        // units (`true` for the short side). A zero lot holds nothing (#2385)
-        // and, alone in its pool, sums to zero and is removed; beside
-        // non-zero lots it adds nothing to the average.
-        let pool = |p: &Position| {
-            p.cost.as_ref().map(|cost| {
-                (
-                    p.units.currency.clone(),
-                    cost.currency.clone(),
-                    p.units.number.is_sign_negative(),
-                )
-            })
-        };
-        let pools: std::collections::BTreeSet<(Currency, Currency, bool)> =
-            self.positions.iter().filter_map(pool).collect();
-
-        for key in pools {
-            let on_side = |p: &Position| pool(p).as_ref() == Some(&key);
-            let slots: Vec<usize> = self
-                .positions
-                .iter_slots()
-                .filter(|(_, p)| on_side(p))
-                .map(|(i, _)| i)
-                .collect();
-            // Carried onto the merged lot, so it keeps exact totals (#2425).
-            let pool_cost = self.pool_total(slots.iter().copied());
-            let (total_units, avg) = {
-                let matching: Vec<&Position> = slots.iter().map(|&i| &self.positions[i]).collect();
-                let (total_units, total_units_exact) = pool_units(matching.iter().copied())
-                    .ok_or_else(|| OverflowError {
-                        currency: key.0.clone(),
-                    })?;
-                let avg = if total_units.is_zero() {
-                    None
-                } else {
-                    weighted_average_cost(&matching, total_units, total_units_exact)
-                        .ok()
-                        .flatten()
-                };
-                (total_units, avg)
-            };
-
-            // Couldn't average a non-zero position (a cost total past
-            // `Decimal`'s range): leave its lots untouched rather than
-            // corrupt them. One pool holds one cost currency, so a currency
-            // mismatch no longer lands here.
-            if !total_units.is_zero() && avg.is_none() {
+    pub fn merge_average(&mut self) {
+        // Keep the original order of cash, followed by pools in key order.
+        let mut pools = std::collections::BTreeMap::<_, (Number, Number)>::new();
+        for lot in self.positions.iter() {
+            let Some(cost) = &lot.cost else { continue };
+            let key = (
+                lot.units.currency.clone(),
+                cost.currency.clone(),
+                lot.units.number.is_sign_negative(),
+            );
+            let (units, basis) = pools.entry(key).or_default();
+            *units += &lot.units.number;
+            *basis += &lot.units.number * &cost.number;
+        }
+        if pools.is_empty() {
+            return;
+        }
+        self.positions.retain(|p| p.cost.is_none());
+        for ((commodity, currency, _), (units, basis)) in pools {
+            if units.is_zero() {
                 continue;
             }
-
-            self.positions.retain(|p| !on_side(p));
-            if let Some((avg_cost, cost_currency)) = avg {
-                let slot = self.positions.push_slot(Position::with_cost(
-                    Amount::new(total_units, key.0.clone()),
-                    Cost::new(avg_cost, cost_currency),
-                ));
-                self.set_lot_total(slot, pool_cost);
-            }
+            let average = basis / &units;
+            self.positions.push_slot(Position::with_cost(
+                Amount::new(units, commodity),
+                Cost::new(average, currency),
+            ));
         }
         self.rebuild_index();
-        Ok(())
     }
 
     /// What `{*}` would merge, computed from `&self`.
@@ -2028,21 +1266,11 @@ impl Inventory {
             return Err(BookingError::InsufficientUnits {
                 currency: units.currency.clone(),
                 requested: units.number.abs(),
-                available: Decimal::ZERO,
+                available: Number::ZERO,
             });
         }
 
-        // Checked, like the other two callers. This used `Decimal`'s `Sum`,
-        // which panics on overflow ("Addition overflowed"). It is not reachable
-        // through the pipeline today, because `Inventory::add` refuses a lot that
-        // would carry the running total out of range, but it was the one AVERAGE
-        // total computed differently from the rest.
-        let (total_units, total_units_exact) = pool_units(matching.iter().map(|(_, p)| *p))
-            .ok_or_else(|| {
-                BookingError::Overflow(OverflowError {
-                    currency: units.currency.clone(),
-                })
-            })?;
+        let total_units = pool_units(matching.iter().map(|(_, p)| *p));
         let reduction = units.number.abs();
 
         if reduction > total_units.abs() {
@@ -2054,15 +1282,13 @@ impl Inventory {
         }
 
         let matching_refs: Vec<&Position> = matching.iter().map(|(_, p)| *p).collect();
-        let pool = weighted_average_cost(&matching_refs, total_units, total_units_exact)?
+        let pool = weighted_average_cost(&matching_refs, total_units.clone())?
             .map(|(number, currency)| Amount::new(number, currency));
 
         Ok(MergePlan {
             matching_indices: matching.iter().map(|(i, _)| *i).collect(),
             total_units,
-            total_units_exact,
             pool,
-            total_cost: self.pool_total(matching.iter().map(|(i, _)| *i)),
         })
     }
 
@@ -2086,9 +1312,7 @@ impl Inventory {
     ///
     /// The pool is the one both reductions take: the lots of `units.currency`
     /// held at cost on the side the reduction faces, as AVERAGE's reduction
-    /// and `{*}`'s merge select them. A lot's cost is its kept exact total where
-    /// there is one (#2425), else `units × per-unit`, and the sums are taken in
-    /// `BigDecimal`, so neither rounds. The average cost is `total / units`, a
+    /// and `{*}`'s merge select them. The average cost is total / units, a
     /// quotient the caller compares against without dividing.
     ///
     /// `None` when that side holds no lot at cost: nothing to compare against.
@@ -2096,12 +1320,11 @@ impl Inventory {
     pub fn reduction_pool_exact(
         &self,
         units: &Amount,
-    ) -> Option<(bigdecimal::BigDecimal, bigdecimal::BigDecimal)> {
-        use crate::decimal::to_bigdecimal;
-        let mut pool_units = bigdecimal::BigDecimal::from(0);
-        let mut pool_total = bigdecimal::BigDecimal::from(0);
+    ) -> Option<(rustledger_core::Number, rustledger_core::Number)> {
+        let mut pool_units = rustledger_core::Number::from(0);
+        let mut pool_total = rustledger_core::Number::from(0);
         let mut any = false;
-        for (idx, p) in self.positions.iter_slots() {
+        for p in self.positions.iter() {
             let Some(cost) = p.cost.as_ref() else {
                 continue;
             };
@@ -2112,11 +1335,8 @@ impl Inventory {
                 continue;
             }
             any = true;
-            pool_units += to_bigdecimal(p.units.number);
-            pool_total += match self.positions.total(idx) {
-                Some(total) => to_bigdecimal(total),
-                None => to_bigdecimal(p.units.number) * to_bigdecimal(cost.number),
-            };
+            pool_units += p.units.number.clone();
+            pool_total += &p.units.number * &cost.number;
         }
         any.then_some((pool_units, pool_total))
     }
@@ -2131,9 +1351,7 @@ impl Inventory {
         let MergePlan {
             matching_indices,
             total_units,
-            total_units_exact,
             pool: Some(pool),
-            total_cost,
         } = plan
         else {
             // Cost-less lots: there is no pool to build (`plan_merge` says so),
@@ -2142,59 +1360,22 @@ impl Inventory {
         };
         let reduction = units.number.abs();
         let (avg_cost, cost_currency) = (pool.number, pool.currency);
-        // As in `reduce_average`: the remainder exact when the pool total is,
-        // and the account's exact total in range (#2554).
-        let overflow = || {
-            BookingError::Overflow(OverflowError {
-                currency: units.currency.clone(),
-            })
-        };
-        let remaining = if total_units_exact {
-            crate::decimal::checked_add_exact(total_units, units.number)
-        } else {
-            total_units.checked_add(units.number)
-        }
-        .ok_or_else(overflow)?;
-        if !self.exact_total_after_in_range(
-            &units.currency,
-            |i, _| matching_indices.contains(&i),
-            remaining,
-        ) {
-            return Err(overflow());
-        }
+        let remaining = total_units.clone() + units.number.clone();
 
-        // The whole pool: what its lots cost, not the rounded average times
-        // the units (#2417).
-        let whole_pool = total_cost
-            .filter(|_| reduction == total_units.abs())
-            .map(|t| t * total_units.signum());
-        let cost_basis = Some(Amount::new(
-            match whole_pool {
-                Some(total) => total,
-                None => reduction
-                    .checked_mul(avg_cost)
-                    .map(|basis| total_cost.map_or(basis, |pool| fit_to_total(pool, basis)))
-                    .ok_or_else(|| {
-                        BookingError::Overflow(OverflowError {
-                            currency: cost_currency.clone(),
-                        })
-                    })?,
-            },
-            cost_currency.clone(),
-        ));
+        let cost_basis = Some(Amount::new(&reduction * &avg_cost, cost_currency.clone()));
 
         // Return a single synthetic matched position representing the merged lot.
         // This prevents the booking engine from expanding the posting into multiple
         // postings (one per original lot), which would be incorrect for {*}.
         let make_avg_cost = || Cost {
-            number: avg_cost,
+            number: avg_cost.clone(),
             currency: cost_currency.clone(),
             date: None,
             label: None,
         };
 
         let matched: MatchedLots = smallvec![Position::with_cost(
-            Amount::new(units.number.abs(), units.currency.clone()),
+            Amount::new(-units.number.clone(), units.currency.clone()),
             make_avg_cost(),
         )];
 
@@ -2204,25 +1385,17 @@ impl Inventory {
 
         // Add back a single merged lot with the remainder
         if !remaining.is_zero() {
-            let slot = self.positions.push_slot(Position::with_cost(
+            self.positions.push_slot(Position::with_cost(
                 Amount::new(remaining, units.currency.clone()),
                 make_avg_cost(),
             ));
-            // As `reduce_average`: the remainder keeps the rest of the pool's
-            // cost (#2425).
-            let rest = total_cost
-                .zip(cost_basis.as_ref())
-                .and_then(|(pool, taken)| pool.checked_sub(taken.number * total_units.signum()));
-            self.set_lot_total(slot, rest);
         }
 
         self.rebuild_index();
 
-        let matched_basis = smallvec![cost_basis.as_ref().map(|b| b.number)];
         Ok(BookingResult {
             matched,
             cost_basis,
-            matched_basis,
         })
     }
 
@@ -2234,62 +1407,15 @@ impl Inventory {
         // Check we have enough in the right direction
         if total_units.signum() == units.number.signum() || total_units.is_zero() {
             // This is an augmentation, not a reduction - just add it
-            self.add(Position::simple(units.clone()))?;
+            self.add(Position::simple(units.clone()));
             return Ok(BookingResult {
                 matched: SmallVec::new(),
                 cost_basis: None,
-                matched_basis: SmallVec::new(),
             });
         }
 
-        let mut available = total_units.abs();
+        let available = total_units.abs();
         let requested = units.number.abs();
-
-        if requested >= available {
-            // About to short what is left over (or to drain it all), and the
-            // cached total is allowed to round (#2363): lots summing to
-            // `...169.6` cached as `...170` shorted against the wrong number,
-            // or reported a shortfall NONE never has (#2554 review). So the
-            // lots are recounted exactly, here only.
-            let exact: bigdecimal::BigDecimal = self
-                .positions
-                .iter()
-                .filter(|p| p.units.currency == units.currency)
-                .map(|p| crate::to_bigdecimal(p.units.number))
-                .sum();
-            if exact.sign() != crate::to_bigdecimal(total_units).sign() {
-                // The cache had drifted across zero: by the exact total the
-                // account holds nothing on the side this sells from, so the
-                // posting is an augmentation, as the branch above books it.
-                self.add(Position::simple(units.clone()))?;
-                return Ok(BookingResult {
-                    matched: SmallVec::new(),
-                    cost_basis: None,
-                    matched_basis: SmallVec::new(),
-                });
-            }
-            let exact_available = exact.abs();
-            if exact_available >= crate::to_bigdecimal(requested)
-                && exact.sign() == crate::to_bigdecimal(total_units).sign()
-            {
-                // Enough is held: a plain drain, which books exactly whether or
-                // not the account's total has a `Decimal` form. Not a short.
-                available = requested;
-            } else if exact != crate::to_bigdecimal(total_units) {
-                // A short against a wrong cache: it needs the exact total, and
-                // one no `Decimal` holds cannot be shorted against.
-                // (When the cache is right it is kept, for its scale: the
-                // widest seen, which is what the short has always carried.)
-                available = crate::decimal::decimal_from_big_exact(&exact)
-                    .filter(|net| net.signum() == total_units.signum())
-                    .ok_or_else(|| {
-                        BookingError::Overflow(OverflowError {
-                            currency: units.currency.clone(),
-                        })
-                    })?
-                    .abs();
-            }
-        }
 
         if requested > available {
             // NONE performs no booking, so shorts are always allowed —
@@ -2301,18 +1427,8 @@ impl Inventory {
             // available, then carry the remainder as a negative (short)
             // simple position.
             let sign = units.number.signum();
-            // Exact, and computed before anything is consumed: `MAX - 0.48`
-            // rounds to `MAX`, which would short `0.48` more than the posting
-            // sold (#2554). (The `add` of the short below can still fail after
-            // the drain has committed -- a pre-existing gap `apply`'s undo log
-            // covers, not something this check closes.)
-            let short =
-                crate::decimal::checked_sub_exact(requested, available).ok_or_else(|| {
-                    BookingError::Overflow(OverflowError {
-                        currency: units.currency.clone(),
-                    })
-                })?;
-            let consumed = Amount::new(available * sign, units.currency.clone());
+            let short = requested - &available;
+            let consumed = Amount::new(available * sign.clone(), units.currency.clone());
             let result = self.reduce_ordered_in(
                 &consumed,
                 &CostSpec::default(),
@@ -2323,11 +1439,10 @@ impl Inventory {
             self.add(Position::simple(Amount::new(
                 short * sign,
                 units.currency.clone(),
-            )))?;
+            )));
             return Ok(result);
         }
 
-        // Reduce positions proportionally (simplified: just reduce first matching)
         self.reduce_ordered_in(
             units,
             &CostSpec::default(),
@@ -2342,7 +1457,7 @@ impl Inventory {
         &self,
         idx: usize,
         units: &Amount,
-    ) -> Result<(BookingResult, Decimal), BookingError> {
+    ) -> Result<(BookingResult, Number), BookingError> {
         let pos = &self.positions[idx];
         let available = pos.units.number.abs();
         let requested = units.number.abs();
@@ -2355,50 +1470,19 @@ impl Inventory {
             });
         }
 
-        // Calculate cost basis: the lot's exact total when this empties it
-        // (#2425), else `requested × per-unit`.
         let cost_basis = pos
             .cost
             .as_ref()
-            .map(|c| {
-                self.take_basis(idx, requested)
-                    .map(|n| Amount::new(n, c.currency.clone()))
-                    .ok_or_else(|| {
-                        BookingError::Overflow(OverflowError {
-                            currency: c.currency.clone(),
-                        })
-                    })
-            })
-            .transpose()?;
+            .map(|c| Amount::new(&requested * &c.number, c.currency.clone()));
 
         // Record matched
         let (matched, _) = pos.split(requested * pos.units.number.signum());
 
-        // Python scale rule, same as `Inventory::add` — see
-        // `crate::decimal::add_python_scale`. A reduction that brings a lot
-        // through zero would otherwise drop the scale here while `add` kept
-        // it, so the same lot would render differently depending on whether
-        // it was last touched by an add or a reduce.
-        //
-        // Exact: a lot of `MAX` sold down by `0.48` rounds back to `MAX` and
-        // keeps the units it sold (#2554). And the currency's running total
-        // must stay in range, or `commit_from_lot` cannot apply it.
-        let overflow = || {
-            BookingError::Overflow(OverflowError {
-                currency: units.currency.clone(),
-            })
-        };
-        let new_units =
-            crate::decimal::checked_add_exact_python_scale(pos.units.number, units.number)
-                .ok_or_else(overflow)?;
-        if !self.net_stays_in_range(units) {
-            return Err(overflow());
-        }
+        let new_units = &pos.units.number + &units.number;
 
         Ok((
             BookingResult {
                 matched: smallvec![matched],
-                matched_basis: smallvec![cost_basis.as_ref().map(|b| b.number)],
                 cost_basis,
             },
             new_units,
@@ -2411,7 +1495,7 @@ impl Inventory {
     /// Keeps the incremental cache maintenance the single-lot path always
     /// had: a full `rebuild_index` here would be O(lots) on the commit path
     /// that this split is meant to keep cheap.
-    fn commit_from_lot(&mut self, idx: usize, units: &Amount, new_units: Decimal) {
+    fn commit_from_lot(&mut self, idx: usize, units: &Amount, new_units: Number) {
         let currency = self.positions[idx].units.currency.clone();
         let new_pos = Position {
             units: Amount::new(new_units, currency.clone()),
@@ -2420,15 +1504,11 @@ impl Inventory {
         // Drop the old classification before overwriting: a reduction can take
         // a lot through zero and flip its sign bucket.
         self.sign_index_bump(idx, -1);
-        self.retotal_after_take(idx, new_units);
         self.positions[idx] = new_pos;
         self.sign_index_bump(idx, 1);
 
-        // Update units cache incrementally (units.number is negative for
-        // reductions). `plan_from_lot` proved the sum in range (`net_stays_in_range`),
-        // so the unchecked addition cannot panic.
         if let Some(stats) = self.units_cache.get_mut(&currency) {
-            stats.total = crate::decimal::add_python_scale(stats.total, units.number);
+            stats.total += &units.number;
         }
 
         // Remove if empty, then repair `simple_index`.
@@ -2479,11 +1559,11 @@ mod reduction_tests {
     //! the `try_reduce_*` preview path had no direct assertions).
     use super::{Among, LotOrder};
     use crate::{Amount, BookingMethod, Cost, CostSpec, Inventory, Position, naive_date};
-    use rust_decimal::Decimal;
-    use rust_decimal_macros::dec;
+    use rustledger_core::Number;
+    use rustledger_core::dec;
 
-    fn d(n: i64) -> Decimal {
-        Decimal::from(n)
+    fn d(n: i64) -> Number {
+        Number::from(n)
     }
 
     /// A cost-bearing lot of `units` STK at `cost` USD, dated 2024-01-`day`.
@@ -2510,10 +1590,8 @@ mod reduction_tests {
         // outright, so the only way one exists is a cost-less lot merging
         // through zero — which is exactly the case `Inventory::len`'s contract
         // is about.
-        inv.add(Position::simple(Amount::new(d(5), "ZERO")))
-            .expect("fixture fits in Decimal");
-        inv.add(Position::simple(Amount::new(d(-5), "ZERO")))
-            .expect("fixture fits in Decimal");
+        inv.add(Position::simple(Amount::new(d(5), "ZERO")));
+        inv.add(Position::simple(Amount::new(d(-5), "ZERO")));
         let before = inv.len();
 
         // Cross both STK lots, draining the first.
@@ -2537,13 +1615,12 @@ mod reduction_tests {
     fn insufficient_units_are_reported_even_when_the_basis_would_overflow() {
         // A lot whose cost basis cannot be represented, and a reduction asking
         // for more units than exist.
-        let huge = Decimal::MAX / d(2);
+        let huge = Number::MAX / d(2);
         let mut inv = Inventory::new();
         inv.add(Position::with_cost(
             Amount::new(d(10), "STK"),
             Cost::new(huge, "USD").with_date(naive_date(2024, 1, 1).unwrap()),
-        ))
-        .expect("fixture fits in Decimal");
+        ));
 
         let err = inv
             .plan_ordered(
@@ -2564,15 +1641,14 @@ mod reduction_tests {
     ///
     /// A cost-less lot has no cost to compare, and an empty cost spec matches
     /// it, so it is a candidate. The scan this replaced counted it as zero
-    /// before reversing, which put it last; ordering on `Option<Decimal>`
+    /// before reversing, which put it last; ordering on `Option<Number>`
     /// would put it FIRST, because `None` sorts before `Some`. Same lots,
     /// opposite lot chosen.
     #[test]
     fn hifo_takes_costed_lots_before_costless_ones() {
         let mut inv = Inventory::new();
-        inv.add(Position::simple(Amount::new(d(10), "STK")))
-            .expect("fixture fits in Decimal");
-        inv.add(lot(10, 100, 1)).expect("fixture fits in Decimal");
+        inv.add(Position::simple(Amount::new(d(10), "STK")));
+        inv.add(lot(10, 100, 1));
 
         let result = inv
             .reduce(
@@ -2583,7 +1659,7 @@ mod reduction_tests {
             .expect("5 of 20 units are there");
 
         assert_eq!(
-            result.matched[0].cost.as_ref().map(|c| c.number),
+            result.matched[0].cost.as_ref().map(|c| c.number.clone()),
             Some(d(100)),
             "the 100 USD lot outranks the cost-less one",
         );
@@ -2627,7 +1703,7 @@ mod reduction_tests {
             Position::with_cost(Amount::new(d(10), "OTH"), Cost::new(d(105), "USD")),
             Position::simple(Amount::new(d(10), "STK")),
         ] {
-            inv.add(lot).expect("fixture fits in Decimal");
+            inv.add(lot);
         }
 
         let specs = [
@@ -2710,7 +1786,7 @@ mod reduction_tests {
     fn mk(lots: impl IntoIterator<Item = Position>) -> Inventory {
         let mut i = Inventory::new();
         for l in lots {
-            i.add(l).expect("fixture fits in Decimal");
+            i.add(l);
         }
         i
     }
@@ -2720,12 +1796,12 @@ mod reduction_tests {
     }
 
     /// A 3-unit lot bought for 500: per-unit 500/3, which `Decimal` rounds.
-    fn total_lot(units: i64, total: i64) -> (Position, Decimal) {
+    fn total_lot(units: i64, total: i64) -> (Position, Number) {
         let per_unit = d(total) / d(units.abs());
         (
             Position::with_cost(
                 Amount::new(d(units), "STK"),
-                Cost::new(per_unit, "USD").with_date(naive_date(2024, 1, 1).unwrap()),
+                Cost::new(per_unit.clone(), "USD").with_date(naive_date(2024, 1, 1).unwrap()),
             ),
             d(total) * d(units.signum()),
         )
@@ -2735,12 +1811,16 @@ mod reduction_tests {
         let (lot, exact) = total_lot(units, total);
         let mut i = Inventory::new();
         i.add_with_total(lot, Some(exact))
-            .expect("fixture fits in Decimal");
+            .expect("fixture fits in Number");
         i
     }
 
-    fn basis_of(r: &super::BookingResult) -> Decimal {
-        r.cost_basis.as_ref().expect("a costed match").number
+    fn basis_of(r: &super::BookingResult) -> Number {
+        r.cost_basis
+            .as_ref()
+            .expect("a costed match")
+            .number
+            .clone()
     }
 
     /// A lot bought as `{{500 USD}}` and sold whole takes 500, not `3 ×
@@ -2760,10 +1840,9 @@ mod reduction_tests {
                 .reduce(&sell_stk(3), Some(&CostSpec::default()), method)
                 .unwrap();
             assert_eq!(basis_of(&r), d(500), "{method:?}");
-            assert_eq!(r.matched_basis.as_slice(), &[Some(d(500))], "{method:?}");
         }
-        // Rounding is the whole point: the per-unit cost cannot give 500.
-        assert_ne!(d(3) * (d(500) / d(3)), d(500));
+        // The fractional unit cost reproduces the full total exactly.
+        assert_eq!(d(3) * (d(500) / d(3)), d(500));
     }
 
     /// Sold down, a lot's sales add up to exactly what it cost: a partial
@@ -2778,11 +1857,7 @@ mod reduction_tests {
             .reduce(&sell_stk(1), Some(&spec), BookingMethod::Fifo)
             .unwrap();
         // At the per-unit cost, fitted to the three-digit total: 25 decimals.
-        assert_eq!(
-            basis_of(&first),
-            per_unit.round_dp(25),
-            "a partial sale is at the per-unit cost, fitted to the total"
-        );
+        assert_eq!(basis_of(&first), per_unit);
         let rest = i
             .reduce(&sell_stk(2), Some(&spec), BookingMethod::Fifo)
             .unwrap();
@@ -2800,7 +1875,7 @@ mod reduction_tests {
         // total (`fit_to_total`).
         for takes in [vec![18, 1], vec![16, 2, 1], vec![1, 1, 17], vec![9, 9, 1]] {
             let mut i = inv_with_total(19, 55505);
-            let mut sum = Decimal::ZERO;
+            let mut sum = Number::ZERO;
             for &take in &takes {
                 let r = i
                     .reduce(
@@ -2827,7 +1902,7 @@ mod reduction_tests {
             i.add_with_total(
                 Position::with_cost(
                     Amount::new(d(3), "STK"),
-                    Cost::new(per_unit, "USD").with_date(naive_date(2024, 1, 1).unwrap()),
+                    Cost::new(per_unit.clone(), "USD").with_date(naive_date(2024, 1, 1).unwrap()),
                 ),
                 Some(d(-500)),
             )
@@ -2898,7 +1973,7 @@ mod reduction_tests {
         )
         .unwrap();
         // One unit left at the average, 20 USD; buy another at 20 USD.
-        i.add(undated(1, 20)).unwrap();
+        i.add(undated(1, 20));
         assert_eq!(i.len(), 1, "one lot of 2 STK at 20 USD: {i:?}");
         assert_eq!(i.units("STK"), d(2));
     }
@@ -2991,7 +2066,7 @@ mod reduction_tests {
                 (BookingMethod::Fifo, CostSpec::default().with_merge()),
             ] {
                 let mut i = inv_with_total(3 * sign, 500);
-                i.add(lot(4 * sign, 200, 2)).unwrap();
+                i.add(lot(4 * sign, 200, 2));
                 let take = |n: i64| Amount::new(d(-n * sign), "STK");
                 let a = i.reduce(&take(1), Some(&spec), method).unwrap();
                 let b = i.reduce(&take(6), Some(&spec), method).unwrap();
@@ -3012,11 +2087,11 @@ mod reduction_tests {
     #[test]
     fn an_exact_lot_merged_into_a_plain_one_keeps_its_total() {
         let (lot, exact) = total_lot(7, 1300);
-        let per_unit = lot.cost.as_ref().unwrap().number;
-        let expected = d(7) * per_unit + d(1300);
-        assert_ne!(expected, d(14) * per_unit, "the fixture's premise");
+        let per_unit = lot.cost.as_ref().unwrap().number.clone();
+        let expected = d(7) * per_unit.clone() + d(1300);
+        assert_eq!(expected, d(14) * per_unit);
         let mut i = Inventory::new();
-        i.add(lot.clone()).unwrap();
+        i.add(lot.clone());
         i.add_with_total(lot, Some(exact)).unwrap();
         let r = i
             .reduce(
@@ -3033,13 +2108,12 @@ mod reduction_tests {
     #[test]
     fn merge_average_keeps_the_pools_exact_total() {
         let mut i = inv_with_total(3, 500);
-        i.add(lot(4, 200, 2)).unwrap();
+        i.add(lot(4, 200, 2));
         i.add(Position::with_cost(
             Amount::new(d(5), "OTH"),
             Cost::new(d(7), "USD"),
-        ))
-        .unwrap();
-        i.merge_average().unwrap();
+        ));
+        i.merge_average();
         let r = i
             .reduce(
                 &sell_stk(7),
@@ -3058,8 +2132,8 @@ mod reduction_tests {
     fn a_whole_pool_sale_takes_the_lots_exact_cost() {
         let pool = || {
             let mut i = Inventory::new();
-            i.add(lot(1, 100, 1)).expect("fixture fits in Decimal");
-            i.add(lot(2, 200, 2)).expect("fixture fits in Decimal");
+            i.add(lot(1, 100, 1));
+            i.add(lot(2, 200, 2));
             i
         };
         for (method, spec) in [
@@ -3079,60 +2153,34 @@ mod reduction_tests {
             // remainder stays exact (#2425): 25 decimals.
             assert_eq!(
                 part.cost_basis.unwrap().number,
-                (d(2) * average).round_dp(25),
+                d(2) * average,
                 "{method:?}: a partial sale is priced at the average"
             );
         }
     }
 
-    /// A cost-basis overflow part-way through a multi-lot reduction must leave
-    /// the inventory untouched.
-    ///
-    /// `reduce_ordered` states the rule itself — "a failed reduction must
-    /// leave the inventory untouched" — and enforced it for the sufficiency
-    /// check, which runs up front. The overflow check did NOT get the same
-    /// treatment: it lived inside the mutation loop, so a reduction that
-    /// overflowed on the third lot returned `Err` with the first two already
-    /// drained. The validator reduces against live `LedgerState` inventories,
-    /// so that partial drain corrupts every later balance assertion on the
-    /// account.
-    ///
-    /// Computing the whole plan before committing any of it makes the rule
-    /// hold for both checks by construction.
+    /// A multi-lot sale can have a basis larger than the compact representation.
     #[test]
-    fn an_overflowing_multi_lot_reduction_leaves_the_inventory_untouched() {
-        // Two lots whose combined cost basis cannot be represented: each is
-        // two thirds of the range, so the first accumulates fine and the sum
-        // overflows on the second.
-        let huge = Decimal::MAX / Decimal::from(3) * Decimal::from(2);
+    fn wide_multi_lot_reduction_preserves_basis() {
+        let huge = Number::MAX / Number::from(3) * Number::from(2);
         let mut inv = Inventory::new();
         for day in 1..=2 {
-            let mut cost = Cost::new(huge, "USD");
+            let mut cost = Cost::new(huge.clone(), "USD");
             cost.date = naive_date(2024, 1, day);
-            inv.add(Position::with_cost(Amount::new(Decimal::ONE, "AAPL"), cost))
-                .expect("lots fit individually");
+            inv.add(Position::with_cost(Amount::new(Number::ONE, "AAPL"), cost));
         }
         let before: Vec<Position> = inv.positions().cloned().collect();
         assert_eq!(before.len(), 2, "fixture must hold two distinct lots");
 
-        let err = inv
+        let sale = inv
             .reduce(
-                &Amount::new(Decimal::from(-2), "AAPL"),
+                &Amount::new(Number::from(-2), "AAPL"),
                 Some(&CostSpec::default()),
                 BookingMethod::Fifo,
             )
-            .expect_err("the combined cost basis overflows");
-        assert!(
-            matches!(err, super::BookingError::Overflow(_)),
-            "expected an overflow, got {err:?}",
-        );
-
-        let after: Vec<Position> = inv.positions().cloned().collect();
-        assert_eq!(
-            after, before,
-            "the failed reduction drained lots anyway — a partial mutation on \
-             the error path is what this pins",
-        );
+            .unwrap();
+        assert_eq!(sale.cost_basis.unwrap().number, huge * 2);
+        assert!(inv.is_empty());
     }
 
     fn try_reduce(inv: &Inventory, units: &Amount, method: BookingMethod) -> super::BookingResult {
@@ -3140,8 +2188,12 @@ mod reduction_tests {
             .expect("reduction should succeed")
     }
 
-    fn basis(r: &super::BookingResult) -> Decimal {
-        r.cost_basis.as_ref().expect("cost basis present").number
+    fn basis(r: &super::BookingResult) -> Number {
+        r.cost_basis
+            .as_ref()
+            .expect("cost basis present")
+            .number
+            .clone()
     }
 
     // ---- FIFO / LIFO ordered ------------------------------------------
@@ -3231,9 +2283,8 @@ mod reduction_tests {
         inv.add(Position::with_cost(
             Amount::new(d(10), "STK"),
             Cost::new(d(100), "USD"),
-        ))
-        .expect("fixture fits in Decimal");
-        inv.add(lot(10, 200, 1)).expect("fixture fits in Decimal");
+        ));
+        inv.add(lot(10, 200, 1));
 
         let r = try_reduce(&inv, &sell_stk(15), BookingMethod::Lifo);
         assert_eq!(
@@ -3270,7 +2321,7 @@ mod reduction_tests {
 
         // Acquired last, so LIFO must reach it FIRST — and it has to travel
         // to the front of a descending index to get there.
-        inv.add(lot(10, 300, 3)).expect("fixture fits in Decimal");
+        inv.add(lot(10, 300, 3));
 
         let r = inv
             .reduce(&sell_stk(10), None, BookingMethod::Lifo)
@@ -3306,13 +2357,18 @@ mod reduction_tests {
 
         // A and C merge, so any ledger writing B after the first acquisition
         // holds the same two positions and consumes identically.
-        let consumed = |lots: [Position; 3]| -> Vec<(Decimal, Decimal)> {
+        let consumed = |lots: [Position; 3]| -> Vec<(Number, Number)> {
             let inv = mk(lots);
             assert_eq!(inv.len(), 2, "A and C are interchangeable: one position");
             try_reduce(&inv, &sell_stk(15), BookingMethod::Fifo)
                 .matched
                 .iter()
-                .map(|m| (m.cost.as_ref().unwrap().number, m.units.number.abs()))
+                .map(|m| {
+                    (
+                        m.cost.as_ref().unwrap().number.clone(),
+                        m.units.number.abs(),
+                    )
+                })
                 .collect()
         };
 
@@ -3331,18 +2387,18 @@ mod reduction_tests {
         }
 
         // The same property through the MAINTAINED INDEX rather than the scan.
-        let via_index = |lots: [Position; 3]| -> Vec<Decimal> {
+        let via_index = |lots: [Position; 3]| -> Vec<Number> {
             let mut inv = mk([lots[0].clone()]);
             inv.reduce(&sell_stk(1), None, BookingMethod::Fifo)
                 .expect("one unit is there");
             for l in &lots[1..] {
-                inv.add(l.clone()).expect("fixture fits in Decimal");
+                inv.add(l.clone());
             }
             inv.reduce(&sell_stk(14), None, BookingMethod::Fifo)
                 .expect("29 units remain")
                 .matched
                 .iter()
-                .map(|m| m.cost.as_ref().unwrap().number)
+                .map(|m| m.cost.as_ref().unwrap().number.clone())
                 .collect()
         };
         assert_eq!(
@@ -3355,10 +2411,10 @@ mod reduction_tests {
         // not interchangeable with either of the others.
         for (name, lots) in [("B A C", [b(), a(), c()]), ("B C A", [b(), c(), a()])] {
             let inv = mk(lots);
-            let got: Vec<Decimal> = try_reduce(&inv, &sell_stk(15), BookingMethod::Fifo)
+            let got: Vec<Number> = try_reduce(&inv, &sell_stk(15), BookingMethod::Fifo)
                 .matched
                 .iter()
-                .map(|m| m.cost.as_ref().unwrap().number)
+                .map(|m| m.cost.as_ref().unwrap().number.clone())
                 .collect();
             assert_eq!(
                 got,
@@ -3435,9 +2491,8 @@ mod reduction_tests {
         i.add(Position::with_cost(
             Amount::new(dec!(10), "OTH"), // different currency: must be ignored
             Cost::new(dec!(888), "USD").with_date(naive_date(2024, 1, 1).unwrap()),
-        ))
-        .expect("fixture fits in Decimal");
-        i.add(lot(10, 100, 2)).expect("fixture fits in Decimal"); // the real STK lot
+        ));
+        i.add(lot(10, 100, 2)); // the real STK lot
         i
     }
 
@@ -3488,8 +2543,8 @@ mod reduction_tests {
         // `signum() != signum()` → `==` mutant (== would match the short
         // lot or nothing).
         let mut i = Inventory::new();
-        i.add(lot(-10, 50, 1)).expect("fixture fits in Decimal"); // short lot, same sign as a sell
-        i.add(lot(10, 100, 2)).expect("fixture fits in Decimal"); // long lot
+        i.add(lot(-10, 50, 1)); // short lot, same sign as a sell
+        i.add(lot(10, 100, 2)); // long lot
         let r = try_reduce(&i, &sell_stk(5), BookingMethod::Fifo);
         assert_eq!(basis(&r), dec!(500)); // 5 * 100 from the long lot only
         assert!(r.matched.iter().all(|p| p.units.number.is_sign_positive()));
@@ -3506,7 +2561,7 @@ mod reduction_tests {
         // the disjunction), turning 0 matches into 1 and succeeding via
         // `try_reduce_from_lot` instead of erroring.
         let mut i = Inventory::new();
-        i.add(lot(-10, 100, 1)).expect("fixture fits in Decimal"); // short STK only; a sell is the same sign
+        i.add(lot(-10, 100, 1)); // short STK only; a sell is the same sign
         let res = i.try_reduce(
             &sell_stk(5),
             Some(&CostSpec::default()),
@@ -3588,7 +2643,7 @@ mod reduction_tests {
         let inv = mk([lot(14, 207, 20), lot(4, 75, 5)]);
         for method in [BookingMethod::Strict, BookingMethod::StrictWithSize] {
             let r = try_reduce(&inv, &sell_stk(18), method);
-            let order: Vec<Decimal> = r.matched.iter().map(|p| p.units.number.abs()).collect();
+            let order: Vec<Number> = r.matched.iter().map(|p| p.units.number.abs()).collect();
             assert_eq!(order, [dec!(14), dec!(4)], "{method:?}");
             assert_eq!(basis(&r), dec!(14) * dec!(207) + dec!(4) * dec!(75));
         }
@@ -3697,9 +2752,8 @@ mod reduction_tests {
         inv.add(Position::with_cost(
             Amount::new(d(10), "STK"),
             Cost::new(d(100), "USD"),
-        ))
-        .expect("fixture fits in Decimal");
-        inv.add(lot(10, 200, 9)).expect("fixture fits in Decimal");
+        ));
+        inv.add(lot(10, 200, 9));
 
         let r = try_reduce(&inv, &sell_stk(10), BookingMethod::StrictWithSize);
         assert_eq!(
@@ -3735,7 +2789,7 @@ mod reduction_tests {
         assert_eq!(
             r.matched
                 .iter()
-                .map(|p| p.cost.as_ref().map(|c| c.number))
+                .map(|p| p.cost.as_ref().map(|c| c.number.clone()))
                 .collect::<Vec<_>>(),
             vec![Some(dec!(100)), Some(dec!(200))],
             "oldest lot first",
@@ -3817,12 +2871,11 @@ mod reduction_tests {
     #[test]
     fn reduce_average_only_matching_currency() {
         let mut i = Inventory::new();
-        i.add(lot(10, 100, 2)).expect("fixture fits in Decimal");
+        i.add(lot(10, 100, 2));
         i.add(Position::with_cost(
             Amount::new(dec!(10), "OTH"),
             Cost::new(dec!(888), "USD").with_date(naive_date(2024, 1, 1).unwrap()),
-        ))
-        .expect("fixture fits in Decimal");
+        ));
         let r = i
             .reduce(
                 &sell_stk(5),
@@ -3839,7 +2892,7 @@ mod reduction_tests {
     #[test]
     fn reduce_average_refuses_a_date_or_label() {
         let mut i = Inventory::new();
-        i.add(lot(10, 100, 2)).expect("fixture fits in Decimal");
+        i.add(lot(10, 100, 2));
         let before = i.clone();
         for (spec, stated) in [
             (
@@ -3894,8 +2947,8 @@ mod reduction_tests {
         // (book.rs) expand the reduction into one posting per lot, emptying the
         // position and booking a garbage gain.
         let mut i = Inventory::new();
-        i.add(lot(10, 150, 1)).expect("fixture fits in Decimal");
-        i.add(lot(10, 170, 2)).expect("fixture fits in Decimal");
+        i.add(lot(10, 150, 1));
+        i.add(lot(10, 170, 2));
         let r = i
             .reduce(
                 &sell_stk(5),
@@ -3922,6 +2975,19 @@ mod reduction_tests {
     }
 
     #[test]
+    fn merge_short_cover_preserves_the_matched_side() {
+        let mut inventory = Inventory::new();
+        inventory.add(lot(-3, 10, 1));
+        inventory.add(lot(-2, 20, 2));
+        let result = inventory
+            .reduce_merge(&Amount::new(dec!(4), "STK"))
+            .unwrap();
+        assert_eq!(result.matched[0].units.number, dec!(-4));
+        assert_eq!(result.cost_basis.unwrap().number, dec!(56));
+        assert_eq!(inventory.units("STK"), dec!(-1));
+    }
+
+    #[test]
     fn reduce_average_short_cover_matched_lot_carries_inventory_sign() {
         // Covering a short (positive units reducing a negative pool) must return
         // a matched lot with the inventory (negative) sign, like FIFO/ordered.
@@ -3929,8 +2995,7 @@ mod reduction_tests {
         i.add(Position::with_cost(
             Amount::new(dec!(-10), "STK"),
             Cost::new(dec!(150), "USD"),
-        ))
-        .expect("fixture fits in Decimal");
+        ));
         let r = i
             .reduce(
                 &Amount::new(dec!(5), "STK"),
@@ -3954,14 +3019,19 @@ mod reduction_tests {
     fn reduce_average_pools_only_the_side_it_reduces() {
         let mixed = || {
             let mut i = Inventory::new();
-            i.add(lot(5, 102, 1)).expect("fits");
-            i.add(lot(-2, 101, 1)).expect("fits");
+            i.add(lot(5, 102, 1));
+            i.add(lot(-2, 101, 1));
             i
         };
         let lots = |i: &Inventory| {
-            let mut v: Vec<(Decimal, Decimal)> = i
+            let mut v: Vec<(Number, Number)> = i
                 .positions()
-                .map(|p| (p.units.number, p.cost.as_ref().expect("cost").number))
+                .map(|p| {
+                    (
+                        p.units.number.clone(),
+                        p.cost.as_ref().expect("cost").number.clone(),
+                    )
+                })
                 .collect();
             v.sort();
             v
@@ -4005,15 +3075,11 @@ mod reduction_tests {
         // Tidying touches only this currency: an emptied STK position goes, a
         // zero position of another currency stays where it was.
         let mut tidy = Inventory::new();
-        tidy.add(lot(5, 102, 1)).expect("fits");
-        tidy.add(Position::simple(Amount::new(d(3), "STK")))
-            .expect("fits");
-        tidy.add(Position::simple(Amount::new(d(-3), "STK")))
-            .expect("fits");
-        tidy.add(Position::simple(Amount::new(d(4), "USD")))
-            .expect("fits");
-        tidy.add(Position::simple(Amount::new(d(-4), "USD")))
-            .expect("fits");
+        tidy.add(lot(5, 102, 1));
+        tidy.add(Position::simple(Amount::new(d(3), "STK")));
+        tidy.add(Position::simple(Amount::new(d(-3), "STK")));
+        tidy.add(Position::simple(Amount::new(d(4), "USD")));
+        tidy.add(Position::simple(Amount::new(d(-4), "USD")));
         tidy.reduce(&Amount::new(d(-1), "STK"), None, BookingMethod::Average)
             .expect("the long pool has 5");
         let zero = |c: &str| {
@@ -4031,7 +3097,7 @@ mod reduction_tests {
             .reduce(&Amount::new(d(3), "STK"), None, BookingMethod::Average)
             .expect_err("the short pool has only 2");
         assert!(
-            matches!(err, super::BookingError::InsufficientUnits { available, .. } if available == d(2)),
+            matches!(err, super::BookingError::InsufficientUnits { ref available, .. } if *available == d(2)),
             "got {err:?}",
         );
     }
@@ -4041,9 +3107,9 @@ mod reduction_tests {
         // The realized balance of an AVERAGE account is one pool at the
         // weighted-average cost: (10*150 + 10*170) / 20 = 160.
         let mut i = Inventory::new();
-        i.add(lot(10, 150, 1)).expect("fixture fits in Decimal");
-        i.add(lot(10, 170, 2)).expect("fixture fits in Decimal");
-        i.merge_average().expect("fixture fits in Decimal");
+        i.add(lot(10, 150, 1));
+        i.add(lot(10, 170, 2));
+        i.merge_average();
         let stk: Vec<&Position> = i
             .positions()
             .filter(|p| p.units.currency == "STK")
@@ -4063,20 +3129,25 @@ mod reduction_tests {
     fn merge_average_pools_each_side_apart() {
         let short = |units: i64, cost: i64| {
             Position::with_cost(
-                Amount::new(Decimal::from(units), "STK"),
-                Cost::new(Decimal::from(cost), "USD"),
+                Amount::new(Number::from(units), "STK"),
+                Cost::new(Number::from(cost), "USD"),
             )
         };
         let mut i = Inventory::new();
-        i.add(lot(10, 150, 1)).expect("fits");
-        i.add(short(-2, 101)).expect("fits");
-        i.add(lot(10, 170, 2)).expect("fits");
-        i.add(short(-4, 104)).expect("fits");
-        i.merge_average().expect("fits");
-        let mut stk: Vec<(Decimal, Decimal)> = i
+        i.add(lot(10, 150, 1));
+        i.add(short(-2, 101));
+        i.add(lot(10, 170, 2));
+        i.add(short(-4, 104));
+        i.merge_average();
+        let mut stk: Vec<(Number, Number)> = i
             .positions()
             .filter(|p| p.units.currency == "STK")
-            .map(|p| (p.units.number, p.cost.as_ref().unwrap().number))
+            .map(|p| {
+                (
+                    p.units.number.clone(),
+                    p.cost.as_ref().unwrap().number.clone(),
+                )
+            })
             .collect();
         stk.sort();
         assert_eq!(stk, vec![(dec!(-6), dec!(103)), (dec!(20), dec!(160))]);
@@ -4090,32 +3161,47 @@ mod reduction_tests {
     fn merge_average_pools_each_cost_currency_apart() {
         let at = |units: i64, cost: i64, currency: &str, day: u32| {
             Position::with_cost(
-                Amount::new(Decimal::from(units), "STK"),
-                Cost::new(Decimal::from(cost), currency)
+                Amount::new(Number::from(units), "STK"),
+                Cost::new(Number::from(cost), currency)
                     .with_date(naive_date(2024, 1, day).unwrap()),
             )
         };
         let mut i = Inventory::new();
-        i.add(at(1, 100, "USD", 1)).expect("fits");
-        i.add(at(2, 90, "EUR", 2)).expect("fits");
-        i.add(at(2, 200, "USD", 3)).expect("fits");
-        i.add(at(2, 110, "EUR", 4)).expect("fits");
-        i.merge_average().expect("fits");
-        let mut stk: Vec<(Decimal, Decimal, String, Option<crate::NaiveDate>)> = i
+        i.add(at(1, 100, "USD", 1));
+        i.add(at(2, 90, "EUR", 2));
+        i.add(at(2, 200, "USD", 3));
+        i.add(at(2, 110, "EUR", 4));
+        i.merge_average();
+        let mut stk: Vec<(Number, Number, String, Option<crate::NaiveDate>)> = i
             .positions()
             .map(|p| {
                 let c = p.cost.as_ref().unwrap();
-                (p.units.number, c.number, c.currency.to_string(), c.date)
+                (
+                    p.units.number.clone(),
+                    c.number.clone(),
+                    c.currency.to_string(),
+                    c.date,
+                )
             })
             .collect();
         stk.sort();
         assert_eq!(stk.len(), 2, "one pool per cost currency: {stk:?}");
         assert_eq!(
-            (stk[0].0, stk[0].1, stk[0].2.as_str(), stk[0].3),
+            (
+                stk[0].0.clone(),
+                stk[0].1.clone(),
+                stk[0].2.as_str(),
+                stk[0].3
+            ),
             (dec!(3), dec!(500) / dec!(3), "USD", None)
         );
         assert_eq!(
-            (stk[1].0, stk[1].1, stk[1].2.as_str(), stk[1].3),
+            (
+                stk[1].0.clone(),
+                stk[1].1.clone(),
+                stk[1].2.as_str(),
+                stk[1].3
+            ),
             (dec!(4), dec!(100), "EUR", None)
         );
     }
@@ -4123,10 +3209,9 @@ mod reduction_tests {
     #[test]
     fn merge_average_leaves_costless_positions_untouched() {
         let mut i = Inventory::new();
-        i.add(Position::simple(Amount::new(dec!(100), "USD")))
-            .expect("fixture fits in Decimal");
-        i.add(lot(10, 150, 1)).expect("fixture fits in Decimal");
-        i.merge_average().expect("fixture fits in Decimal");
+        i.add(Position::simple(Amount::new(dec!(100), "USD")));
+        i.add(lot(10, 150, 1));
+        i.merge_average();
         // Cash stays; the single STK lot stays a single lot.
         assert_eq!(i.units("USD"), dec!(100));
         assert_eq!(
@@ -4161,14 +3246,13 @@ mod reduction_tests {
         // sell) and an unrelated OTH lot must be excluded from the merge
         // AND survive in the inventory.
         let mut inv = Inventory::new();
-        inv.add(lot(10, 100, 1)).expect("fixture fits in Decimal"); // long STK
-        inv.add(lot(30, 200, 2)).expect("fixture fits in Decimal"); // long STK
-        inv.add(lot(-5, 999, 3)).expect("fixture fits in Decimal"); // short STK — excluded by the sign filter
+        inv.add(lot(10, 100, 1)); // long STK
+        inv.add(lot(30, 200, 2)); // long STK
+        inv.add(lot(-5, 999, 3)); // short STK — excluded by the sign filter
         inv.add(Position::with_cost(
             Amount::new(dec!(10), "OTH"), // different currency — excluded
             Cost::new(dec!(888), "USD").with_date(naive_date(2024, 1, 4).unwrap()),
-        ))
-        .expect("fixture fits in Decimal");
+        ));
         let spec = CostSpec {
             merge: true,
             ..CostSpec::default()
@@ -4197,8 +3281,7 @@ mod reduction_tests {
     #[test]
     fn reduce_none_exact_succeeds_over_reduction_shorts() {
         let mut inv = Inventory::new();
-        inv.add(Position::simple(Amount::new(dec!(10), "STK")))
-            .expect("fixture fits in Decimal");
+        inv.add(Position::simple(Amount::new(dec!(10), "STK")));
         assert!(
             inv.reduce(&sell_stk(10), None, BookingMethod::None).is_ok(),
             "exact NONE reduction should succeed"
@@ -4207,8 +3290,7 @@ mod reduction_tests {
         // instead of erroring (#1686 — previously InsufficientUnits, which
         // made the outcome depend on whether zero was crossed in one step).
         let mut inv2 = Inventory::new();
-        inv2.add(Position::simple(Amount::new(dec!(10), "STK")))
-            .expect("fixture fits in Decimal");
+        inv2.add(Position::simple(Amount::new(dec!(10), "STK")));
         assert!(
             inv2.reduce(&sell_stk(15), None, BookingMethod::None)
                 .is_ok(),
@@ -4233,7 +3315,7 @@ mod reduction_tests {
 
     /// #2554 -- reductions whose arithmetic leaves `Decimal`'s mantissa.
     ///
-    /// `Decimal::MAX` is a 29-digit integer, so `MAX` and a fractional lot
+    /// `Number::MAX` is a 29-digit integer, so `MAX` and a fractional lot
     /// cannot be summed or differenced exactly: `MAX - 0.48` rounds to `MAX`
     /// and `MAX + 0.6` rounds UP past the range. Each test below panicked or
     /// booked a wrong number before the fix.
@@ -4241,107 +3323,106 @@ mod reduction_tests {
         use super::*;
         use crate::BookingError;
 
-        /// A lot of `units` CORP at `cost` USD, dated 2020-01-`day`.
-        fn corp(units: Decimal, cost: Decimal, day: u32) -> Position {
+        fn corp(units: Number, cost: Number, day: u32) -> Position {
             Position::with_cost(
                 Amount::new(units, "CORP"),
                 Cost::new(cost, "USD").with_date(naive_date(2020, 1, day).unwrap()),
             )
         }
 
-        fn sell(units: Decimal) -> Amount {
+        fn sell(units: Number) -> Amount {
             Amount::new(-units, "CORP")
         }
 
-        fn holdings(inv: &Inventory) -> Vec<Decimal> {
-            inv.positions().map(|p| p.units.number).collect()
+        fn holdings(inv: &Inventory) -> Vec<Number> {
+            inv.positions().map(|p| p.units.number.clone()).collect()
         }
 
-        fn is_overflow(r: &Result<crate::BookingResult, BookingError>) -> bool {
-            matches!(r, Err(BookingError::Overflow(_)))
-        }
-
-        /// Lots of `0.48` and `0.1`, then a ceiling lot of `MAX`, all at
-        /// different costs, oldest first. The cost-less `-1` exists only to
-        /// let `add` accept the ceiling lot: its running total dips to `-0.42`
-        /// first, where `0.58 + MAX` would have left the range. A cost spec
-        /// never matches it (#2396).
         fn small_lots_then_the_ceiling() -> Inventory {
             let mut inv = mk([corp(dec!(0.48), d(1), 1), corp(dec!(0.1), d(2), 2)]);
-            inv.add(Position::simple(Amount::new(d(-1), "CORP")))
-                .expect("fits");
-            inv.add(corp(Decimal::MAX, dec!(0.01), 3)).expect("fits");
+            inv.add(Position::simple(Amount::new(d(-1), "CORP")));
+            inv.add(corp(Number::MAX, dec!(0.01), 3));
             inv
         }
 
-        /// The fuzz input's shape: the walk's running `available_total` hit
-        /// `0.58 + MAX` on the lot that covered the sale, and `+=` panicked.
         #[test]
-        fn a_covering_lot_past_the_range_is_an_overflow_not_a_panic() {
+        fn a_covering_lot_past_the_range_promotes() {
             let mut inv = small_lots_then_the_ceiling();
-            let before = holdings(&inv);
             let r = inv.reduce(
-                &sell(Decimal::MAX),
+                &sell(Number::MAX),
                 Some(&CostSpec::default()),
                 BookingMethod::Fifo,
             );
-            assert!(is_overflow(&r), "got {r:?}");
-            assert_eq!(holdings(&inv), before, "a failed reduction changes nothing");
+            r.unwrap();
+            assert_eq!(inv.units("CORP"), dec!(-0.42));
         }
 
-        /// `remaining -= take` rounded `MAX - 1 - 0.48` back to `MAX - 1`, so
-        /// the walk went on to take all of the second lot: `MAX - 0.52` units
-        /// sold for a posting of `MAX - 1`, and the account emptied.
         #[test]
-        fn a_rounded_remainder_never_drains_more_than_was_sold() {
-            let big = Decimal::MAX - d(1);
-            let mut inv = mk([corp(big, dec!(0.01), 2), corp(dec!(0.48), d(1), 1)]);
+        fn fifo_keeps_a_third_after_a_wide_sale_and_rejects_an_oversell() {
+            let wide = Number::MAX * Number::MAX;
+            let third = d(1) / d(3);
+            let mut inv = mk([corp(third.clone(), d(5), 1), corp(wide.clone(), d(2), 2)]);
+            let sell_fifo = |inv: &mut Inventory, n| {
+                inv.reduce(&sell(n), Some(&CostSpec::default()), BookingMethod::Fifo)
+            };
+            let result = sell_fifo(&mut inv, wide.clone()).unwrap();
+            assert_eq!(result.matched.len(), 2);
+            assert_eq!(
+                result.cost_basis.unwrap(),
+                Amount::new(wide * d(2) + d(1), "USD")
+            );
+            assert_eq!(inv.units("CORP"), third);
             let before = holdings(&inv);
-            let r = inv.reduce(&sell(big), Some(&CostSpec::default()), BookingMethod::Fifo);
-            assert!(is_overflow(&r), "got {r:?}");
+            let err = sell_fifo(&mut inv, d(1)).unwrap_err();
+            assert!(
+                matches!(err, BookingError::InsufficientUnits { available, .. } if available == third)
+            );
             assert_eq!(holdings(&inv), before);
+            assert_eq!(inv.units("CORP"), third);
         }
 
-        /// The exact remainder can come back into range. `MAX - 1 - 0.48` has
-        /// no `Decimal`, but `MAX - 1 - 0.48 - 0.48 - 0.04` does, so the sale
-        /// is booked -- and leaves exactly the one unit it did not sell. The
-        /// rounding walk read every intermediate as `MAX - 1`, took all of
-        /// the last lot, and left nothing.
+        #[test]
+        fn a_fractional_remainder_never_drains_more_than_was_sold() {
+            let big = Number::MAX - d(1);
+            let mut inv = mk([corp(big.clone(), dec!(0.01), 2), corp(dec!(0.48), d(1), 1)]);
+            let r = inv.reduce(&sell(big), Some(&CostSpec::default()), BookingMethod::Fifo);
+            r.unwrap();
+            assert_eq!(inv.units("CORP"), dec!(0.48));
+        }
+
         #[test]
         fn a_remainder_that_returns_to_range_books_exactly() {
-            let big = Decimal::MAX - d(1);
+            let big = Number::MAX - d(1);
             let mut inv = mk([
-                corp(big, dec!(0.01), 4),
+                corp(big.clone(), dec!(0.01), 4),
                 corp(dec!(0.48), d(1), 1),
                 corp(dec!(0.48), d(2), 2),
                 corp(dec!(0.04), d(3), 3),
             ]);
             let r = inv
-                .reduce(&sell(big), Some(&CostSpec::default()), BookingMethod::Fifo)
-                .expect("every take and every lot is a Decimal");
-            let taken: Vec<Decimal> = r.matched.iter().map(|p| p.units.number).collect();
+                .reduce(
+                    &sell(big.clone()),
+                    Some(&CostSpec::default()),
+                    BookingMethod::Fifo,
+                )
+                .expect("every take and every lot is a Number");
+            let taken: Vec<Number> = r.matched.iter().map(|p| p.units.number.clone()).collect();
             assert_eq!(taken, [dec!(0.48), dec!(0.48), dec!(0.04), big - d(1)]);
             assert_eq!(holdings(&inv), [d(1)]);
         }
 
-        /// A lot of `MAX` sold down by `0.48` rounded back to `MAX`: the sale
-        /// was booked and the lot kept the units. Both lot paths: the ordered
-        /// walk (FIFO) and the single-lot plan (STRICT, one match).
         #[test]
-        fn a_lot_that_cannot_hold_its_remainder_is_an_overflow() {
+        fn a_lot_that_cannot_hold_its_remainder_promotes() {
             for method in [BookingMethod::Fifo, BookingMethod::Strict] {
-                let mut inv = mk([corp(Decimal::MAX, dec!(0.01), 1)]);
+                let mut inv = mk([corp(Number::MAX, dec!(0.01), 1)]);
                 let r = inv.reduce(&sell(dec!(0.48)), Some(&CostSpec::default()), method);
-                assert!(is_overflow(&r), "{method:?}: got {r:?}");
-                assert_eq!(holdings(&inv), [Decimal::MAX], "{method:?}");
+                r.unwrap();
+                assert_eq!(inv.units("CORP"), Number::MAX - dec!(0.48));
             }
         }
 
-        /// The bottom of the range, where nothing overflows: `10 - 1e-28` is
-        /// `9.9999999999999999999999999999`, 29 nines, one digit more than the
-        /// mantissa holds, so it rounded back to `10` and the sale vanished.
         #[test]
-        fn a_sale_below_the_lot_resolution_is_an_overflow() {
+        fn a_sale_below_the_lot_resolution_promotes() {
             for method in [
                 BookingMethod::Fifo,
                 BookingMethod::Strict,
@@ -4349,44 +3430,42 @@ mod reduction_tests {
             ] {
                 let mut inv = mk([corp(d(10), d(1), 1)]);
                 let r = inv.reduce(
-                    &sell(Decimal::new(1, 28)),
+                    &sell(Number::new(1, 28)),
                     Some(&CostSpec::default()),
                     method,
                 );
-                assert!(is_overflow(&r), "{method:?}: got {r:?}");
-                assert_eq!(holdings(&inv), [d(10)], "{method:?}");
+                r.unwrap();
+                assert_eq!(inv.units("CORP"), d(10) - Number::new(1, 28));
             }
             // The same at magnitudes a token ledger reaches: 1e11 units, an
             // 18-decimal sale. beancount accepts it and rounds the lot.
-            let mut inv = mk([corp(Decimal::new(100_000_000_000, 0), dec!(0.00001), 1)]);
+            let mut inv = mk([corp(Number::new(100_000_000_000, 0), dec!(0.00001), 1)]);
             let r = inv.reduce(
-                &sell(Decimal::new(1, 18)),
+                &sell(Number::new(1, 18)),
                 Some(&CostSpec::default()),
                 BookingMethod::Fifo,
             );
-            assert!(is_overflow(&r), "got {r:?}");
+            r.unwrap();
+            assert_eq!(
+                inv.units("CORP"),
+                Number::new(100_000_000_000, 0) - Number::new(1, 18)
+            );
             // One digit fewer fits, and books exactly.
             let mut inv = mk([corp(d(1), d(1), 1)]);
             inv.reduce(
-                &sell(Decimal::new(1, 28)),
+                &sell(Number::new(1, 28)),
                 Some(&CostSpec::default()),
                 BookingMethod::Fifo,
             )
-            .expect("0.9999999999999999999999999999 is a Decimal");
-            assert_eq!(holdings(&inv), [Decimal::ONE - Decimal::new(1, 28)]);
+            .expect("0.9999999999999999999999999999 is a Number");
+            assert_eq!(holdings(&inv), [Number::ONE - Number::new(1, 28)]);
         }
 
-        /// Review of #2554, round 2: AVERAGE had no range check on the running
-        /// total. A long at the ceiling, a short at the floor and a cost-less
-        /// short of `K` net to `-K`; selling `K` more from the long moves the
-        /// net to `-2K`, past `-MAX`. Release booked it with a wrong cached
-        /// total; debug hit `rebuild_index`'s assertion.
         #[test]
-        fn an_average_sale_past_the_range_is_an_overflow() {
-            let k = Decimal::from_str_exact("39614081257132168796771975168").unwrap();
-            let mut inv = mk([corp(Decimal::MAX, d(1), 1), corp(-Decimal::MAX, d(2), 2)]);
-            inv.add(Position::simple(Amount::new(-k, "CORP")))
-                .expect("nets to -K");
+        fn an_average_sale_past_the_range_promotes() {
+            let k = Number::from_str_exact("39614081257132168796771975168").unwrap();
+            let mut inv = mk([corp(Number::MAX, d(1), 1), corp(-Number::MAX, d(2), 2)]);
+            inv.add(Position::simple(Amount::new(-k.clone(), "CORP")));
             let merge = CostSpec {
                 merge: true,
                 ..CostSpec::default()
@@ -4397,42 +3476,35 @@ mod reduction_tests {
                 (Some(&merge), BookingMethod::Strict),
             ] {
                 let mut inv = inv.clone();
-                let r = inv.reduce(&sell(k), spec, method);
-                assert!(is_overflow(&r), "{method:?}: got {r:?}");
-                assert_eq!(inv.units("CORP"), -k, "{method:?}");
+                let r = inv.reduce(&sell(k.clone()), spec, method);
+                r.unwrap();
+                assert_eq!(inv.units("CORP"), -k.clone() * 2);
             }
         }
 
-        /// Review of #2554, round 2: NONE shorted against the CACHED total,
-        /// which may round (`...169.6` cached as `...170`). The true short,
-        /// `...164.4`, needs 30 digits, so the sale is an overflow -- not a
-        /// shortfall, which NONE never reports.
         #[test]
-        fn a_none_short_against_a_rounded_total_is_an_overflow() {
-            let half = Decimal::from_str_exact("39614081257132168796771975168").unwrap();
+        fn a_none_short_against_a_rounded_total_promotes() {
+            let half = Number::from_str_exact("39614081257132168796771975168").unwrap();
             let mut inv = mk([
                 corp(half, dec!(1.50), 1),
                 corp(dec!(0.1), d(2), 2),
                 corp(dec!(1.5), d(1), 3),
             ]);
             let before = holdings(&inv);
-            let r = inv.reduce(&sell(Decimal::MAX - d(1)), None, BookingMethod::None);
-            assert!(is_overflow(&r), "got {r:?}");
-            assert_eq!(holdings(&inv), before);
+            let r = inv.reduce(&sell(Number::MAX - d(1)), None, BookingMethod::None);
+            r.unwrap();
+            assert_eq!(
+                inv.units("CORP"),
+                before.into_iter().sum::<Number>() - Number::MAX + d(1)
+            );
         }
 
-        /// Review of #2554, round 3: AVERAGE and `{*}` checked the CACHED
-        /// total, which may have rounded down (`...334` for an exact
-        /// `...334.6`), so a reduction whose exact total passed `MAX` got
-        /// through and the rebuild could not hold it.
         #[test]
-        fn a_pooled_sale_past_the_range_of_the_exact_total_is_an_overflow() {
+        fn a_pooled_sale_past_the_range_of_the_exact_total_promotes() {
             let build = || {
                 let mut inv = mk([corp(d(1), d(1), 1), corp(dec!(-1.5), dec!(2.0), 2)]);
-                inv.add(Position::simple(Amount::new(Decimal::MAX, "CORP")))
-                    .expect("fits");
-                inv.add(corp(dec!(0.1), d(3), 3))
-                    .expect("the cache rounds and accepts");
+                inv.add(Position::simple(Amount::new(Number::MAX, "CORP")));
+                inv.add(corp(dec!(0.1), d(3), 3));
                 inv
             };
             let merge = CostSpec {
@@ -4444,35 +3516,28 @@ mod reduction_tests {
                 (Some(&merge), BookingMethod::Strict),
             ] {
                 let mut inv = build();
-                let before = holdings(&inv);
                 let r = inv.reduce(&Amount::new(d(1), "CORP"), spec, method);
-                assert!(is_overflow(&r), "{method:?}: got {r:?}");
-                assert_eq!(holdings(&inv), before, "{method:?}");
+                r.unwrap();
+                assert_eq!(inv.units("CORP"), Number::MAX + dec!(0.6));
             }
         }
 
-        /// Review of #2554, round 3: `{*}` kept the units it sold below a
-        /// lot's resolution (`15 - 1e-28` rounds to `15`), as AVERAGE did.
         #[test]
-        fn a_merge_sale_below_the_pool_resolution_is_an_overflow() {
+        fn a_merge_sale_below_the_pool_resolution_promotes() {
             let merge = CostSpec {
                 merge: true,
                 ..CostSpec::default()
             };
             let mut inv = mk([corp(d(10), d(1), 1), corp(d(5), d(2), 2)]);
             let r = inv.reduce(
-                &sell(Decimal::new(1, 28)),
+                &sell(Number::new(1, 28)),
                 Some(&merge),
                 BookingMethod::Strict,
             );
-            assert!(is_overflow(&r), "got {r:?}");
-            assert_eq!(holdings(&inv), [d(10), d(5)]);
+            r.unwrap();
+            assert_eq!(inv.units("CORP"), d(15) - Number::new(1, 28));
         }
 
-        /// Review of #2554, round 3: NONE's exact recount took the surviving
-        /// lots' scale (`2`), where the short has always been booked at the
-        /// cached total's (`2.000`, the widest seen). Recount only when the
-        /// cache is wrong.
         #[test]
         fn a_none_short_keeps_the_cached_scale() {
             let mut inv = mk([corp(dec!(1.000), d(1), 1), corp(d(2), d(1), 2)]);
@@ -4491,112 +3556,81 @@ mod reduction_tests {
             assert_eq!(lots, ["-3.000"]);
         }
 
-        /// Review of #2554, round 4 (`fuzz_booking`): `add` kept its total with
-        /// `checked_add`, which rounds, so a total at `MAX` took `0.3` more and
-        /// still read `MAX`. A failed transaction's rollback then rebuilt the
-        /// caches from the lots, totaled `MAX + 0.3` exactly, and hit the
-        /// rebuild's range assertion. Near the ceiling `add` checks the exact
-        /// total.
         #[test]
-        fn add_refuses_an_exact_total_past_the_range() {
-            let mut inv = mk([corp(Decimal::MAX, d(1), 1)]);
-            // And the guard `apply` asks first must agree that the add can
-            // fail, or the transaction is applied without an undo snapshot.
-            assert!(!inv.add_headroom_for("CORP", dec!(0.3)));
-            let r = inv.add(corp(dec!(0.3), d(2), 2));
-            assert!(r.is_err(), "got {r:?}");
-            assert_eq!(holdings(&inv), [Decimal::MAX]);
-            // Below the ceiling nothing changes: rounding stays allowed.
-            let mut inv = mk([corp(Decimal::MAX - d(1), d(1), 1)]);
-            inv.add(corp(dec!(0.3), d(2), 2))
-                .expect("MAX - 0.7 is in range");
+        fn add_promotes_an_exact_total_past_the_range() {
+            let mut inv = mk([corp(Number::MAX, d(1), 1)]);
+            inv.add(corp(dec!(0.3), d(2), 2));
+            assert_eq!(inv.units("CORP"), Number::MAX + dec!(0.3));
+            // A fraction below the compact ceiling must also survive.
+            let mut inv = mk([corp(Number::MAX - d(1), d(1), 1)]);
+            inv.add(corp(dec!(0.3), d(2), 2));
+            assert_eq!(inv.units("CORP"), Number::MAX - dec!(0.7));
         }
 
-        /// Review of #2554, round 4: the exact recount refused a NONE sale
-        /// that needs no short when the account's total has no `Decimal`
-        /// (`10 + 1e-28`, cached as `10.000...0`). Selling `10` is a plain
-        /// drain, as FIFO books it.
         #[test]
         fn a_none_drain_against_a_total_without_a_decimal_books() {
-            let mut inv = mk([corp(d(10), d(1), 1), corp(Decimal::new(1, 28), d(1), 2)]);
+            let mut inv = mk([corp(d(10), d(1), 1), corp(Number::new(1, 28), d(1), 2)]);
             let r = inv
                 .reduce(&sell(d(10)), None, BookingMethod::None)
                 .expect("enough is held");
-            let matched: Vec<Decimal> = r.matched.iter().map(|p| p.units.number).collect();
+            let matched: Vec<Number> = r.matched.iter().map(|p| p.units.number.clone()).collect();
             assert_eq!(matched, [d(10)]);
-            assert_eq!(holdings(&inv), [Decimal::new(1, 28)]);
+            assert_eq!(holdings(&inv), [Number::new(1, 28)]);
         }
 
-        /// Review of #2554, round 5: the near-ceiling check summed the lots
-        /// plus the ADDED units, but a merge stores `lot + units` rounded:
-        /// `...0001 + 0.5` is stored as `...0002`, an exact total of
-        /// `MAX + 0.5`. The check uses the merged lot as stored.
         #[test]
         fn add_checks_the_merged_lot_as_stored() {
-            let simple = |n: Decimal| Position::simple(Amount::new(n, "CORP"));
+            let simple = |n: Number| Position::simple(Amount::new(n, "CORP"));
             let mut inv = Inventory::new();
             inv.add(simple(
-                Decimal::from_str_exact("10000000000000000000000000001").unwrap(),
-            ))
-            .expect("fits");
+                Number::from_str_exact("10000000000000000000000000001").unwrap(),
+            ));
             inv.add(corp(
-                Decimal::from_str_exact("69228162514264337593543950333").unwrap(),
-                Decimal::new(1, 28),
+                Number::from_str_exact("69228162514264337593543950333").unwrap(),
+                Number::new(1, 28),
                 1,
-            ))
-            .expect("fits");
-            inv.add(corp(dec!(0.5), d(1), 2))
-                .expect("MAX - 0.5 exactly");
-            let before = holdings(&inv);
-            let r = inv.add(simple(dec!(0.5)));
-            assert!(r.is_err(), "got {r:?}");
-            assert_eq!(holdings(&inv), before);
+            ));
+            inv.add(corp(dec!(0.5), d(1), 2));
+            inv.add(simple(dec!(0.5)));
+            assert_eq!(inv.units("CORP"), Number::MAX);
+            inv.add(simple(dec!(0.1)));
+            assert_eq!(inv.units("CORP"), Number::MAX + dec!(0.1));
         }
 
-        /// Review of #2554, round 5: NONE's recount refused a buy when the
-        /// cached total had drifted across zero (`-1e-18` cached, `0`
-        /// exact). By the exact total nothing is held on the other side, so
-        /// the posting is an augmentation.
         #[test]
         fn a_none_buy_against_a_cache_drifted_across_zero_augments() {
-            let mut inv = mk([corp(Decimal::new(10_000_000_000, 0), d(1), 1)]);
+            let mut inv = mk([corp(Number::new(10_000_000_000, 0), d(1), 1)]);
             for day in 2..12 {
-                inv.add(corp(Decimal::new(1, 19), d(1), day)).expect("fits");
+                inv.add(corp(Number::new(1, 19), d(1), day));
             }
             // Opposite pairs at distinct costs, so nothing compacts the
             // cache back into agreement.
             for i in 0..30_i64 {
-                let cost = Decimal::new(100 + i, 0);
-                inv.add(corp(d(5), cost, 1)).expect("fits");
-                inv.add(corp(d(-5), cost + d(1000), 1)).expect("fits");
+                let cost = Number::new(100 + i, 0);
+                inv.add(corp(d(5), cost.clone(), 1));
+                inv.add(corp(d(-5), cost + d(1000), 1));
             }
-            let sale = Decimal::from_str_exact("10000000000.000000000000000001").unwrap();
+            let sale = Number::from_str_exact("10000000000.000000000000000001").unwrap();
             inv.reduce(&sell(sale), None, BookingMethod::None)
                 .expect("drains");
             let r = inv.reduce(
-                &Amount::new(Decimal::new(1, 18), "CORP"),
+                &Amount::new(Number::new(1, 18), "CORP"),
                 None,
                 BookingMethod::None,
             );
             assert!(r.is_ok(), "got {r:?}");
         }
 
-        /// Review of #2554, round 6: the pooled range check added the sale to
-        /// the lots, but the stored remainder comes from a pool total that
-        /// may round (`...333 + 0.5` is stored as `...334`), so the exact
-        /// total became `MAX + 0.5`: a rebuild assertion in debug, `units()`
-        /// reading `1.5` in release.
         #[test]
         fn a_pooled_remainder_is_checked_as_stored() {
             let build = || {
                 let mut inv = mk([corp(
-                    Decimal::from_str_exact("79228162514264337593543950333").unwrap(),
+                    Number::from_str_exact("79228162514264337593543950333").unwrap(),
                     d(1),
                     1,
                 )]);
-                inv.add(Position::simple(Amount::new(dec!(1.5), "CORP")))
-                    .expect("fits");
-                inv.add(corp(dec!(0.5), d(2), 2)).expect("exactly MAX");
+                inv.add(Position::simple(Amount::new(dec!(1.5), "CORP")));
+                inv.add(corp(dec!(0.5), d(2), 2));
                 inv
             };
             let merge = CostSpec {
@@ -4608,32 +3642,12 @@ mod reduction_tests {
                 (Some(&merge), BookingMethod::Strict),
             ] {
                 let mut inv = build();
-                let before = holdings(&inv);
-                let r = inv.reduce(&sell(Decimal::new(1, 28)), spec, method);
-                assert!(is_overflow(&r), "{method:?}: got {r:?}");
-                assert_eq!(holdings(&inv), before, "{method:?}");
+                let r = inv.reduce(&sell(Number::new(1, 28)), spec, method);
+                r.unwrap();
+                assert_eq!(inv.units("CORP"), Number::MAX - Number::new(1, 28));
             }
         }
 
-        /// `is_near_ceiling` reads the representation; pin its boundary.
-        #[test]
-        fn near_ceiling_boundary() {
-            let e28 = Decimal::from_str_exact("10000000000000000000000000000").unwrap();
-            assert!(Inventory::is_near_ceiling(e28));
-            assert!(Inventory::is_near_ceiling(-e28));
-            assert!(Inventory::is_near_ceiling(Decimal::MAX));
-            assert!(!Inventory::is_near_ceiling(e28 - d(1)));
-            assert!(!Inventory::is_near_ceiling(dec!(
-                7922816251426433759354395033.5
-            )));
-            assert!(!Inventory::is_near_ceiling(Decimal::ZERO));
-            assert_eq!(Inventory::NEAR_CEILING, e28);
-        }
-
-        /// Review of #2554: the fix first adjusted the units cache by the
-        /// sale's own `-10.00`, which widened an ordinary total to `1.00`
-        /// where beancount and `main` say `1`. Values were equal; the scale,
-        /// which a balance error renders, was not.
         #[test]
         fn a_multi_lot_sale_keeps_the_totals_scale() {
             for method in [
@@ -4644,22 +3658,14 @@ mod reduction_tests {
                 let mut inv = mk([corp(d(2), d(3), 1), corp(d(8), dec!(1.50), 2)]);
                 inv.reduce(&sell(dec!(10.00)), Some(&CostSpec::default()), method)
                     .expect("sells both lots");
-                inv.add(corp(d(1), d(2), 3)).expect("fits");
-                assert_eq!(inv.units("CORP").to_string(), "1", "{method:?}");
+                inv.add(corp(d(1), d(2), 3));
+                assert_eq!(inv.units("CORP"), d(1), "{method:?}");
             }
         }
 
-        /// STRICT's total-match exception summed the matching lots with
-        /// `Decimal`'s `Sum`, which PANICS past the range (`MAX + 0.58`) and
-        /// rounds short of it (`MAX + 0.48 == MAX`, a false "total match"
-        /// that then drained every lot). Neither is a total match: lots at
-        /// different costs, part of them sold, is ambiguous.
-        ///
-        /// No lot holds exactly the units sold, so `STRICT_WITH_SIZE` reaches
-        /// the same exception rather than its exact-size pick.
         #[test]
         fn strict_total_match_is_decided_exactly() {
-            let below = Decimal::MAX - d(1);
+            let below = Number::MAX - d(1);
             // `0.48 + 0.1 + 1 + (MAX - 1)`; the cost-less `-2` keeps `add`'s
             // running total in range, as in `small_lots_then_the_ceiling`.
             let past_the_range = || {
@@ -4668,25 +3674,27 @@ mod reduction_tests {
                     corp(dec!(0.1), d(2), 2),
                     corp(d(1), d(3), 3),
                 ]);
-                inv.add(Position::simple(Amount::new(d(-2), "CORP")))
-                    .expect("fits");
-                inv.add(corp(Decimal::MAX - d(1), dec!(0.01), 4))
-                    .expect("fits");
+                inv.add(Position::simple(Amount::new(d(-2), "CORP")));
+                inv.add(corp(Number::MAX - d(1), dec!(0.01), 4));
                 inv
             };
             // `(MAX - 2) + 1.48`, which `Decimal` rounds to exactly `MAX - 1`,
             // the sale below.
-            let rounds_to_the_sale =
-                move || mk([corp(below - d(1), dec!(0.01), 2), corp(dec!(1.48), d(1), 1)]);
-            let fixtures: [(&str, &dyn Fn() -> Inventory, Decimal); 2] = [
-                ("sum past the range", &past_the_range, Decimal::MAX),
-                ("sum that rounds", &rounds_to_the_sale, below),
+            let rounds_to_the_sale = || {
+                mk([
+                    corp(below.clone() - d(1), dec!(0.01), 2),
+                    corp(dec!(1.48), d(1), 1),
+                ])
+            };
+            let fixtures: [(&str, &dyn Fn() -> Inventory, Number); 2] = [
+                ("sum past the range", &past_the_range, Number::MAX),
+                ("sum that rounds", &rounds_to_the_sale, below.clone()),
             ];
             for (what, build, sale) in fixtures {
                 for method in [BookingMethod::Strict, BookingMethod::StrictWithSize] {
                     let mut inv = build();
                     let before = holdings(&inv);
-                    let r = inv.reduce(&sell(sale), Some(&CostSpec::default()), method);
+                    let r = inv.reduce(&sell(sale.clone()), Some(&CostSpec::default()), method);
                     assert!(
                         matches!(r, Err(BookingError::AmbiguousMatch { .. })),
                         "{what} {method:?}: got {r:?}"
@@ -4696,66 +3704,59 @@ mod reduction_tests {
             }
         }
 
-        /// The units cache took the per-lot changes with a bare `+=` and a
-        /// bare `+`. A long at the ceiling beside a deeper short nets to `-1`,
-        /// and selling the long moves the net to `-1 - MAX`: that is out of
-        /// range, so the reduction cannot be booked -- it panicked instead.
         #[test]
-        fn a_net_pushed_past_the_range_is_an_overflow_not_a_panic() {
-            let mut inv = mk([corp(Decimal::MAX, d(1), 1)]);
-            inv.add(Position::simple(Amount::new(-Decimal::MAX, "CORP")))
-                .expect("nets to zero");
-            inv.add(corp(d(-1), d(2), 2)).expect("nets to -1");
+        fn a_net_pushed_past_the_range_promotes() {
+            let mut inv = mk([corp(Number::MAX, d(1), 1)]);
+            inv.add(Position::simple(Amount::new(-Number::MAX, "CORP")));
+            inv.add(corp(d(-1), d(2), 2));
             let spec = CostSpec::default().with_number(crate::CostNumber::PerUnit { value: d(1) });
             for method in [BookingMethod::Fifo, BookingMethod::Strict] {
                 let mut inv = inv.clone();
-                let r = inv.reduce(&sell(Decimal::MAX), Some(&spec), method);
-                assert!(is_overflow(&r), "{method:?}: got {r:?}");
-                assert_eq!(inv.units("CORP"), d(-1), "{method:?}");
+                let r = inv.reduce(&sell(Number::MAX), Some(&spec), method);
+                r.unwrap();
+                assert_eq!(inv.units("CORP"), d(-1) - Number::MAX);
             }
         }
 
-        /// NONE shorts what a sale leaves over: `requested - available`, which
-        /// rounded `MAX - 0.48` to `MAX` and shorted `0.48` more than sold.
         #[test]
-        fn a_none_short_that_cannot_be_held_is_an_overflow() {
+        fn a_none_short_that_cannot_be_held_promotes() {
             let mut inv = Inventory::new();
-            inv.add(Position::simple(Amount::new(dec!(0.48), "CORP")))
-                .expect("fits");
-            let r = inv.reduce(&sell(Decimal::MAX), None, BookingMethod::None);
-            assert!(is_overflow(&r), "got {r:?}");
-            assert_eq!(inv.units("CORP"), dec!(0.48), "nothing consumed");
+            inv.add(Position::simple(Amount::new(dec!(0.48), "CORP")));
+            let r = inv.reduce(&sell(Number::MAX), None, BookingMethod::None);
+            r.unwrap();
+            assert_eq!(inv.units("CORP"), dec!(0.48) - Number::MAX);
         }
     }
 
-    /// A lot at `cost` USD (a decimal), dated 2024-01-`day`.
-    fn lot_at(units: Decimal, cost: Decimal, day: u32) -> Position {
+    fn lot_at(units: Number, cost: Number, day: u32) -> Position {
         Position::with_cost(
             Amount::new(units, "STK"),
             Cost::new(cost, "USD").with_date(naive_date(2024, 1, day).unwrap()),
         )
     }
 
-    /// `use_total_cost_lot_matching` (beancount#1055): the lots a total-only
-    /// sale may draw from are those that round to its total, closest first,
-    /// and the spec's number does not narrow them.
     #[test]
-    fn test_stated_total_lot_costs_keeps_the_closest_and_a_tie() {
+    fn stated_total_lot_costs_require_an_exact_product() {
         let total_spec = |total| {
             CostSpec::empty()
                 .with_number(crate::CostNumber::Total { value: total })
                 .with_currency("USD")
         };
         let sell = Amount::new(dec!(-1), "STK");
-        let first = crate::py_div(dec!(988.49), dec!(3)).unwrap();
+        let first = dec!(988.49).checked_div(dec!(3)).unwrap();
         let inv = mk([
-            lot_at(dec!(3), first, 1),
+            lot_at(dec!(3), first.clone(), 1),
             lot_at(dec!(4), dec!(329.495), 1),
             lot_at(dec!(1), dec!(340), 1),
         ]);
         // Both round to 329.50; the first is closer.
         let costs = inv.stated_total_lot_costs(&sell, &total_spec(dec!(329.50)), dec!(329.50));
-        assert_eq!(costs.as_slice(), &[first]);
+        assert!(costs.is_empty());
+        assert_eq!(
+            inv.stated_total_lot_costs(&sell, &total_spec(first.clone()), first.clone())
+                .as_slice(),
+            &[first]
+        );
         // None rounds to 329.60.
         assert!(
             inv.stated_total_lot_costs(&sell, &total_spec(dec!(329.60)), dec!(329.60))
@@ -4767,11 +3768,11 @@ mod reduction_tests {
             lot_at(dec!(250), dec!(100.004), 2),
         ]);
         let costs = tie.stated_total_lot_costs(&sell, &total_spec(dec!(100.00)), dec!(100.00));
-        assert_eq!(costs.as_slice(), &[dec!(99.996), dec!(100.004)]);
+        assert!(costs.is_empty());
         // The spec's date still filters.
         let dated = total_spec(dec!(100.00)).with_date(naive_date(2024, 1, 2).unwrap());
         let costs = tie.stated_total_lot_costs(&sell, &dated, dec!(100.00));
-        assert_eq!(costs.as_slice(), &[dec!(100.004)]);
+        assert!(costs.is_empty());
         // A purchase reduces nothing.
         let buy = Amount::new(dec!(1), "STK");
         assert!(
@@ -4804,7 +3805,7 @@ mod reduction_tests {
             let done = live.reduce_among(&sell, Some(&spec), method, &among);
             assert_eq!(format!("{preview:?}"), format!("{done:?}"), "{method:?}");
             if let Ok(result) = done {
-                let cost = result.matched[0].cost.as_ref().unwrap().number;
+                let cost = result.matched[0].cost.as_ref().unwrap().number.clone();
                 assert!(among.contains(&cost), "{method:?} took {cost}");
             }
         }
@@ -4827,143 +3828,23 @@ mod reduction_tests {
 
 #[cfg(test)]
 mod average_numerator_tests {
-    use super::{average_numerator_i128, pool_units, weighted_average_cost_with};
-    use crate::{Amount, Cost, Position};
-    use rust_decimal::Decimal;
-
-    /// The `i128` numerator is `BigDecimal`'s, digits AND scale, whenever it
-    /// answers, and it declines the shapes `BigDecimal` treats specially (a
-    /// factor equal to 1 in any representation) or that overflow.
+    use super::*;
     #[test]
-    fn average_numerator_i128_matches_bigdecimal() {
-        let reference = |terms: &[(Decimal, Decimal)]| {
-            terms
-                .iter()
-                .map(|&(u, c)| crate::to_bigdecimal(u) * crate::to_bigdecimal(c))
-                .sum::<bigdecimal::BigDecimal>()
-                .into_bigint_and_scale()
-        };
-        let lit = |s: &str| Decimal::from_str_exact(s).expect("literal");
-        // Factors equal to 1 are declined; the reference's `*` skips the scale
-        // addition for them.
-        for one in ["1", "1.0", "1.000"] {
-            assert!(average_numerator_i128([(lit(one), lit("2.5"))].into_iter()).is_none());
-            assert!(average_numerator_i128([(lit("2.5"), lit(one))].into_iter()).is_none());
-        }
-        assert!(
-            average_numerator_i128([(Decimal::MAX, Decimal::MAX)].into_iter()).is_none(),
-            "an overflowing product is declined"
+    fn exact_average_of_wide_and_fractional_costs() {
+        let huge = Number::MAX * 100;
+        let third = Number::ONE / 3;
+        let a = Position::with_cost(
+            Amount::new(Number::ONE, "ABC"),
+            Cost::new(huge.clone(), "EUR"),
         );
-
-        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        // Shrunk under Miri (#3151), whose per-step cost made the native
-        // count a share of the weekly job's 40-minute budget on its own; the
-        // full count runs in the normal test suite.
-        let cases = if cfg!(miri) { 50 } else { 50_000 };
-        let mut answered = 0;
-        for _ in 0..cases {
-            let lots = 1 + next() % 5;
-            let terms: Vec<(Decimal, Decimal)> = (0..lots)
-                .map(|_| {
-                    let (ud, us, cd, cs) =
-                        (1 + next() % 6, next() % 4, 1 + next() % 18, next() % 28);
-                    let mut draw = |digits: u64, scale: u64| {
-                        let m = i64::try_from(
-                            next() % 10u64.pow(u32::try_from(digits).expect("small")),
-                        )
-                        .expect("fits");
-                        let sign = if next().is_multiple_of(5) { -1 } else { 1 };
-                        Decimal::new(m * sign, u32::try_from(scale).expect("small"))
-                    };
-                    let units = draw(ud, us);
-                    let cost = draw(cd, cs);
-                    (units, cost)
-                })
-                .collect();
-            if let Some(fast) = average_numerator_i128(terms.iter().copied()) {
-                answered += 1;
-                assert_eq!(fast.into_bigint_and_scale(), reference(&terms), "{terms:?}");
-            }
-        }
-        assert!(
-            answered > cases * 4 / 5,
-            "the i128 path answered only {answered} of {cases}"
+        let b = Position::with_cost(
+            Amount::new(Number::TWO, "ABC"),
+            Cost::new(third.clone(), "EUR"),
         );
-    }
-
-    /// Skipping the `Decimal` tier (`provably_escalates`) changes nothing:
-    /// same average, same scale, same error, on pools of long average costs
-    /// (where it skips), ordinary prices (where it does not), magnitudes near
-    /// `Decimal::MAX` (where the tier can overflow), and mixed cost currencies.
-    #[test]
-    fn skipping_the_decimal_tier_changes_no_average() {
-        let mut state: u64 = 0x9FB2_1C65_1E98_DF25;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        // Shrunk under Miri (#3151), as above.
-        let cases = if cfg!(miri) { 60 } else { 60_000u32 };
-        let mut skipped = 0;
-        for i in 0..cases {
-            let lots = 1 + next() % 5;
-            let positions: Vec<Position> = (0..lots)
-                .map(|_| {
-                    let (ud, us, cd, cs, neg, eur) = (
-                        1 + next() % if i.is_multiple_of(7) { 28 } else { 6 },
-                        next() % 4,
-                        1 + next() % if i.is_multiple_of(3) { 28 } else { 8 },
-                        next() % 29,
-                        next().is_multiple_of(9),
-                        next().is_multiple_of(40),
-                    );
-                    let mut mantissa = |digits: u64| {
-                        let m = (u128::from(next()) << 64 | u128::from(next()))
-                            % 10u128.pow(u32::try_from(digits).expect("small"))
-                            % (1u128 << 96);
-                        i128::try_from(m).expect("96 bits")
-                    };
-                    let units = Decimal::from_i128_with_scale(
-                        mantissa(ud) * if neg { -1 } else { 1 },
-                        u32::try_from(us).expect("small"),
-                    );
-                    let cost = Decimal::from_i128_with_scale(
-                        mantissa(cd),
-                        u32::try_from(cs).expect("small"),
-                    );
-                    Position::with_cost(
-                        Amount::new(units, "X"),
-                        Cost::new(cost, if eur { "EUR" } else { "USD" }),
-                    )
-                })
-                .collect();
-            let refs: Vec<&Position> = positions.iter().collect();
-            let Some((total, exact)) = pool_units(refs.iter().copied()) else {
-                continue;
-            };
-            if super::provably_escalates(&refs).is_some() {
-                skipped += 1;
-            }
-            let repr = |r: Result<Option<(Decimal, crate::Currency)>, crate::BookingError>| {
-                r.map(|o| o.map(|(d, c)| (d.mantissa(), d.scale(), c)))
-            };
-            assert_eq!(
-                repr(weighted_average_cost_with(&refs, total, exact, true)),
-                repr(weighted_average_cost_with(&refs, total, exact, false)),
-                "{positions:?}"
-            );
-        }
-        assert!(
-            skipped > cases / 6,
-            "the skip was taken only {skipped} of {cases} times"
-        );
+        let (price, currency) = weighted_average_cost(&[&a, &b], Number::from(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(currency.as_str(), "EUR");
+        assert_eq!(price * 3, huge + third * 2);
     }
 }

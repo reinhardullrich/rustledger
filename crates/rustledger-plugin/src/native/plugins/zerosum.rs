@@ -14,7 +14,7 @@
 //! }"
 //! ```
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
@@ -24,9 +24,6 @@ use crate::types::{
 };
 
 use super::super::{NativePlugin, RegularPlugin};
-
-/// Default tolerance for matching amounts.
-const DEFAULT_TOLERANCE: &str = "0.0099";
 
 /// Plugin for matching zero-sum postings.
 pub struct ZerosumPlugin;
@@ -60,7 +57,7 @@ impl NativePlugin for ZerosumPlugin {
         };
 
         // Parse the Python-style dict config
-        let (zerosum_accounts, account_replace, tolerance) = match parse_config(config) {
+        let (zerosum_accounts, account_replace) = match parse_config(config) {
             Ok(c) => c,
             Err(e) => {
                 return PluginOutput {
@@ -169,7 +166,7 @@ impl NativePlugin for ZerosumPlugin {
 
                         // Get the amount
                         let amount = match &posting.units {
-                            Some(u) => match Decimal::from_str(&u.number) {
+                            Some(u) => match Number::from_str(&u.number) {
                                 Ok(n) => n,
                                 Err(_) => continue,
                             },
@@ -204,16 +201,15 @@ impl NativePlugin for ZerosumPlugin {
                                         }
 
                                         let other_amount = match &other_posting.units {
-                                            Some(u) => match Decimal::from_str(&u.number) {
+                                            Some(u) => match Number::from_str(&u.number) {
                                                 Ok(n) => n,
                                                 Err(_) => continue,
                                             },
                                             None => continue,
                                         };
 
-                                        // Check if they sum to zero (within tolerance)
-                                        let sum = (amount + other_amount).abs();
-                                        if sum < tolerance {
+                                        let sum = (amount.clone() + other_amount).abs();
+                                        if sum.is_zero() {
                                             // Found a match!
                                             matched.insert((txn_i, post_i));
                                             matched.insert((other_txn_i, other_post_i));
@@ -251,16 +247,15 @@ impl NativePlugin for ZerosumPlugin {
                                     }
 
                                     let other_amount = match &other_posting.units {
-                                        Some(u) => match Decimal::from_str(&u.number) {
+                                        Some(u) => match Number::from_str(&u.number) {
                                             Ok(n) => n,
                                             Err(_) => continue,
                                         },
                                         None => continue,
                                     };
 
-                                    // Check if they sum to zero (within tolerance)
-                                    let sum = (amount + other_amount).abs();
-                                    if sum < tolerance {
+                                    let sum = (amount.clone() + other_amount).abs();
+                                    if sum.is_zero() {
                                         // Found a match!
                                         matched.insert((txn_i, post_i));
                                         matched.insert((other_txn_i, other_post_i));
@@ -381,9 +376,7 @@ type ZerosumAccounts = Vec<(String, (Option<String>, i64))>;
 /// `link_prefix`; they are accepted here and, like any other key, ignored:
 /// rledger's plugin does not flag unmatched entries, add match metadata or
 /// link matched transactions.
-fn parse_config(
-    config: &str,
-) -> Result<(ZerosumAccounts, Option<(String, String)>, Decimal), String> {
+fn parse_config(config: &str) -> Result<(ZerosumAccounts, Option<(String, String)>), String> {
     use super::py_literal::{self, PyValue};
 
     let PyValue::Dict(entries) = py_literal::parse(config)? else {
@@ -452,22 +445,7 @@ fn parse_config(
         Some(_) => return Err("'account_name_replace' must be ('from', 'to')".to_string()),
     };
 
-    // Stricter than the Python plugin, deliberately: it compares any
-    // `tolerance` against amounts only once a zerosum posting is reached,
-    // and fails there (a string or `None` raises `TypeError`). A tolerance
-    // that is not a number is refused up front instead.
-    let tolerance = match get("tolerance") {
-        None => Decimal::from_str(DEFAULT_TOLERANCE).expect("DEFAULT_TOLERANCE is a decimal"),
-        Some(PyValue::Number { text, .. }) => {
-            let text = text.replace('_', "");
-            Decimal::from_str(&text)
-                .or_else(|_| Decimal::from_scientific(&text))
-                .map_err(|_| format!("'tolerance' must be a number, found {text}"))?
-        }
-        Some(other) => return Err(format!("'tolerance' must be a number, found {other:?}")),
-    };
-
-    Ok((zerosum_accounts, account_replace, tolerance))
+    Ok((zerosum_accounts, account_replace))
 }
 
 /// A date range as the Python plugin uses it, `timedelta(days=value)`
@@ -500,14 +478,12 @@ fn py_days(value: &super::py_literal::PyValue) -> Option<i64> {
     if let Ok(whole) = digits.parse::<i64>() {
         return Some(if negative { -whole } else { whole });
     }
-    let float: f64 = digits.parse().ok().filter(|f: &f64| f.is_finite())?;
-    let floored = if negative { -float } else { float }.floor();
-    // Far past any real date range, and within i64.
-    if floored.abs() > 1e15 {
+    // Convert to whole calendar days only after reading every input digit.
+    let days = text.parse::<rustledger_core::Number>().ok()?.floor();
+    if days.abs() > Number::from(1_000_000_000_000_000_i64) {
         return None;
     }
-    #[allow(clippy::cast_possible_truncation)]
-    Some(floored as i64)
+    days.to_i64()
 }
 
 /// Check if two dates are within a given range (in days).
@@ -532,6 +508,13 @@ mod tests {
     use super::super::utils::materialize_ops;
     use super::*;
     use crate::types::*;
+
+    #[test]
+    fn date_window_does_not_round_up_before_taking_whole_days() {
+        let parse = |s| super::super::py_literal::parse(s).unwrap();
+        assert_eq!(py_days(&parse("29.99999999999999999999")), Some(29));
+        assert_eq!(py_days(&parse("-1.00000000000000000001")), Some(-2));
+    }
 
     fn create_transfer_txn(
         date: &str,
@@ -976,7 +959,7 @@ mod tests {
             'link_transactions': True,
             'link_prefix': 'ZS.',
         }";
-        let (accounts, replace, _) = parse_config(config).unwrap();
+        let (accounts, replace) = parse_config(config).unwrap();
         assert_eq!(
             accounts,
             vec![
@@ -993,27 +976,15 @@ mod tests {
         );
         assert_eq!(replace, Some((String::new(), "-Matched".to_string())));
         // A two-character string unpacks into its characters, there and here.
-        let (_, replace, _) = parse_config("{'account_name_replace': 'ZS'}").unwrap();
+        let (_, replace) = parse_config("{'account_name_replace': 'ZS'}").unwrap();
         assert_eq!(replace, Some(("Z".to_string(), "S".to_string())));
     }
 
-    /// Stricter than the Python plugin, deliberately: it unpacks days and a
-    /// tolerance of any type and fails (`TypeError`) only once a
-    /// zerosum posting is reached. A value that is not a number is refused
-    /// up front here.
     #[test]
     fn test_parse_config_refuses_a_non_number_up_front() {
-        for (config, why) in [
-            (
-                "{'zerosum_accounts': {'Assets:Transit': ('Assets:Matched', 'thirty')}}",
-                "the days for 'Assets:Transit' must be a number",
-            ),
-            ("{'tolerance': 'small'}", "'tolerance' must be a number"),
-            ("{'tolerance': None}", "'tolerance' must be a number"),
-        ] {
-            let err = parse_config(config).expect_err(config);
-            assert!(err.contains(why), "{config}: {err}");
-        }
+        let config = "{'zerosum_accounts': {'Assets:Transit': ('Assets:Matched', 'thirty')}}";
+        let err = parse_config(config).expect_err(config);
+        assert!(err.contains("the days for 'Assets:Transit' must be a number"));
     }
 
     #[test]
@@ -1034,11 +1005,10 @@ mod tests {
     /// Keys are optional and the last of a repeated key wins, as in Python.
     #[test]
     fn test_parse_config_defaults_and_repeated_keys() {
-        let (accounts, replace, tolerance) = parse_config("{}").unwrap();
+        let (accounts, replace) = parse_config("{}").unwrap();
         assert!(accounts.is_empty() && replace.is_none());
-        assert_eq!(tolerance, Decimal::from_str(DEFAULT_TOLERANCE).unwrap());
-        let (_, _, tolerance) = parse_config("{'tolerance': 0.5, 'tolerance': 0.25}").unwrap();
-        assert_eq!(tolerance, Decimal::from_str("0.25").unwrap());
+        let (accounts, replace) = parse_config("{'tolerance': 0.5, 'tolerance': 0.25}").unwrap();
+        assert!(accounts.is_empty() && replace.is_none());
     }
 
     #[test]
@@ -1052,7 +1022,7 @@ mod tests {
             'tolerance': 0.01
         }";
 
-        let (accounts, replace, tolerance) = parse_config(config).unwrap();
+        let (accounts, replace) = parse_config(config).unwrap();
 
         // In config order.
         let names: Vec<&str> = accounts.iter().map(|(a, _)| a.as_str()).collect();
@@ -1073,7 +1043,5 @@ mod tests {
         let (from, to) = replace.unwrap();
         assert_eq!(from, "ZeroSum");
         assert_eq!(to, "ZeroSum-Matched");
-
-        assert_eq!(tolerance, Decimal::from_str("0.01").unwrap());
     }
 }

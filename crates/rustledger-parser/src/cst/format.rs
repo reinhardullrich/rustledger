@@ -6834,7 +6834,7 @@ mod tests {
             // And round-trips to the identical value.
             let before = crate::parse(&src);
             let val = |r: &crate::ParseResult| match &r.directives[0].value {
-                rustledger_core::Directive::Balance(b) => b.amount.number,
+                rustledger_core::Directive::Balance(b) => b.amount.number.clone(),
                 _ => panic!("balance"),
             };
             assert_eq!(val(&before), val(&reparsed), "value changed for `{n}`");

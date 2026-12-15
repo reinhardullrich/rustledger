@@ -87,7 +87,7 @@ fn compound_both_balances_at_full_weight() {
 /// 5.00); this asymmetric case pins the real derivation.
 #[test]
 fn compound_books_combined_per_unit() {
-    use rustledger_core::{BookingMethod, Decimal};
+    use rustledger_core::{BookingMethod, Number};
 
     let src = format!(
         "{HEADER}2024-01-10 * \"buy\"\n  Assets:B  2 VTI {{6.00 # 10.00 USD}}\n  Assets:Cash  -22.00 USD\n"
@@ -111,16 +111,16 @@ fn compound_books_combined_per_unit() {
     let cost = txn.postings[0]
         .cost
         .as_ref()
-        .and_then(|c| c.number)
+        .and_then(|c| c.number.clone())
         .expect("booked cost number");
     assert_eq!(
         cost.per_unit(),
-        Some(Decimal::new(1100, 2)),
+        Some(Number::new(1100, 2)),
         "booked per-unit must be (2*6 + 10)/2 = 11.00, got {cost:?}"
     );
     assert_eq!(
         cost.total(),
-        Some(Decimal::new(2200, 2)),
+        Some(Number::new(2200, 2)),
         "preserved total must be the combined 22.00, got {cost:?}"
     );
 }

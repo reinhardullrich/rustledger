@@ -80,8 +80,8 @@ fn opt(hasher: &mut Sha256, bytes: Option<&[u8]>) {
     }
 }
 
-/// Feed a `Decimal` in, as its canonical rendering.
-fn decimal(hasher: &mut Sha256, d: rustledger_core::Decimal) {
+/// Feed a `Number` in, as its canonical rendering.
+fn decimal(hasher: &mut Sha256, d: &rustledger_core::Number) {
     field(hasher, d.to_string().as_bytes());
 }
 
@@ -127,7 +127,7 @@ fn meta_value(hasher: &mut Sha256, v: &rustledger_core::MetaValue) {
         }
         V::Number(n) => {
             hasher.update([7u8]);
-            decimal(hasher, *n);
+            decimal(hasher, n);
         }
         V::Bool(b) => {
             hasher.update([8u8]);
@@ -135,14 +135,10 @@ fn meta_value(hasher: &mut Sha256, v: &rustledger_core::MetaValue) {
         }
         V::Amount(a) => {
             hasher.update([9u8]);
-            decimal(hasher, a.number);
+            decimal(hasher, &a.number);
             field(hasher, a.currency.as_bytes());
         }
         V::None => hasher.update([10u8]),
-        V::Int(i) => {
-            hasher.update([11u8]);
-            field(hasher, i.to_string().as_bytes());
-        }
     }
 }
 
@@ -222,21 +218,21 @@ fn posting_identity(hasher: &mut Sha256, p: &rustledger_core::directive::Posting
                 None => hasher.update([0u8]),
                 Some(CostNumber::PerUnit { value }) => {
                     hasher.update([1u8]);
-                    decimal(hasher, *value);
+                    decimal(hasher, value);
                 }
                 Some(CostNumber::Total { value }) => {
                     hasher.update([2u8]);
-                    decimal(hasher, *value);
+                    decimal(hasher, value);
                 }
                 Some(CostNumber::PerUnitFromTotal(booked)) => {
                     hasher.update([3u8]);
-                    decimal(hasher, booked.per_unit);
-                    decimal(hasher, booked.total);
+                    decimal(hasher, &booked.per_unit);
+                    decimal(hasher, &booked.total);
                 }
                 Some(CostNumber::Compound { per_unit, total }) => {
                     hasher.update([4u8]);
-                    decimal(hasher, *per_unit);
-                    decimal(hasher, *total);
+                    decimal(hasher, per_unit);
+                    decimal(hasher, total);
                 }
             }
             opt(hasher, c.currency.as_deref().map(str::as_bytes));

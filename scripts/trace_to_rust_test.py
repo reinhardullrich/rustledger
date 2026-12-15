@@ -20,8 +20,8 @@ from typing import Any
 SPEC_TEMPLATES = {
     "BookingMethods": {
         "imports": """
-use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
+use rustledger_core::Number;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Inventory, Position, Cost, CostSpec};
 use rustledger_core::inventory::BookingMethod;
 use chrono::NaiveDate;
@@ -37,7 +37,7 @@ fn make_date(days: i32) -> NaiveDate {
 
 fn make_cost(units: i64, currency: &str, date: i32) -> Cost {
     Cost {
-        amount: Some(Amount::new(Decimal::new(units, 0), currency.into())),
+        amount: Some(Amount::new(Number::new(units, 0), currency.into())),
         date: Some(make_date(date)),
         label: None,
     }
@@ -58,8 +58,8 @@ fn make_date(days: i32) -> NaiveDate {
     },
     "Inventory": {
         "imports": """
-use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
+use rustledger_core::Number;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Inventory, Position, Cost, CostSpec};
 use chrono::NaiveDate;
 """,
@@ -88,8 +88,8 @@ fn make_date(days: i32) -> NaiveDate {
     },
     "PriceDatabase": {
         "imports": """
-use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
+use rustledger_core::Number;
+use rustledger_core::dec;
 use rustledger_core::PriceMap;
 use chrono::NaiveDate;
 """,

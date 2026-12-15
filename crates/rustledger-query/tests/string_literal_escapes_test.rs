@@ -10,7 +10,7 @@
 //! escape introducer, so `subst('[ ,]*\)$', …)` reached the regex engine
 //! as `[ ,]*)$` — "unopened group" on a regex that works in beanquery.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 
@@ -122,17 +122,17 @@ fn nesting_scan_ignores_parens_inside_doubled_quote_string() {
     let parens = "(".repeat(150);
     assert_eq!(
         eval_scalar(&format!("length('{parens}''{parens}')")),
-        Value::Integer(302)
+        Value::Number(302.into())
     );
 }
 
 /// The pre-fix user-visible shapes stay covered end-to-end.
 #[test]
 fn strings_with_escapes_evaluate_through_parenthesized_args() {
-    assert_eq!(eval_scalar(r"length(('\'))"), Value::Integer(1));
+    assert_eq!(eval_scalar(r"length(('\'))"), Value::Number(1.into()));
     assert_eq!(
         eval_scalar(r"subst('\)', '', ('y)'))"),
         Value::String("y".into())
     );
-    assert_eq!(eval_scalar("length('(((''((( ')"), Value::Integer(9));
+    assert_eq!(eval_scalar("length('(((''((( ')"), Value::Number(9.into()));
 }

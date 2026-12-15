@@ -15,7 +15,7 @@ use crate::{
     Transaction,
     format::{FormatConfig, FormatLine, format_directive_lines, render_lines},
 };
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use std::str::FromStr;
 
 /// Collection of edge case directives grouped by category.
@@ -577,8 +577,8 @@ pub fn generate_all_edge_cases_beancount() -> String {
 }
 
 // Helper function to parse decimal from string
-fn dec(s: &str) -> Decimal {
-    Decimal::from_str(s).expect("Invalid decimal string")
+fn dec(s: &str) -> Number {
+    Number::from_str(s).expect("Invalid decimal string")
 }
 
 #[cfg(test)]

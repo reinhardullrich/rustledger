@@ -2622,9 +2622,9 @@ fn test_implicit_prices_from_total_annotation_issue_992() {
     assert_eq!(base, "BAM");
     assert_eq!(quote, "EUR");
     // The per-unit price is 15152.07 / 27204.53 ≈ 0.5569...
-    let parsed: rust_decimal::Decimal = num_str.parse().expect("price parses");
+    let parsed: rustledger_core::Number = num_str.parse().expect("price parses");
     assert!(
-        parsed > rust_decimal_macros::dec!(0.55) && parsed < rust_decimal_macros::dec!(0.56),
+        parsed > rustledger_core::dec!(0.55) && parsed < rustledger_core::dec!(0.56),
         "@@ total must be divided by units.abs(); got {num_str}"
     );
 }
@@ -2961,7 +2961,7 @@ fn test_implicit_prices_dedup_same_day_same_price() {
 /// Numerically equal costs / prices written with different scales
 /// (`"100"` vs `"100.00"`) must produce the same lot key and the same
 /// dedup key, matching Python's `(date, base, number, quote)`
-/// Decimal-value comparison. Pre-fix the keys used raw `.to_string()`,
+/// Number-value comparison. Pre-fix the keys used raw `.to_string()`,
 /// so `"100"` and `"100.00"` were distinct keys — a reducing sell at
 /// `{100 USD}` against a prior buy at `{100.00 USD}` would NOT
 /// classify as REDUCED, slipping the phantom price emit back in.
@@ -3162,15 +3162,15 @@ proptest::proptest! {
         per_unit_cents in 1u32..1_000_000,
         is_total in proptest::bool::ANY,
     ) {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
         use std::str::FromStr;
 
-        let units_d = Decimal::from(units);
-        let per_unit = Decimal::new(i64::from(per_unit_cents), 2);
+        let units_d = Number::from(units);
+        let per_unit = Number::new(i64::from(per_unit_cents), 2);
         // For `@`, the annotation carries the per-unit price directly;
         // for `@@`, it carries the total. The plugin's helper divides
         // total by units when is_total=true.
-        let annotation_amount = if is_total { per_unit * units_d } else { per_unit };
+        let annotation_amount = if is_total { per_unit.clone() * units_d } else { per_unit.clone() };
 
         let plugin = ImplicitPricesPlugin;
         let input = make_input(vec![
@@ -3201,10 +3201,10 @@ proptest::proptest! {
         // The emitted per-unit price must equal `per_unit` exactly,
         // regardless of which annotation form was used. Under `@@`,
         // a pre-fix #992-style bug would have emitted the total instead.
-        let emitted_d = Decimal::from_str(number_str)
-            .expect("emitted number must be a valid Decimal");
+        let emitted_d = Number::from_str(number_str)
+            .expect("emitted number must be a valid Number");
         proptest::prop_assert_eq!(
-            emitted_d, per_unit,
+            emitted_d.clone(), per_unit.clone(),
             "emitted {} must equal per-unit {} (is_total={})",
             emitted_d, per_unit, is_total
         );
@@ -5350,14 +5350,8 @@ fn sg_messages_with(options: PluginOptions, postings: Vec<PostingData>) -> Vec<S
     output.errors.iter().map(|e| e.message.clone()).collect()
 }
 
-/// The ledger's tolerance options decide the tolerance, as in beancount
-/// (#2653): proceeds 4 cents off fail on the defaults (twice 0.005) and
-/// pass with `tolerance_multiplier` 5, with `inferred_tolerance_default`
-/// `USD:0.05`, or with `infer_tolerance_from_cost` on units written to one
-/// place (bean-check agrees on all four). Plugins used to get beancount's
-/// default options whatever the ledger set.
 #[test]
-fn test_sell_gains_uses_the_ledgers_tolerance_options() {
+fn test_sell_gains_checks_both_unit_scales_exactly() {
     let postings = |units: &str| {
         vec![
             sg_lot(units, "100", Some("150")),
@@ -5375,45 +5369,10 @@ fn test_sell_gains_uses_the_ledgers_tolerance_options() {
         sg_messages_with(PluginOptions::default(), postings("-2.0")),
         ["Invalid price vs. proceeds/gains: (300.0 USD) vs. (300.04 USD); difference: (-0.04 USD)"]
     );
-    for (what, options, units) in [
-        (
-            "tolerance_multiplier",
-            PluginOptions {
-                tolerance_multiplier: "5".to_string(),
-                ..Default::default()
-            },
-            "-2",
-        ),
-        (
-            "inferred_tolerance_default",
-            PluginOptions {
-                inferred_tolerance_default: vec![("USD".to_string(), "0.05".to_string())],
-                ..Default::default()
-            },
-            "-2",
-        ),
-        (
-            "infer_tolerance_from_cost",
-            PluginOptions {
-                infer_tolerance_from_cost: true,
-                ..Default::default()
-            },
-            "-2.0",
-        ),
-    ] {
-        assert!(
-            sg_messages_with(options, postings(units)).is_empty(),
-            "{what} must widen the tolerance"
-        );
-    }
 }
 
-/// A posting booking interpolated is left out of the tolerance, as in
-/// beancount (#2653): cash booking computed as `40.0` gives no slack, so
-/// 39.99 priced against 40.0 received fails, while the same `40.0` written
-/// by hand allows 0.1 and passes (bean-check agrees on both).
 #[test]
-fn test_sell_gains_leaves_an_interpolated_posting_out_of_the_tolerance() {
+fn test_sell_gains_checks_interpolated_and_written_cash_equally() {
     let postings = |interpolated: bool| {
         let mut cash = sg_posting("Assets:Cash", "40.0", "USD");
         if interpolated {
@@ -5428,7 +5387,7 @@ fn test_sell_gains_leaves_an_interpolated_posting_out_of_the_tolerance() {
             sg_posting("Income:Gains", "-10", "USD"),
         ]
     };
-    assert_eq!(sg_messages(postings(false)), [] as [std::string::String; 0]);
+    assert_eq!(sg_messages(postings(false)), sg_messages(postings(true)));
     assert_eq!(
         sg_messages(postings(true)),
         ["Invalid price vs. proceeds/gains: (39.99 USD) vs. (40.0 USD); difference: (-0.01 USD)"]
@@ -5437,29 +5396,25 @@ fn test_sell_gains_leaves_an_interpolated_posting_out_of_the_tolerance() {
 
 proptest::proptest! {
     #![proptest_config(rustledger_proptest::config!(64))]
-
-    /// Proceeds off by `delta` cents from `units × price`: an error iff
-    /// `|delta|` exceeds twice the tolerance the cash posting's two decimal
-    /// places give (2 × 0.005 USD = 1 cent).
     #[test]
-    fn prop_sell_gains_reports_iff_proceeds_miss_price_beyond_tolerance(
+fn prop_sell_gains_reports_every_price_difference(
         units in 1u32..1000,
         cost_cents in 1u32..1_000_000,
         sale_cents in 1u32..1_000_000,
         delta_cents in -300i64..300,
     ) {
-        use rust_decimal::Decimal;
-        let sale = Decimal::new(i64::from(sale_cents), 2);
-        let cost = Decimal::new(i64::from(cost_cents), 2);
-        let units_d = Decimal::from(units);
-        let cash = units_d * sale + Decimal::new(delta_cents, 2);
-        let gain = units_d * cost - cash;
+        use rustledger_core::Number;
+        let sale = Number::new(i64::from(sale_cents), 2);
+        let cost = Number::new(i64::from(cost_cents), 2);
+        let units_d = Number::from(units);
+        let cash = units_d.clone() * sale.clone() + Number::new(delta_cents, 2);
+        let gain = units_d * cost.clone() - cash.clone();
         let messages = sg_messages(vec![
             sg_lot(&format!("-{units}"), &cost.to_string(), Some(&sale.to_string())),
             sg_posting("Assets:Cash", &cash.to_string(), "USD"),
             sg_posting("Income:Gains", &gain.to_string(), "USD"),
         ]);
-        proptest::prop_assert_eq!(messages.len(), usize::from(delta_cents.abs() > 1), "{:?}", messages);
+        proptest::prop_assert_eq!(messages.len(), usize::from(delta_cents != 0), "{:?}", messages);
     }
 }
 
@@ -6294,9 +6249,9 @@ fn test_generate_base_ccy_prices_uses_an_inverse_rate() {
         derived
             .amount
             .number
-            .parse::<rust_decimal::Decimal>()
+            .parse::<rustledger_core::Number>()
             .unwrap(),
-        "0.10".parse::<rust_decimal::Decimal>().unwrap(),
+        "0.10".parse::<rustledger_core::Number>().unwrap(),
         "10 TUG * (1/100 EUR/TUG) = 0.10 EUR, matching upstream's fixture; \
          got {}",
         derived.amount.number,
@@ -6308,12 +6263,12 @@ fn test_generate_base_ccy_prices_uses_an_inverse_rate() {
 /// Zero prices are legitimate — a gifted option books at zero cost — so the
 /// inverse fallback meets them, and `1/0` has no answer. Review asked for
 /// coverage of the zero branch; the branch turned out to be redundant, because
-/// `Decimal::checked_div` already returns `None` for a zero divisor, so an
+/// `Number::checked_div` already returns `None` for a zero divisor, so an
 /// explicit `is_zero()` test ahead of it could never change the outcome. It was
 /// removed rather than tested.
 ///
 /// This pins the BEHAVIOR instead, which is not redundant: switching to bare
-/// `Decimal::ONE / rate` would panic on this input rather than skip the entry.
+/// `Number::ONE / rate` would panic on this input rather than skip the entry.
 #[test]
 fn test_generate_base_ccy_prices_skips_a_zero_inverse_rate() {
     let plugin = GenerateBaseCcyPricesPlugin;
@@ -6457,12 +6412,12 @@ proptest::proptest! {
         c_to_x_cents in 1u32..10_000_000,
         x_to_base_cents in 1u32..10_000_000,
     ) {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
 
-        let to_dollars = |cents: u32| Decimal::new(i64::from(cents), 2);
+        let to_dollars = |cents: u32| Number::new(i64::from(cents), 2);
         let c_x = to_dollars(c_to_x_cents);
         let x_b = to_dollars(x_to_base_cents);
-        let expected = c_x * x_b;
+        let expected = c_x.clone() * x_b.clone();
 
         let plugin = GenerateBaseCcyPricesPlugin;
         let input = make_input_with_config(
@@ -6488,9 +6443,9 @@ proptest::proptest! {
             });
         proptest::prop_assert!(derived.is_some(), "derived C→USD must be emitted");
         let derived = derived.unwrap();
-        let got: Decimal = derived.amount.number.parse().expect("derived parses");
+        let got: Number = derived.amount.number.parse().expect("derived parses");
         proptest::prop_assert_eq!(
-            got, expected,
+            got.clone(), expected.clone(),
             "derived rate must equal C→X * X→base exactly; got {} expected {}",
             got, expected
         );
@@ -6762,10 +6717,10 @@ proptest::proptest! {
         amount_cents in 1u32..1_000_000,
         member_count in 1usize..=5,
     ) {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
         use std::str::FromStr;
 
-        let amount = Decimal::new(i64::from(amount_cents), 2);
+        let amount = Number::new(i64::from(amount_cents), 2);
         let members: Vec<String> = (0..member_count).map(|i| format!("M{i}")).collect();
         let config = members.join(" ");
 
@@ -6779,7 +6734,7 @@ proptest::proptest! {
                     "Group meal",
                     vec![
                         ("Expenses:Food", &amount.to_string(), "USD"),
-                        ("Assets:Cash", &(-amount).to_string(), "USD"),
+                        ("Assets:Cash", &(-amount.clone()).to_string(), "USD"),
                     ],
                 ),
             ],
@@ -6802,14 +6757,14 @@ proptest::proptest! {
         // can produce repeating decimals (e.g. 100/3) that rust_decimal
         // truncates — verify the sum matches what the plugin's own
         // arithmetic would produce: (amount / N) * N.
-        let split_sum: Decimal = data
+        let split_sum: Number = data
             .postings
             .iter()
             .filter(|p| p.account.starts_with("Expenses:Food:"))
             .filter_map(|p| p.units.as_ref())
-            .filter_map(|u| Decimal::from_str(&u.number).ok())
+            .filter_map(|u| Number::from_str(&u.number).ok())
             .sum();
-        let expected = (amount / Decimal::from(member_count)) * Decimal::from(member_count);
+        let expected = (amount.clone() / Number::from(member_count)) * Number::from(member_count);
         proptest::prop_assert_eq!(
             split_sum, expected,
             "sum of {} splits must equal (amount/N)*N for amount={}, N={}",
@@ -7091,11 +7046,11 @@ proptest::proptest! {
         cost_cents in 1u32..1_000_000,
         market_cents in 1u32..1_000_000,
     ) {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
 
         // cents -> dollars: divide by 100.
-        let to_dollars = |cents: u32| -> Decimal {
-            Decimal::new(i64::from(cents), 2)
+        let to_dollars = |cents: u32| -> Number {
+            Number::new(i64::from(cents), 2)
         };
         let cost_d = to_dollars(cost_cents);
         let market_d = to_dollars(market_cents);
@@ -7117,10 +7072,10 @@ proptest::proptest! {
         ]);
         let output = process_and_materialize(&plugin, input);
 
-        let units_d = Decimal::from(units);
+        let units_d = Number::from(units);
         let expected_gain = (market_d - cost_d) * units_d;
-        // Threshold is `> Decimal::new(1, 2)` = 0.01.
-        let above_threshold = expected_gain.abs() > Decimal::new(1, 2);
+        // Threshold is `> Number::new(1, 2)` = 0.01.
+        let above_threshold = expected_gain.abs() > Number::new(1, 2);
 
         if above_threshold {
             proptest::prop_assert_eq!(
@@ -7159,14 +7114,14 @@ proptest::proptest! {
         cost_b_cents in 1u32..1_000_000,
         market_cents in 1u32..1_000_000,
     ) {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
 
-        let to_dollars = |cents: u32| Decimal::new(i64::from(cents), 2);
+        let to_dollars = |cents: u32| Number::new(i64::from(cents), 2);
         let cost_a_d = to_dollars(cost_a_cents);
         let cost_b_d = to_dollars(cost_b_cents);
         let market_d = to_dollars(market_cents);
-        let units_a_d = Decimal::from(units_a);
-        let units_b_d = Decimal::from(units_b);
+        let units_a_d = Number::from(units_a);
+        let units_b_d = Number::from(units_b);
 
         let plugin = UnrealizedPlugin::new();
         let input = make_input(vec![
@@ -7194,10 +7149,10 @@ proptest::proptest! {
         let output = process_and_materialize(&plugin, input);
 
         // Expected aggregate gain across both lots.
-        let total_units = units_a_d + units_b_d;
+        let total_units = units_a_d.clone() + units_b_d.clone();
         let total_cost = cost_a_d * units_a_d + cost_b_d * units_b_d;
         let expected_gain = total_units * market_d - total_cost;
-        let above_threshold = expected_gain.abs() > Decimal::new(1, 2);
+        let above_threshold = expected_gain.abs() > Number::new(1, 2);
 
         if above_threshold {
             proptest::prop_assert_eq!(
@@ -7446,16 +7401,9 @@ fn test_check_average_cost_skips_account_without_booking_specified() {
     );
 }
 
-/// Custom tolerance is honored. With a tolerance of 0.5 (50%),
-/// a sale at 50% of average is at the boundary — set sale cost to
-/// 0.51 below avg so it just exceeds. With default 1% tolerance
-/// the same sale would have warned.
 #[test]
-fn test_check_average_cost_respects_custom_tolerance() {
-    use rust_decimal::Decimal;
-
-    // 50% tolerance plugin instance.
-    let plugin = CheckAverageCostPlugin::with_tolerance(Decimal::new(5, 1)); // 0.5
+fn check_average_cost_rejects_small_differences() {
+    let plugin = CheckAverageCostPlugin::new();
     let input = make_input(vec![
         make_open_with_booking("2024-01-01", "Assets:Stock", "NONE"),
         make_open("2024-01-01", "Assets:Cash"),
@@ -7467,22 +7415,17 @@ fn test_check_average_cost_respects_custom_tolerance() {
             ("100", "USD"),
             "Assets:Cash",
         ),
-        // Sale at 60 — that's 40% off average 100, BELOW the 50% tolerance.
         make_transaction_with_cost(
             "2024-06-15",
-            "Sell at -40% (within tolerance)",
+            "Sell off by a fraction of a cent",
             "Assets:Stock",
             ("-3", "AAPL"),
-            ("60", "USD"),
+            ("99.9999", "USD"),
             "Assets:Cash",
         ),
     ]);
     let output = process_and_materialize(&plugin, input);
-    assert!(
-        output.errors.is_empty(),
-        "40% deviation is within 50% custom tolerance; got {} warnings",
-        output.errors.len()
-    );
+    assert_eq!(output.errors.len(), 1);
 }
 
 // Property test: selling at the exact weighted-average cost basis
@@ -7511,20 +7454,20 @@ proptest::proptest! {
             1..=5,
         ),
     ) {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
 
         // Compute the expected weighted mean using the same arithmetic
         // the plugin uses internally: `total_cost / total_units`, with
         // each price already represented in dollars via
-        // `Decimal::new(price_cents, 2)` (scale 2 ⇒ value = cents/100).
+        // `Number::new(price_cents, 2)` (scale 2 ⇒ value = cents/100).
         // Identical operation order on both sides guarantees that any
         // precision loss is identical too — a real bug, not a precision
         // artifact, would be required to make the assertion fail.
-        let total_units: Decimal = buys.iter()
-            .map(|(u, _)| Decimal::from(*u))
+        let total_units: Number = buys.iter()
+            .map(|(u, _)| Number::from(*u))
             .sum();
-        let total_cost: Decimal = buys.iter()
-            .map(|(u, p)| Decimal::from(*u) * Decimal::new(i64::from(*p), 2))
+        let total_cost: Number = buys.iter()
+            .map(|(u, p)| Number::from(*u) * Number::new(i64::from(*p), 2))
             .sum();
         let avg = total_cost / total_units;
 
@@ -7545,7 +7488,7 @@ proptest::proptest! {
             },
         ];
         for (i, (units, price_cents)) in buys.iter().enumerate() {
-            let price = Decimal::new(i64::from(*price_cents), 2);
+            let price = Number::new(i64::from(*price_cents), 2);
             directives.push(make_transaction_with_cost(
                 &format!("2024-01-{:02}", (i % 28) + 1),
                 "Buy",
@@ -7846,7 +7789,7 @@ fn test_box_accrual_no_metadata_passthrough() {
 /// preservation invariant.
 #[test]
 fn test_box_accrual_multi_year_splits_preserve_total() {
-    use rust_decimal::Decimal;
+    use rustledger_core::Number;
     use std::str::FromStr;
 
     let plugin = BoxAccrualPlugin;
@@ -7900,13 +7843,13 @@ fn test_box_accrual_multi_year_splits_preserve_total() {
 
     // Sum of split amounts = original total (-1000.00). Pins the
     // "final segment is remainder" invariant.
-    let sum: Decimal = losses_iter()
+    let sum: Number = losses_iter()
         .filter_map(|p| p.units.as_ref())
-        .filter_map(|u| Decimal::from_str(&u.number).ok())
+        .filter_map(|u| Number::from_str(&u.number).ok())
         .sum();
     assert_eq!(
         sum,
-        Decimal::from_str("-1000.00").unwrap(),
+        Number::from_str("-1000.00").unwrap(),
         "split amounts must sum exactly to the original total"
     );
 }
@@ -8066,13 +8009,13 @@ proptest::proptest! {
         expiry_month in 1u32..=12,
         expiry_day in 1u32..=28,
     ) {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
         use std::str::FromStr;
 
         let start_date = format!("2024-{start_month:02}-{start_day:02}");
         let expiry_year = 2024 + extra_years;
         let expiry_date = format!("{expiry_year:04}-{expiry_month:02}-{expiry_day:02}");
-        let total_loss = -Decimal::new(i64::from(total_cents), 2);
+        let total_loss = -Number::new(i64::from(total_cents), 2);
 
         let plugin = BoxAccrualPlugin;
         let input = make_input(vec![
@@ -8087,7 +8030,7 @@ proptest::proptest! {
                 )],
                 vec![
                     ("Income:Capital-Losses", &total_loss.to_string(), "USD"),
-                    ("Assets:Broker", &(-total_loss).to_string(), "USD"),
+                    ("Assets:Broker", &(-total_loss.clone()).to_string(), "USD"),
                 ],
             ),
         ]);
@@ -8102,12 +8045,12 @@ proptest::proptest! {
         let DirectiveData::Transaction(data) = &txn.data else {
             panic!("non-Transaction data");
         };
-        let split_sum: Decimal = data
+        let split_sum: Number = data
             .postings
             .iter()
             .filter(|p| p.account.ends_with(":Capital-Losses"))
             .filter_map(|p| p.units.as_ref())
-            .filter_map(|u| Decimal::from_str(&u.number).ok())
+            .filter_map(|u| Number::from_str(&u.number).ok())
             .sum();
 
         // Split sum must equal the original total exactly. The plugin
@@ -8115,7 +8058,7 @@ proptest::proptest! {
         // sum-of-rounded-prior-segments; if that branch breaks under
         // a particular (total, days) combination, this test catches it.
         proptest::prop_assert_eq!(
-            split_sum, total_loss,
+            split_sum.clone(), total_loss.clone(),
             "split sum ({}) must equal original total ({}) for {} -> {}",
             split_sum, total_loss, start_date, expiry_date
         );
@@ -10092,14 +10035,19 @@ fn test_option_expiry_same_day_entries_sorted_by_line() {
 /// A position whose net leaves `Decimal`'s range is not checked, and the
 /// plugin does not panic: across entries, and inside one entry's legs.
 #[test]
-fn test_option_expiry_overflow_is_skipped() {
+fn test_option_expiry_keeps_large_counts() {
     let big = "-50000000000000000000000000000";
     let across = option_expiry_errors(vec![
         option_txn("2026-09-02", OPT_ACCT, big, "AAPL261016P00230000"),
         option_txn("2026-09-03", OPT_ACCT, big, "AAPL261016P00230000"),
         later_entry("2026-11-01"),
     ]);
-    assert_eq!(across.len(), 0, "{across:?}");
+    assert_eq!(across.len(), 1);
+    assert!(
+        across[0]
+            .message
+            .contains("-100000000000000000000000000000 contract")
+    );
 
     let within = option_expiry_errors(vec![
         make_transaction(
@@ -10113,17 +10061,18 @@ fn test_option_expiry_overflow_is_skipped() {
         ),
         later_entry("2026-11-01"),
     ]);
-    assert_eq!(within.len(), 0, "{within:?}");
-
-    // A position that overflowed stays unchecked even if a later entry
-    // brings the arithmetic back into range.
+    assert_eq!(within[0].message, across[0].message);
     let after = option_expiry_errors(vec![
         option_txn("2026-09-02", OPT_ACCT, big, "AAPL261016P00230000"),
         option_txn("2026-09-03", OPT_ACCT, big, "AAPL261016P00230000"),
         option_txn("2026-09-04", OPT_ACCT, "1", "AAPL261016P00230000"),
         later_entry("2026-11-01"),
     ]);
-    assert_eq!(after.len(), 0, "{after:?}");
+    assert!(
+        after[0]
+            .message
+            .contains("-99999999999999999999999999999 contract")
+    );
 }
 
 /// The plugin with `config`, on the shared opens plus `directives`.
@@ -11006,11 +10955,8 @@ fn test_option_assignment_long_put_exercise_ignored() {
     assert_eq!(errors.len(), 0, "{errors:?}");
 }
 
-/// T23: rounding tolerance is half a cent per share, inclusive.
-/// Premium 237.50 → expected basis 22262.50; 222.63 × 100 is 0.50 off
-/// (inside), 222.64 × 100 is 1.50 off (outside).
 #[test]
-fn test_option_assignment_tolerance() {
+fn test_option_assignment_exact_basis() {
     let case = |basis: &str| {
         assignment_errors(vec![
             sto("2026-09-03", "1", PUT, "237.50"),
@@ -11024,20 +10970,19 @@ fn test_option_assignment_tolerance() {
             ),
         ])
     };
-    assert_eq!(case("222.63").len(), 0);
-    assert_eq!(case("222.62").len(), 0);
+    assert!(case("222.625").is_empty());
+    assert_eq!(case("222.63").len(), 1);
+    assert_eq!(case("222.62").len(), 1);
     assert_eq!(case("222.64").len(), 1);
     assert_eq!(case("222.61").len(), 1);
 }
 
-/// T23b: the call tolerance is also inclusive at exactly half a cent per
-/// share. Expected proceeds 28220.00; 28220.50 is 0.50 off (inside),
-/// 28220.51 is just outside.
 #[test]
-fn test_option_assignment_call_tolerance() {
+fn test_option_assignment_call_exact_proceeds() {
     let case = |total: &str| assignment_errors(call_assignment(priced(sold_aapl(), total, true)));
-    assert_eq!(case("28220.50").len(), 0);
-    assert_eq!(case("28219.50").len(), 0);
+    assert!(case("28220.00").is_empty());
+    assert_eq!(case("28220.50").len(), 1);
+    assert_eq!(case("28219.50").len(), 1);
     assert_eq!(case("28220.51").len(), 1);
     assert_eq!(case("28219.49").len(), 1);
 }
@@ -11236,17 +11181,14 @@ fn test_option_assignment_same_day_entries_sorted_by_line() {
     assert_eq!(errors[0].line_number, Some(16));
 }
 
-/// Numbers whose products leave `Decimal`'s range do not panic, and do not
-/// pass silently: each rule whose arithmetic fits still runs, and an
-/// assignment whose remaining rules cannot run gets a "not checked" error
-/// at the entry. None of them is mistaken for a missing cost or price.
 #[test]
-fn test_option_assignment_overflow_is_reported() {
+fn test_option_assignment_checks_wide_values() {
     let huge = "1000000000000000000000000";
     let shares = "100000000000000000000000000";
     let big_put = "AAPL261016P99999999";
-    let unchecked = |label: &str| {
-        format!("{label} assignment not checked: amounts exceed the supported decimal range")
+    let mismatch = |errors: Vec<PluginError>, expected: &str| {
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].message.contains(expected), "{errors:?}");
     };
     let messages =
         |errors: Vec<PluginError>| errors.into_iter().map(|e| e.message).collect::<Vec<_>>();
@@ -11305,7 +11247,10 @@ fn test_option_assignment_overflow_is_reported() {
         per_unit(leg(OPT_ACCT, huge, big_put), "1"),
         per_unit(leg(STOCK_ACCT, shares, "AAPL"), "1"),
     );
-    assert_eq!(messages(strike_value), [unchecked(big_put)]);
+    mismatch(
+        strike_value,
+        "expected 9999998900000000000000000000000.00 USD",
+    );
 
     // 10^24 contracts of the 1.00 put: strike value 10^26 fits, but 10^26
     // shares at 1000 each (10^29) do not.
@@ -11314,7 +11259,7 @@ fn test_option_assignment_overflow_is_reported() {
         per_unit(leg(OPT_ACCT, huge, "AAPL261016P00001000"), "1"),
         per_unit(leg(STOCK_ACCT, shares, "AAPL"), "1000"),
     );
-    assert_eq!(messages(basis), [unchecked("AAPL261016P00001000")]);
+    mismatch(basis, "100000000000000000000000000000.00 USD");
 
     let proceeds = assignment(
         "AAPL261016C00001000",
@@ -11325,7 +11270,7 @@ fn test_option_assignment_overflow_is_reported() {
             false,
         ),
     );
-    assert_eq!(messages(proceeds), [unchecked("AAPL261016C00001000")]);
+    mismatch(proceeds, "100000000000000000000000000000.00 USD");
 
     // The option leg's own cost out of range: its contracts still count.
     let premium = assignment(
@@ -11363,12 +11308,12 @@ fn test_option_assignment_overflow_is_reported() {
         ])
     };
     let contracts = two_accounts(vec![per_unit(leg(STOCK_ACCT, "100", "AAPL"), "1")]);
-    assert_eq!(messages(contracts), [unchecked(PUT)]);
+    mismatch(contracts, "100000000000000000000000000000 contract");
     let stock_units = two_accounts(vec![
         per_unit(leg(STOCK_ACCT, big, "AAPL"), "0"),
         per_unit(leg(CASH_ACCT, big, "AAPL"), "0"),
     ]);
-    assert_eq!(messages(stock_units), [unchecked(PUT)]);
+    mismatch(stock_units, "100000000000000000000000000000 AAPL");
 
     // Running positions that overflow are dropped, not panicked on. Only
     // unbooked input reaches this: booking rejects such an inventory.
@@ -11841,23 +11786,23 @@ proptest::proptest! {
         is_call in proptest::bool::ANY,
         off_cents in 1u32..500,        // error, in cents per share, beyond tolerance
     ) {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
 
-        let strike = Decimal::new(i64::from(strike_halves) * 5, 1);
-        let premium_per_contract = Decimal::new(i64::from(premium_cents), 0);
+        let strike = Number::new(i64::from(strike_halves) * 5, 1);
+        let premium_per_contract = Number::new(i64::from(premium_cents), 0);
         // A put's premium cannot exceed its strike value; keep inputs realistic.
-        proptest::prop_assume!(premium_per_contract < strike * Decimal::from(100));
-        let shares = Decimal::from(contracts * 100);
-        let premium_total = premium_per_contract * Decimal::from(contracts);
-        let strike_tag = format!("{:08}", (strike * Decimal::from(1000)).normalize());
+        proptest::prop_assume!(premium_per_contract < strike.clone() * Number::from(100));
+        let shares = Number::from(contracts * 100);
+        let premium_total = premium_per_contract.clone() * Number::from(contracts);
+        let strike_tag = format!("{:08}", (strike.clone() * Number::from(1000)).normalize());
         let symbol = format!("AAPL261016{}{strike_tag}", if is_call { "C" } else { "P" });
         let expected = if is_call {
-            strike * shares + premium_total
+            strike * shares.clone() + premium_total
         } else {
-            strike * shares - premium_total
+            strike * shares.clone() - premium_total
         };
 
-        let run = |total: Decimal| {
+        let run = |total: Number| {
             let n = contracts.to_string();
             let mut ds = vec![];
             if is_call {
@@ -11869,7 +11814,7 @@ proptest::proptest! {
             ds.push(sto("2026-09-03", &n, &symbol, &premium_per_contract.to_string()));
             let stock = if is_call {
                 priced(
-                    per_unit(leg(STOCK_ACCT, &(-shares).to_string(), "AAPL"), "1.00"),
+                    per_unit(leg(STOCK_ACCT, &(-shares.clone()).to_string(), "AAPL"), "1.00"),
                     &total.to_string(),
                     true,
                 )
@@ -11890,10 +11835,10 @@ proptest::proptest! {
             assignment_errors(ds)
         };
 
-        let ok = run(expected);
+        let ok = run(expected.clone());
         proptest::prop_assert_eq!(ok.len(), 0, "{:?}", ok);
 
-        let off = Decimal::new(i64::from(off_cents), 2) * shares + Decimal::new(5, 3) * shares;
+        let off = Number::new(i64::from(off_cents), 2) * shares.clone() + Number::new(5, 3) * &shares;
         let bad = run(expected + off);
         proptest::prop_assert_eq!(bad.len(), 1, "{:?}", bad);
     }

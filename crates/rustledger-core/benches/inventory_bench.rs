@@ -6,9 +6,9 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
+use rustledger_core::dec;
 use rustledger_core::{Amount, BookingMethod, Cost, CostSpec, Inventory, Position};
 
 #[allow(clippy::missing_const_for_fn)]
@@ -21,14 +21,13 @@ fn generate_inventory(num_positions: usize) -> Inventory {
     let mut inv = Inventory::new();
 
     for i in 0..num_positions {
-        let cost = Cost::new(dec!(100.00) + Decimal::from(i as i32), "USD").with_date(date(
+        let cost = Cost::new(dec!(100.00) + Number::from(i as i32), "USD").with_date(date(
             2024,
             1,
             1 + (i % 28) as u32,
         ));
 
-        inv.add(Position::with_cost(Amount::new(dec!(10), "STOCK"), cost))
-            .expect("fixture fits in Decimal");
+        inv.add(Position::with_cost(Amount::new(dec!(10), "STOCK"), cost));
     }
 
     inv
@@ -48,9 +47,8 @@ fn bench_inventory_add(c: &mut Criterion) {
             b.iter(|| {
                 let mut inv = Inventory::new();
                 for i in 0..size {
-                    let cost = Cost::new(dec!(100.00) + Decimal::from(i), "USD");
-                    inv.add(Position::with_cost(Amount::new(dec!(10), "STOCK"), cost))
-                        .expect("fixture fits in Decimal");
+                    let cost = Cost::new(dec!(100.00) + Number::from(i), "USD");
+                    inv.add(Position::with_cost(Amount::new(dec!(10), "STOCK"), cost));
                 }
                 std::hint::black_box(inv)
             });
@@ -99,9 +97,7 @@ fn bench_inventory_book_value(c: &mut Criterion) {
         let inv = generate_inventory(size);
 
         group.bench_with_input(BenchmarkId::from_parameter(size), &inv, |b, inv| {
-            b.iter(|| {
-                std::hint::black_box(inv.book_value("STOCK").expect("fixture fits in Decimal"))
-            });
+            b.iter(|| std::hint::black_box(inv.book_value("STOCK")));
         });
     }
 
@@ -115,7 +111,7 @@ fn bench_inventory_at_cost(c: &mut Criterion) {
         let inv = generate_inventory(size);
 
         group.bench_with_input(BenchmarkId::from_parameter(size), &inv, |b, inv| {
-            b.iter(|| std::hint::black_box(inv.at_cost().expect("fixture fits in Decimal")));
+            b.iter(|| std::hint::black_box(inv.at_cost()));
         });
     }
 
@@ -207,7 +203,7 @@ fn bench_inventory_merge(c: &mut Criterion) {
                 b.iter_batched(
                     || inv1.clone(),
                     |mut inv| {
-                        inv.merge(inv2).expect("fixture fits in Decimal");
+                        inv.merge(inv2);
                         std::hint::black_box(inv)
                     },
                     criterion::BatchSize::SmallInput,

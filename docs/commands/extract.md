@@ -152,6 +152,10 @@ file content. It cannot be combined with manual column options like
 rledger extract statement.ofx -a Assets:Bank:Checking
 ```
 
+If an OFX transaction amount (`TRNAMT`) or closing balance (`BALAMT`)
+would lose digits, extraction fails before it writes any entries.
+Check the statement amount against its source.
+
 OFX statements carry two things beyond the transactions themselves, and both
 are used.
 
@@ -177,6 +181,23 @@ magnitudes in separate debit and credit columns. Use the single amount
 column for signed transactions. Zero amounts
 skipped under the default policy are listed. Use `--include-zero-amounts`
 to keep them.
+
+The currency in an amount must agree with the row's currency column or,
+when that cell is blank, the configured currency. For example, `2.12 USD`
+on an EUR row produces a warning and no transaction. A bare dollar sign can
+represent several currencies. Use an explicit currency code when possible.
+These checks apply to both sides of a debit and credit pair before netting.
+
+For decimal commas, use `--amount-locale de_DE`. This reads `1,23` as
+`1.23`. The ambiguous pattern `0,00` is a configuration error. The pattern
+`#.##0,00` reads `1.234,56` as `1234.56` and rejects a conflicting locale.
+
+A custom `--amount-format` must consume the entire amount. Each digit
+group after a grouping separator must be complete. For example, with
+`0,000.00`, the importer rejects `1,23` and `1 23`. With `0.00`, it rejects
+`1.999` and `0.009`. These rows produce warnings. Check the warnings even
+when other rows imported successfully. For variable precision, use the
+default parser or a locale without a fixed pattern.
 
 **`LEDGERBAL` becomes a balance assertion**, dated the day after the
 statement's `DTASOF`, because a beancount `balance` asserts the balance at the

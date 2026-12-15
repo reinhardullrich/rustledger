@@ -6,8 +6,8 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-use rust_decimal_macros::dec;
 use rustledger_core::NaiveDate;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Balance, Directive, Open, Posting, Transaction};
 use rustledger_validate::{ValidationError, ValidationOptions, ValidationSession};
 
@@ -53,11 +53,11 @@ fn generate_valid_ledger(num_transactions: usize) -> Vec<Directive> {
 
     for i in 0..num_transactions {
         let expense = expense_accounts[i % expense_accounts.len()];
-        let amount = dec!(10.00) + rust_decimal::Decimal::from(i as i32 % 50);
+        let amount = dec!(10.00) + rustledger_core::Number::from(i as i32 % 50);
 
         let txn = Transaction::new(date(2024, month, day), format!("Transaction {i}"))
             .with_flag('*')
-            .with_synthesized_posting(Posting::new(expense, Amount::new(amount, "USD")))
+            .with_synthesized_posting(Posting::new(expense, Amount::new(amount.clone(), "USD")))
             .with_synthesized_posting(Posting::new(
                 "Assets:Bank:Checking",
                 Amount::new(-amount, "USD"),
@@ -166,10 +166,10 @@ fn bench_validate_balance_assertions(c: &mut Criterion) {
         )));
 
         // Add transactions
-        let mut running_total = rust_decimal::Decimal::ZERO;
+        let mut running_total = rustledger_core::Number::ZERO;
         for i in 0..size {
             let amount = dec!(100.00);
-            running_total += amount;
+            running_total += &amount;
 
             // Calculate day, ensuring it stays within valid range
             let day = 2 + (i % 27);
@@ -178,7 +178,7 @@ fn bench_validate_balance_assertions(c: &mut Criterion) {
                 .with_flag('*')
                 .with_synthesized_posting(Posting::new(
                     "Assets:Bank:Checking",
-                    Amount::new(amount, "USD"),
+                    Amount::new(amount.clone(), "USD"),
                 ))
                 .with_synthesized_posting(Posting::new(
                     "Income:Salary",
@@ -239,20 +239,23 @@ fn bench_validate_subaccount_balance_scaling(c: &mut Criterion) {
                 .with_flag('*')
                 .with_synthesized_posting(Posting::new(
                     format!("Assets:Bank:Sub{a}"),
-                    Amount::new(per, "USD"),
+                    Amount::new(per.clone(), "USD"),
                 ))
-                .with_synthesized_posting(Posting::new("Income:Salary", Amount::new(-per, "USD")));
+                .with_synthesized_posting(Posting::new(
+                    "Income:Salary",
+                    Amount::new(-per.clone(), "USD"),
+                ));
             directives.push(Directive::Transaction(txn));
         }
 
         // Many assertions on the PARENT — each sums all `accounts` sub-accounts.
-        let total = per * rust_decimal::Decimal::from(accounts);
+        let total = per * rustledger_core::Number::from(accounts);
         for i in 0..assertions {
             let day = 3 + (i % 27);
             directives.push(Directive::Balance(Balance::new(
                 date(2024, 1, day),
                 "Assets:Bank",
-                Amount::new(total, "USD"),
+                Amount::new(total.clone(), "USD"),
             )));
         }
 

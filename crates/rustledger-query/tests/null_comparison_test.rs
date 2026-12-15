@@ -10,7 +10,7 @@
 //! "make it proper 3VL" change has to meet the decision rather than assume the
 //! current answer is an oversight.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 
@@ -155,7 +155,7 @@ fn count_over_a_null_comparison_skips_the_null_rows() {
     let counted = column("SELECT count(payee != 'Nobody')", &dirs);
     assert_eq!(
         counted,
-        vec![Value::Integer(2)],
+        vec![Value::Number(2.into())],
         "only the two postings with a payee produce a non-NULL comparison",
     );
 }

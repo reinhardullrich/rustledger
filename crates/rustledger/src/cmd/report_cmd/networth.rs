@@ -2,8 +2,8 @@
 
 use super::{OutputFormat, csv_escape};
 use anyhow::Result;
-use rust_decimal::Decimal;
 use rustledger_core::Directive;
+use rustledger_core::Number;
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -55,10 +55,9 @@ pub(super) fn report_networth<W: Write>(
         return Ok(());
     }
 
-    let mut asset_balance: BTreeMap<rustledger_core::Currency, Decimal> = BTreeMap::new();
-    let mut liability_balance: BTreeMap<rustledger_core::Currency, Decimal> = BTreeMap::new();
-    let mut period_results: Vec<(String, BTreeMap<rustledger_core::Currency, Decimal>)> =
-        Vec::new();
+    let mut asset_balance: BTreeMap<rustledger_core::Currency, Number> = BTreeMap::new();
+    let mut liability_balance: BTreeMap<rustledger_core::Currency, Number> = BTreeMap::new();
+    let mut period_results: Vec<(String, BTreeMap<rustledger_core::Currency, Number>)> = Vec::new();
 
     let format_period = |date: rustledger_core::NaiveDate, period: &str| -> String {
         match period {
@@ -102,7 +101,7 @@ pub(super) fn report_networth<W: Write>(
         let txn_period = format_period(txn.date, period);
 
         if txn_period != current_period && !current_period.is_empty() {
-            let mut net_worth: BTreeMap<rustledger_core::Currency, Decimal> = asset_balance.clone();
+            let mut net_worth: BTreeMap<rustledger_core::Currency, Number> = asset_balance.clone();
             for (currency, amount) in &liability_balance {
                 *net_worth.entry(currency.clone()).or_default() += amount;
             }
@@ -127,20 +126,21 @@ pub(super) fn report_networth<W: Write>(
                 if account_types.kind(account_str) == Some(K::Assets)
                     && account_matches(account_str)
                 {
-                    *asset_balance.entry(amount.currency.clone()).or_default() += amount.number;
+                    *asset_balance.entry(amount.currency.clone()).or_default() +=
+                        amount.number.clone();
                 } else if account_types.kind(account_str) == Some(K::Liabilities)
                     && account_matches(account_str)
                 {
                     *liability_balance
                         .entry(amount.currency.clone())
-                        .or_default() += amount.number;
+                        .or_default() += amount.number.clone();
                 }
             }
         }
     }
 
     if !current_period.is_empty() {
-        let mut net_worth: BTreeMap<rustledger_core::Currency, Decimal> = asset_balance.clone();
+        let mut net_worth: BTreeMap<rustledger_core::Currency, Number> = asset_balance.clone();
         for (currency, amount) in &liability_balance {
             *net_worth.entry(currency.clone()).or_default() += amount;
         }
@@ -163,7 +163,7 @@ pub(super) fn report_networth<W: Write>(
                 for (currency, amount) in net_worth {
                     // Escaped: `render_commas` puts separators in the number
                     // (review catch).
-                    let amount = csv_escape(&ctx.format_units_number(*amount, currency));
+                    let amount = csv_escape(&format.amount(ctx, amount, currency));
                     writeln!(writer, "{period_label},{currency},{amount}")?;
                 }
             }
@@ -176,7 +176,7 @@ pub(super) fn report_networth<W: Write>(
                 for (currency, amount) in net_worth {
                     entry_idx += 1;
                     let comma = if entry_idx < total_entries { "," } else { "" };
-                    let amount = ctx.format_units_number(*amount, currency);
+                    let amount = amount.to_string();
                     writeln!(
                         writer,
                         r#"  {{"period": "{period_label}", "currency": "{currency}", "amount": "{amount}"}}{comma}"#
@@ -193,7 +193,7 @@ pub(super) fn report_networth<W: Write>(
             for (period_label, net_worth) in &period_results {
                 write!(writer, "{period_label:12}")?;
                 for (currency, amount) in net_worth {
-                    let amount = ctx.format_units_number(*amount, currency);
+                    let amount = ctx.format_units_number(amount.clone(), currency);
                     write!(writer, "  {amount:>12} {currency}")?;
                 }
                 writeln!(writer)?;

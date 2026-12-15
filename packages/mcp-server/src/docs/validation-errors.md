@@ -56,7 +56,6 @@ is <https://rustledger.github.io/docs/reference/errors>.
 ## Balance and Pad Errors
 
 - **E2001**: Balance assertion failed
-- **E2002**: Balance exceeds explicit tolerance
 - **E2003**: Pad without a subsequent balance assertion
 - **E2005**: Pad of a currency held at cost
 - **E2006**: Duplicate balance assertion with different amounts
@@ -68,12 +67,14 @@ is <https://rustledger.github.io/docs/reference/errors>.
 - **E3003**: Transaction has no postings
 - **E3004**: Transaction has a single posting (warning)
 
+- **E3005**: Quoted and booked gains differ (warning)
+
 ## Booking Errors
 
 - **E4001**: No matching lot for reduction
 - **E4002**: Not enough units in matching lots
 - **E4003**: Ambiguous lot match under STRICT booking
-- **E4004**: Amount exceeds the representable range
+- **E4004**: Cannot divide a cost by zero units
 - **E4005**: Negative cost
 - **E4006**: Zero units held at a cost
 - **BOOK**: Booking or interpolation failed

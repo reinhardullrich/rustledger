@@ -11,7 +11,7 @@
 //! isn't idempotent fails here.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_parser::format::format_source;
 use rustledger_parser::parse;
 
@@ -33,7 +33,7 @@ fn amount_str() -> impl Strategy<Value = String> {
         // Plain number, scales 0..4.
         (-1_000_000i64..1_000_000, 0u32..4, currency()).prop_map(|(n, scale, ccy)| format!(
             "{} {}",
-            Decimal::new(n, scale),
+            Number::new(n, scale),
             ccy
         )),
         // Thousands-separated literals, so the formatter's comma-stripping

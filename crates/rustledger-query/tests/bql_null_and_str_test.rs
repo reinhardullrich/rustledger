@@ -152,11 +152,11 @@ fn test_entries_tags_and_links_are_null_where_the_directive_has_none() {
     }
     assert_eq!(
         column("SELECT count(*) FROM #entries WHERE tags IS NULL"),
-        [Value::Integer(4)]
+        [Value::Number(4.into())]
     );
     // A transaction's tags stay a set; `str` lists them as the cell does.
     let tagged = run("SELECT length(tags), str(tags), str(links) FROM #entries WHERE 't1' IN tags");
-    assert_eq!(tagged, [vec![Value::Integer(1), s("t1"), s("l1")]]);
+    assert_eq!(tagged, [vec![Value::Number(1.into()), s("t1"), s("l1")]]);
 }
 
 /// `str()` of a position or inventory is Python's `str()`, as bean-query

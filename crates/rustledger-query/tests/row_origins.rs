@@ -94,7 +94,7 @@ fn a_column_repeated_under_one_name_answers_from_the_posting() {
     assert_eq!(
         units[0][0],
         Value::Amount(rustledger_core::Amount::new(
-            rust_decimal_macros::dec!(10),
+            rustledger_core::dec!(10),
             "EUR"
         ))
     );
@@ -173,7 +173,7 @@ fn a_created_table_answers_from_its_own_postings_in_another_executor() {
     assert_eq!(
         expected[0][1],
         Value::Amount(rustledger_core::Amount::new(
-            rust_decimal_macros::dec!(11.00),
+            rustledger_core::dec!(11.00),
             "USD",
         ))
     );
@@ -214,7 +214,7 @@ fn an_insert_naming_a_column_twice_keeps_the_last_value_and_its_origin() {
     assert_eq!(
         run(&mut executor, weight)[0][0],
         Value::Amount(rustledger_core::Amount::new(
-            rust_decimal_macros::dec!(11.00),
+            rustledger_core::dec!(11.00),
             "USD"
         ))
     );
@@ -241,7 +241,7 @@ fn an_insert_naming_a_column_three_times_keeps_the_last_value_and_its_origin() {
     assert_eq!(
         run(&mut executor, weight)[0][0],
         Value::Amount(rustledger_core::Amount::new(
-            rust_decimal_macros::dec!(11.00),
+            rustledger_core::dec!(11.00),
             "USD"
         ))
     );

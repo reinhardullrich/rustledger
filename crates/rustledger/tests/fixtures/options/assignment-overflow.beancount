@@ -1,7 +1,7 @@
-; Numbers the core accepts but whose products leave Decimal's range. The
-; plugin must not panic, and must not pass them silently: the share count
-; is still checked (line 12), and an assignment whose basis cannot be
-; computed is reported as not checked (line 19).
+; Products exceed the compact range.
+; Both assignments must be checked.
+; Line 12 has the wrong share count.
+; Line 19 has the wrong basis.
 plugin "beancount_options.check_option_assignment"
 2026-01-01 open Assets:Stock
 2026-01-01 open Assets:Opt

@@ -377,7 +377,7 @@ pub(super) fn run<W: Write>(
 
     // Every posted transaction the feed reports, per account, before dedup:
     // what the feed's balance implies the ledger held before its window.
-    let mut posted: BTreeMap<String, Vec<(rustledger_core::NaiveDate, rust_decimal::Decimal)>> =
+    let mut posted: BTreeMap<String, Vec<(rustledger_core::NaiveDate, rustledger_core::Number)>> =
         BTreeMap::new();
     for e in &conversion.entries {
         if let Directive::Transaction(t) = &e.directive
@@ -410,15 +410,12 @@ pub(super) fn run<W: Write>(
     // the mapping ledger. Its balance view (pads expanded) is taken before
     // dedup takes the ledger.
     let balance_path = args.existing.as_deref().unwrap_or(map_path);
-    let (balance_view, tolerance_multiplier) = {
+    let balance_view = {
         let ledger = ledgers
             .get(balance_path)
             .as_ref()
             .map_err(|e| anyhow!("failed to load ledger {}: {e}", balance_path.display()))?;
-        (
-            ledger.balance_view(),
-            ledger.options.inferred_tolerance_multiplier,
-        )
+        ledger.balance_view()
     };
 
     // In-place updates of `--existing` entries the import matched (decision
@@ -580,12 +577,7 @@ pub(super) fn run<W: Write>(
         .iter()
         .any(|d| matches!(d, Directive::Transaction(_)));
     for balance in &conversion.balances {
-        let check = check_soft_balance(
-            balance,
-            balance_view.iter().chain(directives.iter()),
-            tolerance_multiplier,
-        )
-        .context("feed balance cannot be represented exactly")?;
+        let check = check_soft_balance(balance, balance_view.iter().chain(directives.iter()));
         let entries = |n: usize| if n == 1 { "entry" } else { "entries" };
         if check.holds {
             // Whether the feed's balance counts pending transactions is the

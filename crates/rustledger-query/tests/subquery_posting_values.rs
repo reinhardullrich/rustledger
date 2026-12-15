@@ -226,10 +226,8 @@ fn select_star_over_a_subquery_does_not_show_them() {
     assert_eq!(columns, vec!["account", "position"]);
 }
 
-/// The subquery computes a cost for every row, so an overflowing one fails
-/// only a query that reads it, as without the subquery.
 #[test]
-fn an_overflowing_cost_fails_only_the_query_that_reads_it() {
+fn a_wide_cost_is_exact_with_and_without_filtering() {
     let directives: Vec<Directive> = rustledger_parser::parse(
         r#"
 2024-01-01 open Assets:A
@@ -252,17 +250,21 @@ fn an_overflowing_cost_fails_only_the_query_that_reads_it() {
             &directives,
             &format!("SELECT cost(position) FROM ({inner}) WHERE account = 'Assets:C'"),
         )
-        .expect("the overflowing row is filtered out");
+        .expect("the wide row is filtered out");
         assert_eq!(filtered.1.len(), 1, "{inner}");
-        let err = run(
+        let filtered_row = filtered.1[0].clone();
+        let result = run(
             &directives,
             &format!("SELECT cost(position) FROM ({inner})"),
         )
-        .expect_err("the lot overflows");
-        assert!(
-            err.contains("exceeds the representable range"),
-            "{inner}: {err}"
-        );
+        .expect("cost expands beyond the compact range");
+        let rows = result.1;
+        assert_eq!(rows.len(), 2);
+        let Value::Amount(cost) = &rows[0][0] else {
+            panic!("expected an amount")
+        };
+        assert_eq!(cost.to_string(), "792281625142643375935439503350 USD");
+        assert_eq!(rows[1], filtered_row);
     }
 }
 

@@ -14,7 +14,7 @@
 //! equality check.
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{
     Amount, Balance, Close, Commodity, CostNumber, CostSpec, Directive, Document, Event, NaiveDate,
     Note, Open, Pad, Posting, Price, PriceAnnotation, Query, Transaction,
@@ -44,7 +44,7 @@ fn arb_account() -> impl Strategy<Value = &'static str> {
 
 fn arb_amount() -> impl Strategy<Value = Amount> {
     (-1_000_000i64..1_000_000, 0u32..4, arb_currency())
-        .prop_map(|(n, scale, c)| Amount::new(Decimal::new(n, scale), c))
+        .prop_map(|(n, scale, c)| Amount::new(Number::new(n, scale), c))
 }
 
 fn arb_tags() -> impl Strategy<Value = Vec<&'static str>> {
@@ -73,7 +73,7 @@ fn arb_posting() -> impl Strategy<Value = Posting> {
             .prop_map(|(a, amt, n, scale, c)| {
                 let cost = CostSpec::empty()
                     .with_number(CostNumber::PerUnit {
-                        value: Decimal::new(n, scale),
+                        value: Number::new(n, scale),
                     })
                     .with_currency(c);
                 Posting::new(a, amt).with_cost(cost)

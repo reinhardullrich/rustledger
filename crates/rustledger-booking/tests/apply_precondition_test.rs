@@ -2,13 +2,13 @@
 //! ignore it in the other (#1987).
 
 use rustledger_booking::BookingEngine;
-use rustledger_core::{Amount, BookingMethod, CostNumber, CostSpec, Decimal, Posting, Transaction};
+use rustledger_core::{Amount, BookingMethod, CostNumber, CostSpec, Number, Posting, Transaction};
 
 /// A resolved per-unit cost spec, as booking would leave it.
 fn spec(number: &str, cur: &str, day: u32) -> CostSpec {
     CostSpec {
         number: Some(CostNumber::PerUnit {
-            value: number.parse::<Decimal>().unwrap(),
+            value: number.parse::<Number>().unwrap(),
         }),
         currency: Some(cur.into()),
         date: Some(date(day)),
@@ -22,7 +22,7 @@ fn date(d: u32) -> rustledger_core::NaiveDate {
 }
 
 fn amount(n: &str, cur: &str) -> Amount {
-    Amount::new(n.parse::<Decimal>().unwrap(), cur)
+    Amount::new(n.parse::<Number>().unwrap(), cur)
 }
 
 /// An EMPTY cost spec is what an unbooked reduction looks like.
@@ -51,7 +51,7 @@ fn engine_with_two_lots() -> BookingEngine {
     for (day, units, cost) in [(5u32, "10", "150.00"), (6, "10", "200.00")] {
         let mut buy = Posting::new("Assets:Broker", amount(units, "AAPL"));
         buy.cost = Some(Box::new(spec(cost, "USD", day)));
-        let paid = -(units.parse::<Decimal>().unwrap() * cost.parse::<Decimal>().unwrap());
+        let paid = -(units.parse::<Number>().unwrap() * cost.parse::<Number>().unwrap());
         let txn = Transaction::new(date(day), "buy")
             .with_synthesized_posting(buy)
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(paid, "USD")));
@@ -86,13 +86,13 @@ fn an_ambiguous_reduction_is_reported() {
 }
 
 /// Total USD units the cash account holds, via the public iterator.
-fn cash_units(engine: &BookingEngine) -> Decimal {
+fn cash_units(engine: &BookingEngine) -> Number {
     engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Cash")
         .flat_map(|(_, inv)| inv.positions())
         .filter(|p| p.units.currency.as_str() == "USD")
-        .map(|p| p.units.number)
+        .map(|p| p.units.number.clone())
         .sum()
 }
 
@@ -104,22 +104,28 @@ fn cash_units(engine: &BookingEngine) -> Decimal {
 /// because reduction failures became fatal.
 #[test]
 fn a_failing_transaction_is_rolled_back_whole() {
-    let mut engine = engine_with_two_lots();
-    let cash_before = cash_units(&engine);
+    for paid in [
+        "900.00",
+        "100000000000000000000000000000000.01",
+        "(100 / 3)",
+    ] {
+        let mut engine = engine_with_two_lots();
+        let cash_before = cash_units(&engine);
 
-    let mut sell = Posting::new("Assets:Broker", amount("-5", "AAPL"));
-    sell.cost = Some(Box::new(empty_spec()));
-    let txn = Transaction::new(date(10), "sell 5")
-        .with_synthesized_posting(Posting::new("Assets:Cash", amount("900.00", "USD")))
-        .with_synthesized_posting(sell);
+        let mut sell = Posting::new("Assets:Broker", amount("-5", "AAPL"));
+        sell.cost = Some(Box::new(empty_spec()));
+        let txn = Transaction::new(date(10), "sell 5")
+            .with_synthesized_posting(Posting::new("Assets:Cash", amount(paid, "USD")))
+            .with_synthesized_posting(sell);
 
-    engine.apply(&txn).expect_err("must fail");
+        engine.apply(&txn).expect_err("must fail");
 
-    let cash_after = cash_units(&engine);
-    assert_eq!(
-        cash_before, cash_after,
-        "the cash leg of a rejected transaction stayed applied"
-    );
+        let cash_after = cash_units(&engine);
+        assert_eq!(
+            cash_before, cash_after,
+            "the cash leg of a rejected transaction stayed applied"
+        );
+    }
 }
 
 /// A well-formed reduction still applies, and still nets against its lot.
@@ -144,12 +150,12 @@ fn a_matching_reduction_still_applies() {
     let broker = inventories
         .get(&rustledger_core::Account::from("Assets:Broker"))
         .expect("broker holds something");
-    let total: Decimal = broker
+    let total: Number = broker
         .positions()
         .filter(|p| p.units.currency.as_str() == "AAPL")
-        .map(|p| p.units.number)
+        .map(|p| p.units.number.clone())
         .sum();
-    assert_eq!(total, "16".parse::<Decimal>().unwrap(), "20 bought, 4 sold");
+    assert_eq!(total, "16".parse::<Number>().unwrap(), "20 bought, 4 sold");
 }
 
 /// A failing transaction restores the reducing account's LOTS exactly, not
@@ -171,11 +177,16 @@ fn a_matching_reduction_still_applies() {
 fn a_failing_transaction_restores_every_lot_it_touched() {
     let mut engine = engine_with_two_lots();
 
-    let lots_before: Vec<(Decimal, Option<Decimal>)> = engine
+    let lots_before: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Broker")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
     assert_eq!(lots_before.len(), 2, "fixture holds two lots");
 
@@ -194,11 +205,16 @@ fn a_failing_transaction_restores_every_lot_it_touched() {
         .apply(&txn)
         .expect_err("the second leg cannot be satisfied");
 
-    let lots_after: Vec<(Decimal, Option<Decimal>)> = engine
+    let lots_after: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Broker")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
 
     assert_eq!(
@@ -220,11 +236,16 @@ fn a_failing_transaction_restores_every_lot_it_touched() {
 fn a_failing_transaction_undoes_drained_and_added_lots() {
     let mut engine = engine_with_two_lots();
 
-    let lots_before: Vec<(Decimal, Option<Decimal>)> = engine
+    let lots_before: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Broker")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
     assert_eq!(lots_before.len(), 2, "fixture holds two lots");
 
@@ -247,11 +268,16 @@ fn a_failing_transaction_undoes_drained_and_added_lots() {
         .apply(&txn)
         .expect_err("the third leg cannot be satisfied");
 
-    let lots_after: Vec<(Decimal, Option<Decimal>)> = engine
+    let lots_after: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Broker")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
 
     assert_eq!(
@@ -274,11 +300,16 @@ fn a_failing_transaction_undoes_drained_and_added_lots() {
 fn a_failing_transaction_undoes_a_wildcard_merge() {
     let mut engine = engine_with_two_lots();
 
-    let lots_before: Vec<(Decimal, Option<Decimal>)> = engine
+    let lots_before: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Broker")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
     assert_eq!(lots_before.len(), 2, "fixture holds two lots to merge");
 
@@ -304,11 +335,16 @@ fn a_failing_transaction_undoes_a_wildcard_merge() {
         .apply(&txn)
         .expect_err("the second leg cannot be satisfied");
 
-    let lots_after: Vec<(Decimal, Option<Decimal>)> = engine
+    let lots_after: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Broker")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
 
     assert_eq!(
@@ -349,13 +385,13 @@ fn a_transaction_that_creates_and_then_oversells_a_lot_opens_a_short() {
         .apply(&txn)
         .expect("booking reads this as two augmentations, so apply must too");
 
-    let held: Vec<Decimal> = engine
+    let held: Vec<Number> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Stock")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| p.units.number)
+        .map(|p| p.units.number.clone())
         .collect();
-    assert_eq!(held, vec![Decimal::from(-10)]);
+    assert_eq!(held, vec![Number::from(-10)]);
 }
 
 /// A reduction that fails after earlier postings changed state must report an
@@ -394,16 +430,16 @@ fn a_reduction_that_fails_after_earlier_postings_rolls_the_transaction_back() {
         "expected an insufficient-units error, got {err:?}",
     );
 
-    let held: Vec<(String, Decimal)> = engine
+    let held: Vec<(String, Number)> = engine
         .inventories()
         .flat_map(|(account, inv)| {
             inv.positions()
-                .map(move |p| (account.to_string(), p.units.number))
+                .map(move |p| (account.to_string(), p.units.number.clone()))
         })
         .collect();
     assert_eq!(
         held,
-        vec![("Assets:Stock".to_string(), Decimal::from(10))],
+        vec![("Assets:Stock".to_string(), Number::from(10))],
         "the rejected transaction left part of itself applied",
     );
 }
@@ -421,7 +457,7 @@ fn a_wildcard_merge_books_and_applies_leaving_the_pool() {
     for (day, cost) in [(1u32, "100.00"), (2, "120.00")] {
         let mut buy = Posting::new("Assets:Broker", amount("10", "AAPL"));
         buy.cost = Some(Box::new(spec(cost, "USD", day)));
-        let paid = -(cost.parse::<Decimal>().unwrap() * Decimal::from(10));
+        let paid = -(cost.parse::<Number>().unwrap() * Number::from(10));
         let txn = Transaction::new(date(day), "buy")
             .with_synthesized_posting(buy)
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(paid, "USD")));
@@ -446,16 +482,21 @@ fn a_wildcard_merge_books_and_applies_leaving_the_pool() {
         .expect("and applies — resolving the marker away is what broke this");
 
     // 10 @ 100 + 10 @ 120 merges to 20 @ 110; selling 5 leaves 15 @ 110.
-    let lots: Vec<(Decimal, Option<Decimal>)> = engine
+    let lots: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Broker")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
     assert_eq!(
         lots,
         vec![(
-            "15".parse::<Decimal>().unwrap(),
+            "15".parse::<Number>().unwrap(),
             Some("110".parse().unwrap())
         )],
         "the account must hold one merged pool at the weighted average",
@@ -513,26 +554,31 @@ fn a_merge_applied_against_different_inventory_is_reported() {
     // so a rejected merge cannot leave a half-merged inventory behind. That is
     // what makes it safe for `replay_posting` — which the query executor calls
     // directly, without an undo log — to stay free of it.
-    let mut lots: Vec<(Decimal, Option<Decimal>)> = engine
+    let mut lots: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Broker")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
-    lots.sort_by_key(|(_, cost)| *cost);
+    lots.sort_by_key(|(_, cost)| cost.clone());
     assert_eq!(
         lots,
         vec![
             (
-                "10".parse::<Decimal>().unwrap(),
+                "10".parse::<Number>().unwrap(),
                 Some("100".parse().unwrap())
             ),
             (
-                "10".parse::<Decimal>().unwrap(),
+                "10".parse::<Number>().unwrap(),
                 Some("120".parse().unwrap())
             ),
             (
-                "10".parse::<Decimal>().unwrap(),
+                "10".parse::<Number>().unwrap(),
                 Some("200".parse().unwrap())
             ),
         ],
@@ -579,22 +625,27 @@ fn a_wildcard_augmentation_is_added_not_checked() {
         .apply(&Transaction::new(date(2), "augment").with_synthesized_posting(augment))
         .expect("an augmentation is added, not compared against a pool");
 
-    let mut lots: Vec<(Decimal, Option<Decimal>)> = engine
+    let mut lots: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Short")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
-    lots.sort_by_key(|(units, _)| *units);
+    lots.sort_by_key(|(units, _)| units.clone());
     assert_eq!(
         lots,
         vec![
             (
-                "-10".parse::<Decimal>().unwrap(),
+                "-10".parse::<Number>().unwrap(),
                 Some("100".parse().unwrap())
             ),
             (
-                "10".parse::<Decimal>().unwrap(),
+                "10".parse::<Number>().unwrap(),
                 Some("110".parse().unwrap())
             ),
         ],
@@ -643,16 +694,21 @@ fn a_rejected_merge_closing_a_short_errors_rather_than_panicking() {
     );
 
     // And the short is intact: the precondition rejected it before mutating.
-    let lots: Vec<(Decimal, Option<Decimal>)> = engine
+    let lots: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Short")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
     assert_eq!(
         lots,
         vec![(
-            "-10".parse::<Decimal>().unwrap(),
+            "-10".parse::<Number>().unwrap(),
             Some("100".parse().unwrap())
         )],
         "the rejected merge must leave the short untouched",
@@ -742,26 +798,28 @@ fn a_buy_earlier_in_the_transaction_does_not_move_the_pool() {
         .iter()
         .find(|p| p.amount().is_some_and(|u| u.number.is_sign_negative()))
         .and_then(|p| p.cost.as_deref())
-        .and_then(|c| c.number)
+        .and_then(|c| c.number.clone())
         .and_then(|n| n.per_unit())
         .expect("the reduction carries a booked cost");
     assert_eq!(
         booked_reduction,
-        "100".parse::<Decimal>().expect("literal parses"),
+        "100".parse::<Number>().expect("literal parses"),
         "booking draws from the pre-transaction pool, as beancount does",
     );
 
     engine.apply(&booked.transaction).expect("applies");
 
-    let basis: Decimal = engine
+    let basis: Number = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Stock")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| p.units.number * p.cost.as_ref().map_or(Decimal::ZERO, |c| c.number))
+        .map(|p| {
+            p.units.number.clone() * p.cost.as_ref().map_or(Number::ZERO, |c| c.number.clone())
+        })
         .sum();
     assert_eq!(
         basis,
-        "1700".parse::<Decimal>().expect("literal parses"),
+        "1700".parse::<Number>().expect("literal parses"),
         "the engine must hold what the booked postings add up to \
          (1000 + 1200 - 500), not the 1650 a re-derived pool produces",
     );
@@ -838,11 +896,11 @@ fn realizing_refuses_a_moved_pool_and_replaying_does_not() {
         .expect("a filtered replay must accept the pool it actually meets");
 
     // And it really merged, so the acceptance is not a no-op.
-    let lots: Vec<Decimal> = replay_engine
+    let lots: Vec<Number> = replay_engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Broker")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| p.units.number)
+        .map(|p| p.units.number.clone())
         .collect();
     assert_eq!(
         lots.len(),
@@ -925,24 +983,29 @@ fn a_booked_wildcard_cover_of_a_short_records_a_reduction_and_applies() {
         .expect("the booked cover carries its pool");
     assert!(cost.merge, "the merge marker is carried to application");
     assert_eq!(
-        cost.number.and_then(|n| n.per_unit()),
-        Some("100".parse::<Decimal>().unwrap()),
+        cost.number.clone().and_then(|n| n.per_unit()),
+        Some("100".parse::<Number>().unwrap()),
         "the pool the short's lot makes is recorded on the cover"
     );
 
     engine
         .apply(&booked.transaction)
         .expect("the booked cover applies");
-    let lots: Vec<(Decimal, Option<Decimal>)> = engine
+    let lots: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Short")
         .flat_map(|(_, inv)| inv.positions())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
     assert_eq!(
         lots,
         vec![(
-            "-5".parse::<Decimal>().unwrap(),
+            "-5".parse::<Number>().unwrap(),
             Some("100".parse().unwrap())
         )],
         "the cover must leave -5 of the short at the same cost"
@@ -1009,39 +1072,49 @@ fn a_rejected_booked_cover_of_a_short_rolls_back_whole() {
     );
 
     // The sale before the refusal is rolled back whole.
-    let mut longs: Vec<(Decimal, Option<Decimal>)> = engine
+    let mut longs: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Stock")
         .flat_map(|(_, inv)| inv.positions())
         .filter(|p| !p.is_empty())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
-    longs.sort_by_key(|x| x.0);
+    longs.sort_by_key(|x| x.0.clone());
     assert_eq!(
         longs,
         vec![(
-            "10".parse::<Decimal>().unwrap(),
+            "10".parse::<Number>().unwrap(),
             Some("100".parse().unwrap())
         )],
         "the sale must not stay applied"
     );
-    let mut shorts: Vec<(Decimal, Option<Decimal>)> = engine
+    let mut shorts: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:Short")
         .flat_map(|(_, inv)| inv.positions())
         .filter(|p| !p.is_empty())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
     shorts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     assert_eq!(
         shorts,
         vec![
             (
-                "-10".parse::<Decimal>().unwrap(),
+                "-10".parse::<Number>().unwrap(),
                 Some("100".parse().unwrap())
             ),
             (
-                "-10".parse::<Decimal>().unwrap(),
+                "-10".parse::<Number>().unwrap(),
                 Some("300".parse().unwrap())
             ),
         ],
@@ -1106,17 +1179,22 @@ fn a_failing_booked_cover_rolls_back_on_the_record_alone() {
 
     // The cover of A -- the earlier posting of the failing transaction --
     // rolled back whole.
-    let lots: Vec<(Decimal, Option<Decimal>)> = engine
+    let lots: Vec<(Number, Option<Number>)> = engine
         .inventories()
         .filter(|(account, _)| account.as_str() == "Assets:ShortA")
         .flat_map(|(_, inv)| inv.positions())
         .filter(|p| !p.is_empty())
-        .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+        .map(|p| {
+            (
+                p.units.number.clone(),
+                p.cost.as_ref().map(|c| c.number.clone()),
+            )
+        })
         .collect();
     assert_eq!(
         lots,
         vec![(
-            "-10".parse::<Decimal>().unwrap(),
+            "-10".parse::<Number>().unwrap(),
             Some("100".parse().unwrap())
         )],
         "the cover of A must not stay applied"
@@ -1162,20 +1240,51 @@ fn a_failing_undecided_cover_rolls_back() {
         "rolled back, so the posting's own error, got: {err:?}"
     );
 
-    let units = |account: &str| -> Vec<Decimal> {
+    let units = |account: &str| -> Vec<Number> {
         engine
             .inventories()
             .filter(|(a, _)| a.as_str() == account)
             .flat_map(|(_, inv)| inv.positions())
             .filter(|p| !p.is_empty())
-            .map(|p| p.units.number)
+            .map(|p| p.units.number.clone())
             .collect()
     };
-    let ten: Decimal = "-10".parse().unwrap();
+    let ten: Number = "-10".parse().unwrap();
     assert_eq!(
         units("Assets:ShortA"),
-        [ten],
+        [ten.clone()],
         "the cover of A must not stay applied"
     );
     assert_eq!(units("Assets:ShortB"), [ten], "B is untouched");
+}
+
+#[test]
+fn failed_sale_restores_wide_and_fractional_cash_postings() {
+    let mut engine = engine_with_two_lots();
+    let before = engine.inventory(&"Assets:Cash".into()).unwrap().clone();
+    let wide = Number::MAX * Number::MAX;
+    let third = Number::ONE / Number::from(3);
+    let tx = Transaction::new(date(7), "invalid sale")
+        .with_synthesized_posting(Posting::new(
+            "Assets:Cash",
+            Amount::new(&wide + &third, "USD"),
+        ))
+        .with_synthesized_posting(Posting::new(
+            "Assets:New",
+            Amount::new(Number::from(900) - wide - third, "USD"),
+        ))
+        .with_synthesized_posting(
+            Posting::new("Assets:Broker", amount("-6", "AAPL")).with_cost(empty_spec()),
+        );
+    let err = engine.apply(&tx).expect_err("ambiguous reduction");
+    assert!(err.to_string().contains("Ambiguous lot match"), "{err}");
+    assert_eq!(engine.inventory(&"Assets:Cash".into()), Some(&before));
+    assert!(engine.inventory(&"Assets:New".into()).is_none());
+    assert_eq!(
+        engine
+            .inventory(&"Assets:Broker".into())
+            .unwrap()
+            .units("AAPL"),
+        Number::from(20)
+    );
 }

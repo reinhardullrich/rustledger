@@ -8,11 +8,11 @@
 //! long at 102 EUR and a short at 101 USD, `book` matched the EUR lot as the
 //! posting's own side and booked an augmentation that `apply` then refused.
 
-use rust_decimal_macros::dec;
 use rustledger_booking::BookingEngine;
-use rustledger_core::{Amount, BookingMethod, CostSpec, Decimal, Posting, Transaction};
+use rustledger_core::dec;
+use rustledger_core::{Amount, BookingMethod, CostSpec, Number, Posting, Transaction};
 
-fn spec(cost: Decimal, currency: Option<&str>) -> CostSpec {
+fn spec(cost: Number, currency: Option<&str>) -> CostSpec {
     let s = CostSpec::empty().with_number(rustledger_core::CostNumber::PerUnit { value: cost });
     match currency {
         Some(c) => s.with_currency(c),
@@ -20,7 +20,7 @@ fn spec(cost: Decimal, currency: Option<&str>) -> CostSpec {
     }
 }
 
-fn stock(n: Decimal, cost: Decimal, currency: Option<&str>) -> Posting {
+fn stock(n: Number, cost: Number, currency: Option<&str>) -> Posting {
     Posting::new("Assets:Stock", Amount::new(n, "X")).with_cost(spec(cost, currency))
 }
 

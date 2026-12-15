@@ -4,7 +4,7 @@ use crate::types::{
     AmountData, CostData, DirectiveData, DirectiveWrapper, PluginError, PluginInput, PluginOp,
     PluginOutput, PriceAnnotationData, PriceAnnotationView, PriceData,
 };
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{BookingMethod, extract_per_unit_price};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -24,7 +24,7 @@ type LotKey = (String, String, Option<String>);
 /// match against each other in the inventory tracker, exactly as
 /// `Inventory.add_amount` would.
 ///
-/// The per-unit number is parsed to [`Decimal`] and then *normalized*
+/// The per-unit number is parsed to [`Number`] and then *normalized*
 /// (trailing-zero-stripped) before stringifying — without that step,
 /// numerically equivalent costs like `"100"` and `"100.00"` would
 /// produce different lot keys, so a sell at `{100 USD}` against a
@@ -37,23 +37,18 @@ type LotKey = (String, String, Option<String>);
 /// regardless of which form the cost was originally written in. After
 /// booking has run, the post-booking `PerUnitFromTotal` variant
 /// carries per-unit already, but we don't assume that.
-fn cost_fingerprint(cost: &CostData, units_number: Decimal) -> Option<String> {
+fn cost_fingerprint(cost: &CostData, units_number: Number) -> Option<String> {
     let currency = cost.currency.as_deref()?;
     // `per_unit()` covers both PerUnit and PerUnitFromTotal (both
     // carry per-unit by host construction). Raw Total needs division
     // here; bare-`{}` returns None.
     let cn = cost.number.as_ref()?;
-    let per_unit_decimal: Decimal = if let Some(per_str) = cn.per_unit() {
-        Decimal::from_str(per_str).ok()?
+    let per_unit_decimal: Number = if let Some(per_str) = cn.per_unit() {
+        Number::from_str(per_str).ok()?
     } else {
         let total_str = cn.total()?;
-        let total = Decimal::from_str(total_str).ok()?;
-        if units_number.is_zero() {
-            return None;
-        }
-        // As booking derives a `{{T}}` lot's per-unit cost (`py_div`,
-        // #2652), so the key names the same number the lot carries.
-        rustledger_core::py_div(total, units_number.abs())?
+        let total = Number::from_str(total_str).ok()?;
+        total.checked_div(units_number.abs())?
     };
     let per_unit = per_unit_decimal.normalize().to_string();
     let date = cost.date.as_deref().unwrap_or("");
@@ -132,14 +127,10 @@ impl NativePlugin for ImplicitPricesPlugin {
     fn process(&self, input: PluginInput) -> PluginOutput {
         let mut generated_prices = Vec::new();
         let mut errors: Vec<PluginError> = Vec::new();
-        // The ledger's `use_total_cost_lot_matching` (beancount#1055): whether a
-        // booked cost whose total is the one the author stated is accepted.
-        let stated_totals = input.options.use_total_cost_lot_matching;
-
         // Per-account lot quantities, keyed identically to Python's
         // `Inventory.add_amount`. Used solely to detect REDUCED for
         // the cost-derived emit gate.
-        let mut inventory: HashMap<LotKey, Decimal> = HashMap::new();
+        let mut inventory: HashMap<LotKey, Number> = HashMap::new();
 
         // The accounts that book AVERAGE, by their `open` or else the
         // ledger's method, and the units each holds at cost per currency,
@@ -166,7 +157,7 @@ impl NativePlugin for ImplicitPricesPlugin {
             })
             .map(|open| open.account.as_str())
             .collect();
-        let mut pools: HashMap<(&str, &str), (Decimal, Decimal)> = HashMap::new();
+        let mut pools: HashMap<(&str, &str), (Number, Number)> = HashMap::new();
 
         // Dedup of emitted prices by `(date, base_currency, number,
         // quote_currency)` — mirrors Python's `new_price_entry_map`
@@ -190,7 +181,7 @@ impl NativePlugin for ImplicitPricesPlugin {
                 let Some(ref units) = posting.units else {
                     continue;
                 };
-                let Ok(units_number) = Decimal::from_str(&units.number) else {
+                let Ok(units_number) = Number::from_str(&units.number) else {
                     continue;
                 };
 
@@ -217,7 +208,7 @@ impl NativePlugin for ImplicitPricesPlugin {
                             PriceAnnotationView::UnitIncomplete { .. }
                             | PriceAnnotationView::TotalIncomplete { .. } => return None,
                         };
-                        let number = Decimal::from_str(&amount.number).ok()?;
+                        let number = Number::from_str(&amount.number).ok()?;
                         Some((is_total, number, amount.currency.clone()))
                     });
 
@@ -236,7 +227,7 @@ impl NativePlugin for ImplicitPricesPlugin {
                     let currency = c.currency.clone()?;
                     let number = match &c.number {
                         Some(rustledger_plugin_types::CostNumberData::PerUnit { value: n }) => {
-                            match Decimal::from_str(n) {
+                            match Number::from_str(n) {
                                 Ok(d) => Some(rustledger_core::CostNumber::PerUnit { value: d }),
                                 Err(_) => {
                                     return Some(Err(format!(
@@ -248,7 +239,7 @@ impl NativePlugin for ImplicitPricesPlugin {
                             }
                         }
                         Some(rustledger_plugin_types::CostNumberData::Total { value: n }) => {
-                            match Decimal::from_str(n) {
+                            match Number::from_str(n) {
                                 Ok(d) => Some(rustledger_core::CostNumber::Total { value: d }),
                                 Err(_) => {
                                     return Some(Err(format!(
@@ -263,7 +254,7 @@ impl NativePlugin for ImplicitPricesPlugin {
                             per_unit,
                             total,
                         }) => {
-                            let per_unit_d = match Decimal::from_str(per_unit) {
+                            let per_unit_d = match Number::from_str(per_unit) {
                                 Ok(d) => d,
                                 Err(_) => {
                                     return Some(Err(format!(
@@ -273,7 +264,7 @@ impl NativePlugin for ImplicitPricesPlugin {
                                     )));
                                 }
                             };
-                            let total_d = match Decimal::from_str(total) {
+                            let total_d = match Number::from_str(total) {
                                 Ok(d) => d,
                                 Err(_) => {
                                     return Some(Err(format!(
@@ -292,7 +283,7 @@ impl NativePlugin for ImplicitPricesPlugin {
                             per_unit,
                             total,
                         }) => {
-                            let per_unit_d = match Decimal::from_str(per_unit) {
+                            let per_unit_d = match Number::from_str(per_unit) {
                                 Ok(d) => d,
                                 Err(_) => {
                                     return Some(Err(format!(
@@ -303,7 +294,7 @@ impl NativePlugin for ImplicitPricesPlugin {
                                     )));
                                 }
                             };
-                            let total_d = match Decimal::from_str(total) {
+                            let total_d = match Number::from_str(total) {
                                 Ok(d) => d,
                                 Err(_) => {
                                     return Some(Err(format!(
@@ -314,15 +305,11 @@ impl NativePlugin for ImplicitPricesPlugin {
                                     )));
                                 }
                             };
-                            // Strict unless the ledger sets
-                            // `use_total_cost_lot_matching`: a sale booked
-                            // under it pairs its lot's per-unit cost with
-                            // the total as written (beancount#1055).
-                            match rustledger_core::BookedCost::try_new_for(
+                            // Validate the exact cost independently of lot selection.
+                            match rustledger_core::BookedCost::try_new(
                                 per_unit_d,
                                 total_d,
-                                units_number,
-                                stated_totals,
+                                units_number.clone(),
                             ) {
                                 Ok(b) => Some(rustledger_core::CostNumber::PerUnitFromTotal(b)),
                                 Err(e) => {
@@ -351,7 +338,7 @@ impl NativePlugin for ImplicitPricesPlugin {
                 // tells us whether this posting reduces an existing
                 // lot (Python's `MatchResult.REDUCED`).
                 let reduced = if let Some(c) = posting.cost.as_ref()
-                    && let Some(fp) = cost_fingerprint(c, units_number)
+                    && let Some(fp) = cost_fingerprint(c, units_number.clone())
                 {
                     if average.contains(posting.account.as_str()) {
                         // Taken from the opposite side's pool when there is
@@ -365,14 +352,14 @@ impl NativePlugin for ImplicitPricesPlugin {
                             (short, long)
                         };
                         let reduces = !opposite.is_zero();
-                        *(if reduces { opposite } else { own }) += units_number;
+                        *(if reduces { opposite } else { own }) += units_number.clone();
                         reduces
                     } else {
                         let key = (posting.account.clone(), units.currency.clone(), Some(fp));
-                        let prior = inventory.get(&key).copied().unwrap_or(Decimal::ZERO);
+                        let prior = inventory.get(&key).cloned().unwrap_or(Number::ZERO);
                         let was_reduction = !prior.is_zero()
                             && prior.is_sign_negative() != units_number.is_sign_negative();
-                        inventory.insert(key, prior + units_number);
+                        inventory.insert(key, prior + units_number.clone());
                         was_reduction
                     }
                 } else {
@@ -387,7 +374,7 @@ impl NativePlugin for ImplicitPricesPlugin {
                 // first-time CREATED). Calling the helper twice is
                 // cheap and avoids duplicating its priority logic.
                 let from_annotation = extract_per_unit_price(
-                    units_number,
+                    units_number.clone(),
                     annotation,
                     None::<(Option<rustledger_core::CostNumber>, String)>,
                 );

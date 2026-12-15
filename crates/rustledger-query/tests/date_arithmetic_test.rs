@@ -28,7 +28,7 @@
 //! - `date_add(d, 0.5)` is refused here and silently truncated before #2324 --
 //!   it added no days at all, and `1.9` added one.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 
@@ -119,7 +119,7 @@ fn subtracting_two_dates_counts_the_days_between() {
     ] {
         assert_eq!(
             run(query).unwrap_or_else(|e| panic!("{query}: {e}")),
-            Value::Integer(expected),
+            Value::Number(expected.into()),
             "{query}",
         );
     }

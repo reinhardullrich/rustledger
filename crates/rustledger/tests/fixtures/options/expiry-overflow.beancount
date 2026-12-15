@@ -1,6 +1,6 @@
-; A contract position past Decimal's range: booking rejects the inventory
-; before check_option_expiry runs, so the plugin's overflow skip is never
-; what decides the result (#2661 review).
+; The balances exceed the compact range.
+; Booking preserves both amounts.
+; The expiry check reports both positions.
 plugin "beancount_options.check_option_expiry"
 2026-01-01 open Assets:Opt
 2026-01-01 open Assets:Opt2

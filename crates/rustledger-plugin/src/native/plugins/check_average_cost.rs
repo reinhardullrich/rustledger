@@ -4,45 +4,20 @@
 use crate::types::{DirectiveData, PluginError, PluginInput, PluginOp, PluginOutput};
 
 use super::super::{NativePlugin, RegularPlugin};
-use super::py_literal::{self, PyValue};
 use super::utils::at_entry;
-use bigdecimal::{BigDecimal, Signed, Zero};
-use rustledger_core::decimal::to_bigdecimal;
+use rustledger_core::Number;
 
 /// Plugin that validates reducing postings against the running average cost
 /// for accounts opened with the `NONE` booking method.
 ///
 /// When an account is opened with `NONE` booking, the ledger author is responsible
-/// for lot matching — there is no booker to enforce it. This plugin is a safety net
-/// for that case: it verifies that the cost basis used on any reducing leg is within
-/// tolerance of the running average cost basis in the account.
-///
-/// Accounts opened with any other booking method (`STRICT`, `STRICT_WITH_SIZE`,
-/// `FIFO`, `LIFO`, `HIFO`, `AVERAGE`, …) are skipped — their booker already validates
-/// lot matching, so re-checking here would produce false positives (see issue #907).
-/// This matches Python beancount's `beancount.plugins.check_average_cost` behavior.
-pub struct CheckAverageCostPlugin {
-    /// Tolerance for cost comparison (default: 0.01 = 1%).
-    tolerance: rust_decimal::Decimal,
-}
-
+/// for lot matching. This check compares the exact running average.
+#[derive(Default)]
+pub struct CheckAverageCostPlugin;
 impl CheckAverageCostPlugin {
-    /// Create with default tolerance (1%).
-    pub fn new() -> Self {
-        Self {
-            tolerance: rust_decimal::Decimal::new(1, 2), // 0.01 = 1%
-        }
-    }
-
-    /// Create with custom tolerance.
-    pub const fn with_tolerance(tolerance: rust_decimal::Decimal) -> Self {
-        Self { tolerance }
-    }
-}
-
-impl Default for CheckAverageCostPlugin {
-    fn default() -> Self {
-        Self::new()
+    /// Require an exact average.
+    pub const fn new() -> Self {
+        Self
     }
 }
 
@@ -56,35 +31,25 @@ impl NativePlugin for CheckAverageCostPlugin {
     }
 
     fn process(&self, input: PluginInput) -> PluginOutput {
-        use rust_decimal::Decimal;
+        use rustledger_core::Number;
         use std::collections::{HashMap, HashSet};
 
         let keep = || (0..input.directives.len()).map(PluginOp::Keep).collect();
-        // The tolerance, a Python float, as beancount's `eval`s it; anything
-        // else is an error there too.
-        let tolerance = match input.config.as_deref().map(str::trim) {
-            None | Some("") => self.tolerance,
-            Some(config) => match parse_float(config) {
-                Some(t) => t,
-                None => {
-                    return PluginOutput {
-                        ops: keep(),
-                        errors: vec![
-                            PluginError::error(
-                                "Invalid configuration for check_average_cost: must be a float",
-                            )
-                            .mark_failed(),
-                        ],
-                    };
-                }
-            },
-        };
-        // Deliberate divergence: beancount computes `D(1 - tolerance)` from
-        // the binary float, so with `0.1` its lower bound is 0.9000000000000000222
-        // and a cost of exactly 90% of the average fails there. The bounds
-        // here are exact decimals, so a cost exactly at a bound passes.
-        let min_tolerance = to_bigdecimal(Decimal::ONE - tolerance);
-        let max_tolerance = to_bigdecimal(Decimal::ONE + tolerance);
+        if input
+            .config
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return PluginOutput {
+                ops: keep(),
+                errors: vec![
+                    PluginError::error(
+                        "check_average_cost requires exact costs and accepts no tolerance",
+                    )
+                    .mark_failed(),
+                ],
+            };
+        }
 
         // First pass: collect accounts opened with the NONE booking method.
         // Only these accounts are subject to the average-cost check — see the
@@ -108,9 +73,7 @@ impl NativePlugin for CheckAverageCostPlugin {
         // is a negative lot at its own cost, so the average after it is the
         // average of what the account actually holds (#2600: rledger removed
         // a sale at the average cost instead, and its average drifted from
-        // the ledger's from the first off-average sale on). The arithmetic is
-        // Python `decimal`'s (28 significant digits), so the average prints
-        // as beancount prints it.
+        // the ledger's from the first off-average sale on).
         let mut inventory: HashMap<(&str, &str, &str), Vec<Lot>> = HashMap::new();
 
         let mut errors = Vec::new();
@@ -132,7 +95,7 @@ impl NativePlugin for CheckAverageCostPlugin {
                 let Some(cost_currency) = &cost.currency else {
                     continue;
                 };
-                let Some(units_num) = py_decimal::parse(&units.number) else {
+                let Ok(units_num) = units.number.parse::<Number>() else {
                     continue;
                 };
                 // A posting of no units changes nothing (and has no per-unit
@@ -140,29 +103,18 @@ impl NativePlugin for CheckAverageCostPlugin {
                 if units_num.is_zero() {
                     continue;
                 }
-                // The cost number as beancount books it: as written, or for a
-                // `{{total}}` cost `total / units` at Python's 28 digits.
                 let cost_number = match &cost.number {
                     Some(rustledger_plugin_types::CostNumberData::PerUnitFromTotal {
                         total,
                         ..
-                    }) => py_decimal::parse(total).map(|t| {
-                        // Deliberate limit: a compound `{P # L}` cost arrives
-                        // as its exact total `P × N + L`, where beancount
-                        // rounds `P × N` to 28 digits before adding `L`, so
-                        // with very long numbers the last digit can differ.
-                        //
-                        // beancount books `{{T}}` as `(T + 0 × |N|) / |N|`, so
-                        // the dividend takes the units' exponent (and is
-                        // rounded to 28 digits) before the division.
-                        let n = py_decimal::abs(&units_num);
-                        let t = py_decimal::add(&t, &py_decimal::mul(&BigDecimal::zero(), &n));
-                        py_decimal::div(&t, &n)
-                    }),
+                    }) => total
+                        .parse::<Number>()
+                        .ok()
+                        .and_then(|t| t.checked_div(units_num.abs())),
                     other => other
                         .as_ref()
                         .and_then(|cn| cn.per_unit())
-                        .and_then(py_decimal::parse),
+                        .and_then(|n| n.parse().ok()),
                 };
                 let Some(cost_number) = cost_number else {
                     continue;
@@ -177,17 +129,15 @@ impl NativePlugin for CheckAverageCostPlugin {
 
                 // A reduction is checked against the average before it, when
                 // the account holds any (beancount skips a zero total).
-                if units_num.is_negative()
+                if units_num.is_sign_negative()
                     && let Some(average) = average_cost(lots)
                 {
-                    let min_valid = py_decimal::mul(&average, &min_tolerance);
-                    let max_valid = py_decimal::mul(&average, &max_tolerance);
-                    if !(min_valid <= cost_number && cost_number <= max_valid) {
+                    if average != cost_number {
                         errors.push(at_entry(
                             PluginError::error(format!(
                                 "Cost basis on reducing posting is too far from the average cost ({} vs. {})",
-                                py_decimal::to_str(&cost_number),
-                                py_decimal::to_str(&average)
+                                cost_number,
+                                average
                             )),
                             wrapper,
                         ));
@@ -213,30 +163,12 @@ impl NativePlugin for CheckAverageCostPlugin {
     }
 }
 
-/// `config` as a Python float literal (`0.01`, `1e-2`), as beancount's
-/// `eval` must find one; `None` for anything else, an integer included.
-/// beancount `eval`s the config with builtins, so an expression such as
-/// `float('0.1')` also works there; only a literal does here.
-fn parse_float(config: &str) -> Option<rust_decimal::Decimal> {
-    use std::str::FromStr;
-    let Ok(PyValue::Number { text, .. }) = py_literal::parse(config) else {
-        return None;
-    };
-    let text = text.replace('_', "");
-    if !text.contains(['.', 'e', 'E']) {
-        return None;
-    }
-    rust_decimal::Decimal::from_str(&text)
-        .or_else(|_| rust_decimal::Decimal::from_scientific(&text))
-        .ok()
-}
-
 /// One lot of a beancount inventory.
 struct Lot {
-    cost: BigDecimal,
+    cost: Number,
     date: Option<String>,
     label: Option<String>,
-    units: BigDecimal,
+    units: Number,
 }
 
 /// `Inventory.add_position`: the units join the lot of the same cost, date
@@ -246,7 +178,7 @@ fn add_position(lots: &mut Vec<Lot>, lot: Lot) {
         .iter()
         .position(|l| l.cost == lot.cost && l.date == lot.date && l.label == lot.label)
     {
-        let units = py_decimal::add(&lots[i].units, &lot.units);
+        let units = &lots[i].units + &lot.units;
         if units.is_zero() {
             lots.remove(i);
         } else {
@@ -259,183 +191,14 @@ fn add_position(lots: &mut Vec<Lot>, lot: Lot) {
 
 /// `Inventory.average()`'s cost: the lots' total cost over their total
 /// units, `None` when the units sum to zero.
-fn average_cost(lots: &[Lot]) -> Option<BigDecimal> {
-    let zero = BigDecimal::from(0);
-    let mut total_units = zero.clone();
-    let mut total_cost = zero.clone();
+fn average_cost(lots: &[Lot]) -> Option<Number> {
+    let mut total_units = Number::ZERO;
+    let mut total_cost = Number::ZERO;
     for lot in lots {
-        total_units = py_decimal::add(&total_units, &lot.units);
-        total_cost = py_decimal::add(&total_cost, &py_decimal::mul(&lot.units, &lot.cost));
+        total_units += &lot.units;
+        total_cost += &lot.units * &lot.cost;
     }
-    (total_units != zero).then(|| py_decimal::div(&total_cost, &total_units))
-}
-
-/// Python `decimal` arithmetic in its default context (28 significant
-/// digits, half-even), and its `str`, on `BigDecimal`.
-mod py_decimal {
-    use bigdecimal::num_bigint::BigInt;
-    use bigdecimal::{BigDecimal, RoundingMode, Signed, Zero};
-    use std::num::NonZeroU64;
-
-    const PRECISION: u64 = 28;
-
-    fn digits(x: &BigDecimal) -> u64 {
-        let (int, _) = x.as_bigint_and_exponent();
-        if int.is_zero() {
-            1
-        } else {
-            int.abs().to_string().len() as u64
-        }
-    }
-
-    /// A result rounded to the context's precision when it has more digits.
-    fn round(x: BigDecimal) -> BigDecimal {
-        // A half-even carry (999… to 1000…) can leave one digit too many.
-        let mut x = x;
-        while digits(&x) > PRECISION {
-            x = x.with_precision_round(
-                NonZeroU64::new(PRECISION).expect("28"),
-                RoundingMode::HalfEven,
-            );
-        }
-        x
-    }
-
-    /// A decimal literal, as `Decimal("...")` reads it.
-    pub(super) fn parse(text: &str) -> Option<BigDecimal> {
-        text.parse().ok()
-    }
-
-    fn scale(x: &BigDecimal) -> i64 {
-        x.as_bigint_and_exponent().1
-    }
-
-    /// `a + b` at Python's exponent, the smaller of the two (`BigDecimal`
-    /// drops it when an operand is zero: `0E-25 + -10.0` must stay at 25
-    /// places).
-    /// `abs(x)`, which Python rounds to the context's precision.
-    pub(super) fn abs(x: &BigDecimal) -> BigDecimal {
-        round(x.abs())
-    }
-
-    pub(super) fn add(a: &BigDecimal, b: &BigDecimal) -> BigDecimal {
-        let places = scale(a).max(scale(b));
-        round((a + b).with_scale(places))
-    }
-
-    /// `a * b` at Python's exponent, the sum of the two.
-    pub(super) fn mul(a: &BigDecimal, b: &BigDecimal) -> BigDecimal {
-        let places = scale(a) + scale(b);
-        round((a * b).with_scale(places))
-    }
-
-    /// `a / b`: an exact quotient at the ideal exponent `exp(a) - exp(b)`
-    /// where that is exact, else rounded to 28 digits.
-    pub(super) fn div(a: &BigDecimal, b: &BigDecimal) -> BigDecimal {
-        let (_, scale_a) = a.as_bigint_and_exponent();
-        let (_, scale_b) = b.as_bigint_and_exponent();
-        let ideal = scale_a - scale_b;
-        let quotient = a / b;
-        if &(&quotient * b) == a {
-            let reduced = quotient.normalized();
-            let (_, scale) = reduced.as_bigint_and_exponent();
-            let exact = if scale < ideal {
-                reduced.with_scale(ideal)
-            } else {
-                reduced
-            };
-            if digits(&exact) <= PRECISION {
-                return exact;
-            }
-        }
-        // Rounded once: a truncated quotient with enough digits and a sticky
-        // digit for a non-zero remainder, so a tail like `…4999|7` cannot
-        // become a tie and round twice.
-        let (a_int, a_scale) = a.as_bigint_and_exponent();
-        let (b_int, b_scale) = b.as_bigint_and_exponent();
-        let extra = (31 + digits(b) as i64 - digits(a) as i64).max(0);
-        let num = a_int * BigInt::from(10).pow(u32::try_from(extra).expect("small"));
-        let mut q = &num / &b_int;
-        let r = &num % &b_int;
-        let mut places = a_scale - b_scale + extra;
-        if !r.is_zero() {
-            let sticky = if num.is_negative() == b_int.is_negative() {
-                1
-            } else {
-                -1
-            };
-            q = q * BigInt::from(10) + BigInt::from(sticky);
-            places += 1;
-        }
-        round(BigDecimal::new(q, places))
-    }
-
-    /// `str(Decimal)`: plain, or scientific when the exponent is positive
-    /// or the number is smaller than 1E-6 (`1E-7`, `0E-25`).
-    pub(super) fn to_str(x: &BigDecimal) -> String {
-        let (int, scale) = x.as_bigint_and_exponent();
-        let negative = int.is_negative();
-        let coefficient = int.abs().to_string();
-        let exponent = -scale;
-        let adjusted = exponent + coefficient.len() as i64 - 1;
-        let sign = if negative { "-" } else { "" };
-        if exponent <= 0 && adjusted >= -6 {
-            let point = coefficient.len() as i64 + exponent;
-            if exponent == 0 {
-                format!("{sign}{coefficient}")
-            } else if point > 0 {
-                let (head, tail) = coefficient.split_at(point as usize);
-                format!("{sign}{head}.{tail}")
-            } else {
-                format!("{sign}0.{}{coefficient}", "0".repeat((-point) as usize))
-            }
-        } else {
-            let (head, tail) = coefficient.split_at(1);
-            let tail = if tail.is_empty() {
-                String::new()
-            } else {
-                format!(".{tail}")
-            };
-            let exp_sign = if adjusted >= 0 { "+" } else { "" };
-            format!("{sign}{head}{tail}E{exp_sign}{adjusted}")
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        /// Each against Python's `decimal` in its default context.
-        #[test]
-        fn arithmetic_and_str_follow_python_decimal() {
-            let d = |s: &str| parse(s).unwrap();
-            assert_eq!(
-                to_str(&div(&d("250"), &d("15"))),
-                "16.66666666666666666666666667"
-            );
-            assert_eq!(to_str(&div(&d("7"), &d("2"))), "3.5");
-            assert_eq!(to_str(&div(&d("1.00"), &d("2"))), "0.50");
-            assert_eq!(to_str(&div(&d("10"), &d("4"))), "2.5");
-            assert_eq!(to_str(&d("0.0000001")), "1E-7");
-            assert_eq!(to_str(&d("0.00000100")), "0.00000100");
-            assert_eq!(to_str(&d("-6.50")), "-6.50");
-            let third = div(&d("100"), &d("3"));
-            assert_eq!(
-                to_str(&mul(&d("3"), &third)),
-                "99.99999999999999999999999999"
-            );
-            let zero = add(
-                &d("-100.0000000000000000000000000"),
-                &d("100.0000000000000000000000000"),
-            );
-            assert_eq!(to_str(&zero), "0E-25");
-            assert_eq!(
-                to_str(&add(&zero, &d("-10.0"))),
-                "-10.0000000000000000000000000"
-            );
-            assert_eq!(to_str(&add(&d("0E-25"), &d("0"))), "0E-25");
-        }
-    }
+    total_cost.checked_div(total_units)
 }
 
 impl RegularPlugin for CheckAverageCostPlugin {}
@@ -444,6 +207,18 @@ impl RegularPlugin for CheckAverageCostPlugin {}
 mod check_average_cost_tests {
     use super::*;
     use crate::types::*;
+
+    #[test]
+    fn average_is_exact_for_a_recurring_cost() {
+        let lots = [(1, 10), (2, 20)].map(|(units, cost)| Lot {
+            units: Number::from(units),
+            cost: Number::from(cost),
+            date: None,
+            label: None,
+        });
+        assert_eq!(average_cost(&lots).unwrap().to_string(), "(50 / 3)");
+        assert_eq!(average_cost(&[]), None);
+    }
 
     fn open_with_none_booking(account: &str) -> DirectiveWrapper {
         DirectiveWrapper {

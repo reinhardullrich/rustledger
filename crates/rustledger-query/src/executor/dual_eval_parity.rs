@@ -19,7 +19,7 @@ use super::Executor;
 use super::types::{PostingContext, Value};
 use crate::ast::{Expr, FunctionCall, Literal, QuotedString};
 use crate::error::QueryError;
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, Posting, Transaction, naive_date};
 
 /// A throwaway transaction for the lazy path's `PostingContext`. The pure
@@ -41,8 +41,7 @@ fn scratch_txn() -> Transaction {
 fn value_as_literal(v: &Value) -> Option<Expr> {
     Some(match v {
         Value::String(s) => Expr::Literal(Literal::String(QuotedString::synthetic(s.clone()))),
-        Value::Number(n) => Expr::Literal(Literal::Number(*n)),
-        Value::Integer(i) => Expr::Literal(Literal::Integer(*i)),
+        Value::Number(n) => Expr::Literal(Literal::Number(n.clone())),
         Value::Date(d) => Expr::Literal(Literal::Date(*d)),
         Value::Boolean(b) => Expr::Literal(Literal::Boolean(*b)),
         Value::Null => Expr::Literal(Literal::Null),
@@ -119,7 +118,11 @@ fn shared_pure_functions_agree_across_both_paths() {
         ("LENGTH", vec![s("hello")]),
         (
             "SUBSTR",
-            vec![s("hello world"), Value::Integer(0), Value::Integer(5)],
+            vec![
+                s("hello world"),
+                Value::Number(0.into()),
+                Value::Number(5.into()),
+            ],
         ),
         ("TRIM", vec![s("  hi  ")]),
         ("STARTSWITH", vec![s("hello"), s("he")]),
@@ -128,14 +131,14 @@ fn shared_pure_functions_agree_across_both_paths() {
         ("PARENT", vec![s(acct)]),
         ("LEAF", vec![s(acct)]),
         ("ROOT", vec![s(acct)]),
-        ("ROOT", vec![s(acct), Value::Integer(2)]),
+        ("ROOT", vec![s(acct), Value::Number(2.into())]),
         ("ACCOUNT_DEPTH", vec![s(acct)]),
         // math
         ("ABS", vec![Value::Number(dec!(-3.5))]),
         ("NEG", vec![Value::Number(dec!(3.5))]),
         (
             "ROUND",
-            vec![Value::Number(dec!(3.14159)), Value::Integer(2)],
+            vec![Value::Number(dec!(3.14159)), Value::Number(2.into())],
         ),
         (
             "SAFEDIV",
@@ -144,8 +147,8 @@ fn shared_pure_functions_agree_across_both_paths() {
         // cast
         ("INT", vec![Value::Number(dec!(3.9))]),
         ("DECIMAL", vec![s("3.5")]),
-        ("STR", vec![Value::Integer(42)]),
-        ("BOOL", vec![Value::Integer(1)]),
+        ("STR", vec![Value::Number(42.into())]),
+        ("BOOL", vec![Value::Number(1.into())]),
     ];
     for (name, args) in cases {
         assert_parity(name, args);
@@ -166,7 +169,10 @@ fn shared_pure_functions_agree_across_both_paths() {
 /// paths now reject a negative depth.
 #[test]
 fn reconciled_root_negative_depth_both_error() {
-    let (eager, lazy) = run_both("ROOT", &[s("Assets:Bank:Checking"), Value::Integer(-1)]);
+    let (eager, lazy) = run_both(
+        "ROOT",
+        &[s("Assets:Bank:Checking"), Value::Number((-1).into())],
+    );
     assert!(
         lazy.unwrap().is_err(),
         "lazy ROOT(acct,-1) errors (depth guard)"
@@ -205,15 +211,15 @@ fn reconciled_extended_date_functions_registered_in_eager() {
     // `assert_parity`, which would pass on a shared `(Err, Err)`.
     let cases: &[(&str, Vec<Value>)] = &[
         ("DATE", vec![s("2024-01-15")]),
-        ("DATE_ADD", vec![d(2024, 1, 15), Value::Integer(5)]),
+        ("DATE_ADD", vec![d(2024, 1, 15), Value::Number(5.into())]),
         ("DATE_TRUNC", vec![s("month"), d(2024, 1, 15)]),
         ("DATE_PART", vec![s("year"), d(2024, 1, 15)]),
         ("PARSE_DATE", vec![s("2024-01-15")]),
         (
             "DATE_BIN",
-            vec![Value::Integer(1), d(2024, 1, 15), d(2024, 1, 1)],
+            vec![Value::Number(1.into()), d(2024, 1, 15), d(2024, 1, 1)],
         ),
-        ("INTERVAL", vec![Value::Integer(1), s("day")]),
+        ("INTERVAL", vec![Value::Number(1.into()), s("day")]),
     ];
     for (name, args) in cases {
         let (eager, lazy) = run_both(name, args);
@@ -229,7 +235,7 @@ fn reconciled_extended_date_functions_registered_in_eager() {
 /// now rejects them with a zero-arg guard, matching the lazy path.
 #[test]
 fn reconciled_today_extra_arg_both_error() {
-    let (eager, lazy) = run_both("TODAY", &[Value::Integer(1)]);
+    let (eager, lazy) = run_both("TODAY", &[Value::Number(1.into())]);
     assert!(
         lazy.unwrap().is_err(),
         "lazy TODAY(x) rejects the extra arg"

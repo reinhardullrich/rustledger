@@ -88,8 +88,7 @@ A `price:` value written for bean-price works as it is. bean-price's grammar is 
 In `price:` metadata, a leading `^` on the ticker inverts the quote on any source, as in bean-price. `price: "EUR:ratesapi/^EUR-GBP"` on `GBP` fetches the EUR-GBP rate (GBP per EUR) and writes its inverse, the GBP price in EUR.
 
 - **Scope.** The `^` inverts only in `price:` metadata, the one place bean-price's grammar applies. A `[price.mapping]` ticker, `--mapping SYMBOL:TICKER` and `--source` send the ticker exactly as written, so Yahoo index tickers such as `^GSPC`, `^DJI` and `^VIX` work there.
-- **Digits.** The inverse is computed exactly and rounded once, as bean-price's `ONE / price` is under Python's default decimal context. That means 28 significant digits, rounded half to even, and an exact quotient in its shortest form (`1 / 8` is `0.125`). Python writes `1E+2` for 100; rledger writes it out.
-  - `rust_decimal` holds at most 28 decimal places, so an inverse near 10^-k keeps k - 1 fewer significant digits. bean-price's `ecbrates` writes fewer still, about six, because it leaves Python's decimal precision set to its rate legs' after each fetch. rledger keeps 28 digits on every source.
+- **Digits.** The inverse is exact. A price of 8 gives `0.125` and a price of 3 gives `(1 / 3)`.
 - **Refusals.** The inverse of a price of B in Q is a price of Q in B, so rledger writes it only when both of these hold:
   - the currency of the quote the source returns is the commodity;
   - the base of what the source fetches for the ticker is the declared currency. The source reads the base with the same code it builds the request with:
@@ -103,7 +102,7 @@ In `price:` metadata, a leading `^` on the ticker inverts the quote on any sourc
 
   So `EUR:oanda/^EUR_CHF` on `CHF` writes the CHF price in EUR, and `USD:oanda/^EUR_CHF` is refused, where bean-price writes the EUR-per-CHF inverse labeled USD. A refusal applies with or without `-b`. When an attempt was an inversion, a failed fetch ends with one note naming the `^` as bean-price's inversion. Inverting an equity ticker is refused when its base, the exchange-qualified symbol such as alphavantage's `VOD.LON`, differs from the declared currency, even when that currency names the same stock as a commodity such as `VOD`.
   - A second `^` (`^^X`) is refused, as bean-price's grammar refuses it.
-  - A zero quote, or a quote at or above 2 * 10^28 whose inverse rounds to zero, fails that source, and the chain moves on to the next one. bean-price stops with a division-by-zero error instead.
+  - A zero price has no inverse. The chain tries the next source.
 - **Migrating index tickers.** A `price:` spec written for rledger before this change, such as `price: "USD:yahoo/^GSPC"`, used to send `^GSPC` to Yahoo. It now reads as bean-price does: the inverse of `GSPC`. Move such index tickers to `[price.mapping]` (`ticker = "^GSPC"`) or `--mapping SPX:^GSPC`, which keep the `^`.
 
 Each source reads its ticker the way the matching beanprice module does. rledger's own ticker forms still work.

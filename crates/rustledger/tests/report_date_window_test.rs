@@ -26,7 +26,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use serde_json::Value;
 
 /// Two-and-a-bit years: salary, spending on a card, shares bought at two
@@ -147,7 +147,7 @@ fn json(binary: &PathBuf, args: &[&str]) -> Value {
     serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("not JSON ({e}): {stdout}"))
 }
 
-fn dec(s: &str) -> Decimal {
+fn dec(s: &str) -> Number {
     s.replace(',', "")
         .parse()
         .unwrap_or_else(|_| panic!("number {s:?}"))
@@ -156,7 +156,7 @@ fn dec(s: &str) -> Decimal {
 /// A lot's per-unit cost and currency from a rendered cost annotation such as
 /// `{ 180.00 USD, 2023-02-01}` or `{180.00 USD, 2023-02-01}`; `None` for an
 /// empty one.
-fn parse_cost(cost: &str) -> Option<(Decimal, String)> {
+fn parse_cost(cost: &str) -> Option<(Number, String)> {
     let inner = cost.trim().strip_prefix('{')?.strip_suffix('}')?;
     let mut tokens = inner.split([' ', ',']).filter(|t| !t.is_empty());
     let number = dec(tokens.next()?);
@@ -166,7 +166,7 @@ fn parse_cost(cost: &str) -> Option<(Decimal, String)> {
 
 /// `account -> {"CUR" or "CUR {cost CUR}" -> units}`, from rows carrying
 /// `account`, an amount field, `currency` and `cost`.
-type Balances = BTreeMap<String, BTreeMap<String, Decimal>>;
+type Balances = BTreeMap<String, BTreeMap<String, Number>>;
 
 fn balances_from_rows(rows: &[Value], amount_field: &str) -> Balances {
     let mut out: Balances = BTreeMap::new();
@@ -184,8 +184,8 @@ fn balances_from_rows(rows: &[Value], amount_field: &str) -> Balances {
 }
 
 /// Per-currency total at cost of the accounts selected by `pick`.
-fn at_cost(balances: &Balances, pick: impl Fn(&str) -> bool) -> BTreeMap<String, Decimal> {
-    let mut out: BTreeMap<String, Decimal> = BTreeMap::new();
+fn at_cost(balances: &Balances, pick: impl Fn(&str) -> bool) -> BTreeMap<String, Number> {
+    let mut out: BTreeMap<String, Number> = BTreeMap::new();
     for (account, positions) in balances {
         if !pick(account) {
             continue;
@@ -194,9 +194,9 @@ fn at_cost(balances: &Balances, pick: impl Fn(&str) -> bool) -> BTreeMap<String,
             let (amount, currency) = match key.split_once(" {") {
                 Some((_, cost)) => {
                     let (n, c) = parse_cost(&format!("{{{cost}")).unwrap();
-                    (*units * n, c)
+                    (units.clone() * n, c)
                 }
-                None => (*units, key.clone()),
+                None => (units.clone(), key.clone()),
             };
             *out.entry(currency).or_default() += amount;
         }
@@ -445,7 +445,7 @@ fn windowed_income_covers_only_the_window() {
         &["report", path, "-f", "json", "income", "--year", "2023"],
     );
     let rows = v["accounts"].as_array().unwrap();
-    let got: BTreeMap<(String, String), Decimal> = rows
+    let got: BTreeMap<(String, String), Number> = rows
         .iter()
         .map(|r| {
             (
@@ -459,7 +459,7 @@ fn windowed_income_covers_only_the_window() {
         .collect();
     // bean-query: SELECT account, sum(position) FROM OPEN ON 2023-01-01
     //   CLOSE ON 2024-01-01 WHERE account ~ '^(Income|Expenses)' GROUP BY account
-    let want: BTreeMap<(String, String), Decimal> = [
+    let want: BTreeMap<(String, String), Number> = [
         ("Expenses:Food", "USD", "125.00"),
         ("Expenses:Travel", "EUR", "300.00"),
         ("Income:Gains", "USD", "-540.00"),
@@ -823,7 +823,7 @@ fn ag_rledger_takes_the_same_window() {
 ///
 /// Two three-way splits leave `-1E-27` and `-1E-26 USD` unallocated, and
 /// their per-account totals (`312.966…663`) need more digits than a
-/// `Decimal` holds. The earnings roll-up used to fold those totals in
+/// `Number` holds. The earnings roll-up used to fold those totals in
 /// `HashMap` order, so each run rounded differently: `-2E-26`, or `0` and
 /// no opening balance at all. The exact sum is `-1.1E-26`.
 #[test]
@@ -832,18 +832,21 @@ fn windowed_register_opening_balance_is_exact_and_stable() {
 2015-01-01 open Expenses:A
 2015-01-01 open Expenses:B
 2015-01-01 open Expenses:C
+2015-01-01 open Assets:Rounding
 
 2015-01-02 * \"Split three ways\"
   Income:Pay    -38.59 USD
   Expenses:A     12.863333333333333333333333333 USD
   Expenses:B     12.863333333333333333333333333 USD
   Expenses:C     12.863333333333333333333333333 USD
+  Assets:Rounding
 
 2015-01-03 * \"Split three ways\"
   Income:Pay   -900.31 USD
   Expenses:A    300.10333333333333333333333333 USD
   Expenses:B    300.10333333333333333333333333 USD
   Expenses:C    300.10333333333333333333333333 USD
+  Assets:Rounding
 ";
     let bin = common::rledger_binary();
     let f = write_fixture(SPLITS);
@@ -852,6 +855,10 @@ fn windowed_register_opening_balance_is_exact_and_stable() {
     let want = "\
 Transaction Register
 ================================================================================
+
+2015-12-31 S Opening balance
+  Assets:Rounding                                    0.000000000000000000000000011 USD | 0.000000000000000000000000011 USD
+  Equity:Opening-Balances                            -0.000000000000000000000000011 USD |
 
 2015-12-31 S Opening balance
   Equity:Earnings:Previous                           -0.000000000000000000000000011 USD | -0.000000000000000000000000011 USD
@@ -870,7 +877,7 @@ fn nonzero(balances: Balances) -> Balances {
     balances
         .into_iter()
         .map(|(account, positions)| {
-            let positions: BTreeMap<String, Decimal> = positions
+            let positions: BTreeMap<String, Number> = positions
                 .into_iter()
                 .filter(|(_, u)| !u.is_zero())
                 .collect();
@@ -1210,11 +1217,7 @@ fn test_windowed_reports_run_on_the_ledgers_that_failed() {
     }
 }
 
-/// A lot bought at a total cost opens the window weighing
-/// `99.99999999999999999999999999 USD`, its cost amount as beancount's
-/// `clamp_opt` weighs it, and every windowed report runs over it. (Beside a
-/// second such weight, `register`'s running total can need more digits than
-/// a `Decimal` holds, and `register` refuses that sum: #3237.)
+/// The three units retain their full 100 USD basis at the start of the window.
 #[test]
 fn test_windowed_reports_run_over_a_total_cost_lot() {
     const TOTAL_COST: &str = r#"
@@ -1253,7 +1256,7 @@ fn test_windowed_reports_run_over_a_total_cost_lot() {
         .filter(|p| p["account"] == "Equity:Opening-Balances")
         .map(|p| p["amount"].as_str().unwrap())
         .collect();
-    assert_eq!(contra, ["-99.99999999999999999999999999", "100"], "{v}");
+    assert_eq!(contra, ["-100", "100"], "{v}");
 }
 
 /// #3260: a sale flagged `!` on the day of the `*` buy of its lot. The

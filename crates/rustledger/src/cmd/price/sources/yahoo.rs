@@ -98,7 +98,7 @@ impl YahooFinanceSource {
     fn parse_latest(
         json: &serde_json::Value,
         ticker: &str,
-    ) -> Result<(rust_decimal::Decimal, Option<String>, NaiveDate)> {
+    ) -> Result<(rustledger_core::Number, Option<String>, NaiveDate)> {
         let result = Self::chart_result(json, ticker)?;
         let meta = result.get("meta");
         let currency = meta

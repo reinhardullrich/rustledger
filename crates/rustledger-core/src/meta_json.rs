@@ -19,8 +19,7 @@ use crate::MetaValue;
 
 /// Canonical JSON form of a metadata value.
 ///
-/// Numeric values are stringified (lossless for `Decimal`, and uniform with
-/// `Int`). Typed references (`Account`/`Currency`/`Tag`/`Link`) lower to their
+/// Numeric values use a single-field object containing their exact text. Typed references (`Account`/`Currency`/`Tag`/`Link`) lower to their
 /// string form — matching bean-query, which has no first-class type for them on
 /// the SQL/JSON surface.
 #[must_use]
@@ -32,8 +31,7 @@ pub fn meta_value_to_json(value: &MetaValue) -> serde_json::Value {
         MetaValue::Tag(t) => serde_json::Value::String(t.to_string()),
         MetaValue::Link(l) => serde_json::Value::String(l.to_string()),
         MetaValue::Date(d) => serde_json::Value::String(d.to_string()),
-        MetaValue::Number(n) => serde_json::Value::String(n.to_string()),
-        MetaValue::Int(i) => serde_json::Value::String(i.to_string()),
+        MetaValue::Number(n) => serde_json::json!({"number": n.to_string()}),
         MetaValue::Bool(b) => serde_json::Value::Bool(*b),
         MetaValue::Amount(a) => serde_json::json!({
             "number": a.number.to_string(),
@@ -43,7 +41,7 @@ pub fn meta_value_to_json(value: &MetaValue) -> serde_json::Value {
     }
 }
 
-/// The wire type tag for a metadata value (`"string"`, `"int"`, `"amount"`, …).
+/// The wire type tag for a metadata value (`"string"`, `"number"`, `"amount"`, …).
 ///
 /// Single source for the `type`/`value_type` discriminator emitted by the FFI
 /// and WASM "typed value" forms. `serde_json`-free, so the WASM binding (which
@@ -58,7 +56,6 @@ pub const fn meta_value_type_tag(value: &MetaValue) -> &'static str {
         MetaValue::Link(_) => "link",
         MetaValue::Date(_) => "date",
         MetaValue::Number(_) => "number",
-        MetaValue::Int(_) => "int",
         MetaValue::Bool(_) => "bool",
         MetaValue::Amount(_) => "amount",
         MetaValue::None => "null",
@@ -68,31 +65,30 @@ pub const fn meta_value_type_tag(value: &MetaValue) -> &'static str {
 /// Parse a metadata value from its canonical JSON form (the inverse of
 /// [`meta_value_to_json`] for the round-trippable cases).
 ///
-/// A JSON integer becomes `Int`; an `{number, currency}` object becomes
+/// JSON numbers and `{"number":"(1 / 3)"}` become exact ledger numbers. An `{number, currency}` object becomes
 /// `Amount`. Unparsable numbers and unrecognized shapes (arrays, foreign
 /// objects) become `None` rather than coercing to zero or panicking — metadata
 /// is informational, so "I saw something but couldn't interpret it" is the
 /// honest result.
 #[must_use]
 pub fn json_to_meta_value(value: &serde_json::Value) -> MetaValue {
-    use rust_decimal::Decimal;
+    use rustledger_core::Number;
     match value {
         serde_json::Value::String(s) => MetaValue::String(s.clone()),
         serde_json::Value::Bool(b) => MetaValue::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                MetaValue::Int(i)
-            } else {
-                // Parse the number's exact textual form rather than round-tripping
-                // through f64 — that preserves `u64` values above `i64::MAX` and
-                // high-precision decimals (within `Decimal`'s range).
-                Decimal::from_str_exact(&n.to_string()).map_or(MetaValue::None, MetaValue::Number)
-            }
-        }
+        serde_json::Value::Number(n) => n
+            .to_string()
+            .parse::<Number>()
+            .map_or(MetaValue::None, MetaValue::Number),
         serde_json::Value::Object(obj) => {
+            if obj.len() == 1
+                && let Some(s) = obj.get("number").and_then(serde_json::Value::as_str)
+            {
+                return s.parse().map_or(MetaValue::None, MetaValue::Number);
+            }
             if let (Some(number), Some(currency)) = (obj.get("number"), obj.get("currency"))
                 && let (Some(n), Some(c)) = (number.as_str(), currency.as_str())
-                && let Ok(number) = Decimal::from_str_exact(n)
+                && let Ok(number) = Number::from_str_exact(n)
             {
                 return MetaValue::Amount(crate::Amount {
                     number,
@@ -108,7 +104,21 @@ pub fn json_to_meta_value(value: &serde_json::Value) -> MetaValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
+
+    #[test]
+    fn exact_json_numeric_literals() {
+        for text in [
+            "1.23456789012345678901234567890123456789",
+            "1.234567890123456789e-50",
+        ] {
+            let raw = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                json_to_meta_value(&raw),
+                MetaValue::Number(text.parse().unwrap())
+            );
+        }
+    }
 
     /// Every variant maps to a non-degenerate tag + JSON, and the
     /// round-trippable ones survive `to_json -> json_to`. This is the fitness
@@ -124,7 +134,6 @@ mod tests {
             MetaValue::Link("inv-1".into()),
             MetaValue::Date(crate::naive_date(2024, 6, 15).unwrap()),
             MetaValue::Number(dec!(123.456)),
-            MetaValue::Int(42),
             MetaValue::Bool(true),
             MetaValue::Amount(crate::Amount::new(dec!(99.99), "EUR")),
             MetaValue::None,
@@ -169,15 +178,19 @@ mod tests {
             )))),
             MetaValue::Amount(crate::Amount::new(dec!(1.50), "USD"))
         );
-        // Numbers are stringified on the wire, so they round-trip back as a
-        // String (the wire form is intentionally lossy on numeric type — the
-        // typed `meta_value_type_tag` carries the original type).
+        for text in ["7", "(100 / 3)", "0.000000000000000000000000000001"] {
+            let number = MetaValue::Number(text.parse().unwrap());
+            let literal = MetaValue::String(text.into());
+            let encoded = meta_value_to_json(&number);
+            assert_eq!(encoded, serde_json::json!({"number": text}));
+            assert_eq!(json_to_meta_value(&encoded), number);
+            assert_eq!(json_to_meta_value(&meta_value_to_json(&literal)), literal);
+        }
+        // A whole JSON number uses the same representation as a decimal.
         assert_eq!(
-            json_to_meta_value(&meta_value_to_json(&MetaValue::Int(7))),
-            MetaValue::String("7".into())
+            json_to_meta_value(&serde_json::json!(7)),
+            MetaValue::Number((7).into())
         );
-        // A real JSON integer (e.g. from a plugin) parses as Int.
-        assert_eq!(json_to_meta_value(&serde_json::json!(7)), MetaValue::Int(7));
         // A u64 above i64::MAX is preserved exactly (not lost via an f64 hop).
         assert_eq!(
             json_to_meta_value(&serde_json::json!(18_446_744_073_709_551_615_u64)),

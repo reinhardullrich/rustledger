@@ -42,7 +42,7 @@ use rustledger_loader::{LoadOptions, Loader, process};
 fn realized_gains(ledger: &std::path::Path) -> String {
     let raw = Loader::new().load(ledger).expect("fixture loads");
     let processed = process(raw, &LoadOptions::default()).expect("fixture books");
-    let mut total = rustledger_core::Decimal::ZERO;
+    let mut total = rustledger_core::Number::ZERO;
     let mut seen = false;
     for d in &processed.directives {
         if let Directive::Transaction(txn) = &d.value {

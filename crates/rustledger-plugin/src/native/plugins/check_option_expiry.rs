@@ -34,7 +34,7 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 
 use crate::types::{DirectiveData, PluginError, PluginInput, PluginOp, PluginOutput};
 
@@ -152,12 +152,10 @@ fn parse_config(config: Option<&str>) -> Result<Option<String>, String> {
 /// Net position of one contract in one account.
 struct Position {
     expiry: String,
-    net: Decimal,
+    net: Number,
     /// Index of the directive that opened the current position: the last one
     /// that moved it away from flat or across zero.
     opened_at: usize,
-    /// The net left `Decimal`'s range; the position is no longer checked.
-    overflowed: bool,
 }
 
 /// Plugin that reports option contracts left open past expiry.
@@ -219,8 +217,7 @@ impl NativePlugin for CheckOptionExpiryPlugin {
             // Net this entry's legs per (account, contract) first, so posting
             // order inside one entry doesn't matter and legs that cancel are a
             // no-op.
-            // `None` once the entry's legs on a contract overflow.
-            let mut deltas: BTreeMap<(&str, &str), (Option<Decimal>, String)> = BTreeMap::new();
+            let mut deltas: BTreeMap<(&str, &str), (Number, String)> = BTreeMap::new();
             for posting in &txn.postings {
                 let Some(units) = &posting.units else {
                     continue;
@@ -228,39 +225,27 @@ impl NativePlugin for CheckOptionExpiryPlugin {
                 let Some(occ) = parse_occ(&units.currency) else {
                     continue;
                 };
-                let Ok(number) = Decimal::from_str(&units.number) else {
+                let Ok(number) = Number::from_str(&units.number) else {
                     continue;
                 };
                 let delta = &mut deltas
                     .entry((posting.account.as_str(), units.currency.as_str()))
-                    .or_insert((Some(Decimal::ZERO), occ.expiry))
+                    .or_insert((Number::ZERO, occ.expiry))
                     .0;
-                *delta = delta.and_then(|d| d.checked_add(number));
+                *delta += number;
             }
             for ((account, symbol), (delta, expiry)) in deltas {
                 let pos = positions
                     .entry((account.to_string(), symbol.to_string()))
                     .or_insert(Position {
                         expiry,
-                        net: Decimal::ZERO,
+                        net: Number::ZERO,
                         opened_at: i,
-                        overflowed: false,
                     });
-                // Silent on purpose, unlike check_option_assignment's "not
-                // checked" error: this net is the account's inventory of the
-                // contract, and booking rejects an inventory past
-                // `Decimal`'s range before plugins run, so through the loader
-                // the check has already failed (see
-                // `check_option_expiry_overflow_is_rejected_by_booking`).
-                // Only unbooked input reaches this branch.
-                let Some(new_net) = delta.and_then(|d| pos.net.checked_add(d)) else {
-                    pos.overflowed = true;
-                    continue;
-                };
+                let new_net = &pos.net + delta;
                 // Opening from flat or crossing zero starts a new position;
                 // going flat or growing one does not.
-                if !new_net.is_zero() && new_net.cmp(&Decimal::ZERO) != pos.net.cmp(&Decimal::ZERO)
-                {
+                if !new_net.is_zero() && new_net.cmp(&Number::ZERO) != pos.net.cmp(&Number::ZERO) {
                     pos.opened_at = i;
                 }
                 pos.net = new_net;
@@ -275,7 +260,7 @@ impl NativePlugin for CheckOptionExpiryPlugin {
 
         if let Some(today) = today {
             for ((account, symbol), pos) in &positions {
-                if pos.overflowed || pos.net.is_zero() || pos.expiry.as_str() >= today {
+                if pos.net.is_zero() || pos.expiry.as_str() >= today {
                     continue;
                 }
                 let mut error = PluginError::error(format!(

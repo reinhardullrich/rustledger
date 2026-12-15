@@ -21,7 +21,7 @@ use std::collections::HashSet;
 
 use rustc_hash::FxHashMap as HashMap;
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Directive, Transaction};
 use rustledger_plugin_types::{DirectiveData, DirectiveWrapper, PluginError};
 
@@ -365,7 +365,7 @@ pub struct ImportDuplicate {
 /// # Example
 ///
 /// ```
-/// use rust_decimal::Decimal;
+/// use rustledger_core::Number;
 /// use rustledger_core::{Amount, Posting, Transaction};
 /// use rustledger_ops::dedup::{DuplicateReason, FuzzyDedupConfig, find_import_duplicates};
 ///
@@ -373,7 +373,7 @@ pub struct ImportDuplicate {
 ///     Transaction::new("2024-01-15".parse().unwrap(), "Coffee")
 ///         .with_synthesized_posting(Posting::new(
 ///             "Assets:Bank",
-///             Amount::new(Decimal::new(-450, 2), "EUR"),
+///             Amount::new(Number::new(-450, 2), "EUR"),
 ///         ))
 ///         .with_synthesized_posting(Posting::auto("Expenses:Food"))
 /// };
@@ -602,7 +602,7 @@ pub fn find_import_duplicates(
                 .iter()
                 .flat_map(|a| {
                     money
-                        .get(&(a.account, a.currency, a.number))
+                        .get(&(a.account, a.currency, a.number.clone()))
                         .map_or(&[][..], Vec::as_slice)
                 })
                 .copied()
@@ -629,9 +629,9 @@ pub fn find_import_duplicates(
                     })
                     .filter_map(|(a, b)| {
                         crate::matching::date_amount_match(
-                            a.number,
+                            a.number.clone(),
                             &new_dates,
-                            b.number,
+                            b.number.clone(),
                             &ex_dates[ex],
                             tolerance,
                         )
@@ -730,12 +730,12 @@ struct Index<'a> {
 impl<'a> Index<'a> {
     /// Existing transactions by account, commodity and amount on any date,
     /// so the near-date pass looks only at a row's own money.
-    fn money_buckets(&self) -> HashMap<(&'a str, &'a str, Decimal), Vec<usize>> {
-        let mut by_money: HashMap<(&'a str, &'a str, Decimal), Vec<usize>> = HashMap::default();
+    fn money_buckets(&self) -> HashMap<(&'a str, &'a str, Number), Vec<usize>> {
+        let mut by_money: HashMap<(&'a str, &'a str, Number), Vec<usize>> = HashMap::default();
         for (i, key) in self.keys.iter().enumerate() {
             for a in key.iter().flat_map(|k| &k.amounts) {
                 by_money
-                    .entry((a.account, a.currency, a.number))
+                    .entry((a.account, a.currency, a.number.clone()))
                     .or_default()
                     .push(i);
             }
@@ -832,7 +832,7 @@ struct AmountKey<'a> {
     account: &'a str,
     currency: &'a str,
     /// Normalized, so `-2.5` and `-2.50` share a bucket.
-    number: Decimal,
+    number: Number,
 }
 
 /// A transaction's dedup comparison key, computed once per transaction.
@@ -889,22 +889,14 @@ impl<'a> TxnKey<'a> {
                 // row), so the account's net movement per commodity is a key
                 // too.
                 if amounts.len() > 1 {
-                    // `None` marks a commodity whose net overflows `Decimal`
-                    // (only a crafted ledger gets there): it has no net key
-                    // rather than panicking the import.
-                    let mut nets: Vec<(&'a str, Option<AmountKey<'a>>)> = Vec::new();
+                    let mut nets: Vec<AmountKey<'a>> = Vec::new();
                     for a in &amounts {
-                        match nets.iter_mut().find(|(c, _)| *c == a.currency) {
-                            Some((_, net)) => {
-                                *net = net.take().and_then(|mut n| {
-                                    n.number = n.number.checked_add(a.number)?;
-                                    Some(n)
-                                });
-                            }
-                            None => nets.push((a.currency, Some(a.clone()))),
+                        match nets.iter_mut().find(|n| n.currency == a.currency) {
+                            Some(net) => net.number += &a.number,
+                            None => nets.push(a.clone()),
                         }
                     }
-                    for mut n in nets.into_iter().filter_map(|(_, n)| n) {
+                    for mut n in nets {
                         n.number = n.number.normalize();
                         amounts.push(n);
                     }
@@ -1039,7 +1031,7 @@ mod tests {
         }
         txn = txn.with_synthesized_posting(rustledger_core::Posting::new(
             "Assets:Bank",
-            rustledger_core::Amount::new(Decimal::from_str(amount).unwrap(), "USD"),
+            rustledger_core::Amount::new(Number::from_str(amount).unwrap(), "USD"),
         ));
         Directive::Transaction(txn)
     }
@@ -1560,7 +1552,7 @@ mod tests {
         let mut t = Transaction::new(date.parse().unwrap(), narration)
             .with_synthesized_posting(rustledger_core::Posting::new(
                 account,
-                rustledger_core::Amount::new(Decimal::from_str(amount).unwrap(), currency),
+                rustledger_core::Amount::new(Number::from_str(amount).unwrap(), currency),
             ))
             .with_synthesized_posting(rustledger_core::Posting::auto("Expenses:Food"));
         for l in links {
@@ -1802,7 +1794,7 @@ mod tests {
         let mut eur = usd.clone();
         if let Directive::Transaction(t) = &mut eur {
             t.postings[0].units = Some(rustledger_core::IncompleteAmount::from(
-                rustledger_core::Amount::new(Decimal::new(-5000, 2), "EUR"),
+                rustledger_core::Amount::new(Number::new(-5000, 2), "EUR"),
             ));
         }
         let config = FuzzyDedupConfig::default();
@@ -1846,7 +1838,7 @@ mod tests {
             1,
             rustledger_core::Spanned::synthesized(rustledger_core::Posting::new(
                 BANK,
-                rustledger_core::Amount::new(Decimal::new(-400, 2), "EUR"),
+                rustledger_core::Amount::new(Number::new(-400, 2), "EUR"),
             )),
         );
         let new = txn("2024-01-15", "Shop", BANK, "-10.00", "EUR", &[]);
@@ -1869,7 +1861,7 @@ mod tests {
         existing.postings[1] =
             rustledger_core::Spanned::synthesized(rustledger_core::Posting::new(
                 BANK,
-                rustledger_core::Amount::new(Decimal::new(-10000, 2), "EUR"),
+                rustledger_core::Amount::new(Number::new(-10000, 2), "EUR"),
             ));
         let new = txn(
             "2024-01-15",
@@ -1952,13 +1944,13 @@ mod tests {
 
     #[test]
     fn a_split_leg_whose_net_overflows_does_not_panic() {
-        let max = Decimal::MAX.to_string();
+        let max = Number::MAX.to_string();
         let mut existing = txn("2024-01-15", "Shop", BANK, &max, "EUR", &[]);
         existing.postings.insert(
             1,
             rustledger_core::Spanned::synthesized(rustledger_core::Posting::new(
                 BANK,
-                rustledger_core::Amount::new(Decimal::MAX, "EUR"),
+                rustledger_core::Amount::new(Number::MAX, "EUR"),
             )),
         );
         let new = txn("2024-01-15", "Shop", BANK, "-10.00", "EUR", &[]);
@@ -2203,7 +2195,7 @@ mod tests {
             Transaction::new(date.parse().unwrap(), text)
                 .with_synthesized_posting(rustledger_core::Posting::new(
                     "Assets:Bank",
-                    rustledger_core::Amount::new(Decimal::new(cents, 2), "USD"),
+                    rustledger_core::Amount::new(Number::new(cents, 2), "USD"),
                 ))
                 .with_synthesized_posting(rustledger_core::Posting::auto("Expenses:Food"))
         };

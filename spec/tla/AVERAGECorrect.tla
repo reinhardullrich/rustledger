@@ -9,11 +9,10 @@
  *
  * The previous version of this spec computed the average with INTEGER
  * division (`\div`), which made the pool value model-inexact — the Rust
- * implementation divides exactly (in 28-digit Decimal), so the behavior
+ * implementation uses exact fractions, so the behavior
  * replay could only check the units abstraction. This version tracks the
  * pool value as an exact rational `valueNum / valueDen` (kept normalized by
- * GCD), so the replay checks value conformance too (within the
- * implementation's documented Decimal-rounding tolerance).
+ * GCD), so the replay can check value conformance exactly.
  *
  * Exactness buys an invariant the integer model could not state:
  * ZeroUnitsZeroValue — a full liquidation empties the pool EXACTLY.

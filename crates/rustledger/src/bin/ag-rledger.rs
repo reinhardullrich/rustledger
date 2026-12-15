@@ -934,7 +934,7 @@ fn lint_command() -> Command {
         .usage(with_globals(
             "ag-rledger lint <transfers|linked-transit|cross-group|closed-nonempty|control-chars> <file>... [--format <format>] [-f <format>]  |  \
              transfers: [--min-confidence <n>] [--date-window <days>] \
-             [--amount-tolerance <amount>] [--apply]  |  \
+             [--apply]  |  \
              cross-group: --group <name=prefix[,prefix...]>... [--fail-on-findings]  |  \
              linked-transit: --link-prefix <prefix> --account <account>... \
              [--fail-on <mismatch,missing,ambiguous,matched>]",
@@ -2135,8 +2135,6 @@ fn build_lint_args(req: &Req<'_>) -> Result<rustledger::cmd::lint::Args, Command
             files,
             min_confidence: parse_flag(req, "min-confidence", None, 0.8)?,
             date_window: parse_flag(req, "date-window", None, 3)?,
-            amount_tolerance: string_flag(req, "amount-tolerance", None)
-                .unwrap_or_else(|| "0".to_string()),
             apply: bool_flag(req, "apply", None),
             format: match format {
                 "text" => transfers::OutputFormat::Text,

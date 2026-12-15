@@ -29,8 +29,8 @@ pub use yahoo::YahooFinanceSource;
 
 use super::{PriceRequest, PriceResponse};
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use std::time::Duration;
 
 /// A `(ticker, quote-currency)` pair — the date-free fetch target.
@@ -53,7 +53,7 @@ pub struct PricePoint {
     /// The quote's OWN civil date (exchange-local where applicable).
     pub date: NaiveDate,
     /// The settled price for that date.
-    pub price: Decimal,
+    pub price: Number,
     /// Quote currency when the feed reports one; the request's currency
     /// is used otherwise.
     pub currency: Option<String>,
@@ -396,7 +396,7 @@ pub trait PriceSource: Send + Sync {
         // ecb identity branch normalized (deep review of #1803).
         if pair.ticker.eq_ignore_ascii_case(&pair.currency) {
             return Ok(PriceResponse {
-                price: Decimal::ONE,
+                price: Number::ONE,
                 currency: pair.currency.to_uppercase(),
                 date: identity_label_date(self.name(), request)?,
                 source: self.name().to_string(),
@@ -932,8 +932,8 @@ mod dispatch_tests {
     };
     use crate::cmd::price::{PriceRequest, PriceResponse};
     use anyhow::Result;
-    use rust_decimal::Decimal;
     use rustledger_core::NaiveDate;
+    use rustledger_core::Number;
 
     fn request(date: Option<NaiveDate>) -> PriceRequest {
         PriceRequest {
@@ -956,7 +956,7 @@ mod dispatch_tests {
         }
         fn fetch_latest(&self, pair: &PricePair) -> Result<PriceResponse> {
             Ok(PriceResponse {
-                price: Decimal::new(4200, 2),
+                price: Number::new(4200, 2),
                 currency: pair.currency.clone(),
                 date: rustledger_core::naive_date(FEED_DAY.0, FEED_DAY.1, FEED_DAY.2).unwrap(),
                 source: self.name().to_string(),
@@ -985,19 +985,19 @@ mod dispatch_tests {
             Ok(vec![
                 PricePoint {
                     date: d(2026, 7, 6),
-                    price: Decimal::new(300, 2),
+                    price: Number::new(300, 2),
                     currency: Some("USD".to_string()),
                 },
                 // Deliberately after the tested request date: selection
                 // must skip it (unsorted input, no early break).
                 PricePoint {
                     date: d(2026, 7, 13),
-                    price: Decimal::new(999, 2),
+                    price: Number::new(999, 2),
                     currency: Some("USD".to_string()),
                 },
                 PricePoint {
                     date: d(2026, 7, 10),
-                    price: Decimal::new(500, 2),
+                    price: Number::new(500, 2),
                     currency: Some("USD".to_string()),
                 },
             ])
@@ -1133,7 +1133,7 @@ mod dispatch_tests {
         let mut req = PriceRequest::new("USD", "USD");
         req.date = Some(past);
         let response = src.fetch_price(&req).expect("identity");
-        assert_eq!(response.price, Decimal::ONE);
+        assert_eq!(response.price, Number::ONE);
         assert_eq!(response.date, past);
 
         let today = jiff::ZonedDateTime::now().date();
@@ -1195,7 +1195,7 @@ mod dispatch_tests {
             }
             fn fetch_latest(&self, pair: &PricePair) -> Result<PriceResponse> {
                 Ok(PriceResponse {
-                    price: Decimal::new(100, 2),
+                    price: Number::new(100, 2),
                     currency: pair.currency.clone(),
                     date: jiff::ZonedDateTime::now()
                         .date()
@@ -1244,7 +1244,7 @@ mod dispatch_tests {
                 *self.0.lock().unwrap() = Some(w);
                 Ok(vec![PricePoint {
                     date: w.end,
-                    price: Decimal::ONE,
+                    price: Number::ONE,
                     currency: None,
                 }])
             }
@@ -1265,7 +1265,7 @@ mod dispatch_tests {
         let d = |day| rustledger_core::naive_date(2026, 7, day).unwrap();
         let point = |day, cents| PricePoint {
             date: d(day),
-            price: Decimal::new(cents, 2),
+            price: Number::new(cents, 2),
             currency: None,
         };
         let picked =
@@ -1293,7 +1293,7 @@ mod dispatch_tests {
             }
             fn fetch_latest(&self, pair: &PricePair) -> Result<PriceResponse> {
                 Ok(PriceResponse {
-                    price: Decimal::new(700, 2),
+                    price: Number::new(700, 2),
                     currency: pair.currency.clone(),
                     date: jiff::ZonedDateTime::now().date(),
                     source: self.name().to_string(),

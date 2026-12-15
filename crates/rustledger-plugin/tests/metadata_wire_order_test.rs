@@ -12,7 +12,7 @@
 //! was never run-to-run flakiness; it was silently reproducible, which reads
 //! as a real difference rather than an artifact.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, MetaValue, NaiveDate, Open, Posting, Transaction};
 use rustledger_plugin::convert::directive_to_wrapper;
 use rustledger_plugin::types::{DirectiveData, DirectiveWrapper};

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::cmd::price::PriceResponse;
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -168,7 +168,7 @@ impl PriceSource for EastMoneyFundSource {
             .and_then(serde_json::Value::as_str)
             .with_context(|| "Missing NAV in response")?;
 
-        let price = Decimal::from_str(price_str)
+        let price = Number::from_str(price_str)
             .with_context(|| format!("Failed to parse NAV: {price_str}"))?;
 
         // Get the date from gztime (估算时间) or jzrq (净值日期) — the

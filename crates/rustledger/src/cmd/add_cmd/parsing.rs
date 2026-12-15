@@ -1,7 +1,7 @@
 //! Date, amount, and balance parsing for the add command.
 
 use anyhow::{Context, Result, bail};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, NaiveDate};
 use std::str::FromStr;
 
@@ -66,7 +66,7 @@ pub fn parse_amount(input: &str) -> Result<Amount> {
     // First try splitting by whitespace (most common case)
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     if parts.len() == 2 {
-        let number = Decimal::from_str(parts[0])
+        let number = Number::from_str(parts[0])
             .with_context(|| format!("Invalid number in amount: {}", parts[0]))?;
         return Ok(Amount::new(number, parts[1]));
     }
@@ -93,7 +93,7 @@ pub fn parse_amount(input: &str) -> Result<Amount> {
     let number_part = trimmed[..split_pos].trim();
     let currency_part = trimmed[split_pos..].trim();
 
-    let number = Decimal::from_str(number_part)
+    let number = Number::from_str(number_part)
         .with_context(|| format!("Invalid number in amount: {number_part}"))?;
 
     if currency_part.is_empty() {
@@ -124,6 +124,6 @@ pub fn calculate_balance(amounts: &[Amount]) -> Result<Amount> {
         }
     }
 
-    let sum: Decimal = amounts.iter().map(|a| a.number).sum();
+    let sum: Number = amounts.iter().map(|a| a.number.clone()).sum();
     Ok(Amount::new(-sum, currency.as_str()))
 }

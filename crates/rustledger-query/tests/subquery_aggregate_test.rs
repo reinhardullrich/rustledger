@@ -2,7 +2,7 @@
 //! must aggregate to a single value, not evaluate per inner row — and
 //! `COUNT(col)` in that path must exclude NULLs.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 
@@ -47,12 +47,12 @@ fn aggregate_over_subquery_collapses_to_one_row() {
     // 4 postings; 2 have a payee.
     assert_eq!(
         one("SELECT count(*) FROM (SELECT account)"),
-        Value::Integer(4),
+        Value::Number(4.into()),
         "COUNT(*) over a subquery aggregates to one row"
     );
     assert_eq!(
         one("SELECT count(payee) FROM (SELECT payee)"),
-        Value::Integer(2),
+        Value::Number(2.into()),
         "COUNT(payee) over a subquery excludes NULLs"
     );
     // SUM was affected by the same per-row dispatch bug — exercise it too.

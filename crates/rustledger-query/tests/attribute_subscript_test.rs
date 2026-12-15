@@ -12,7 +12,7 @@
 //! and the `#postings`/`FROM postings` table projection lacked the
 //! `entry` column entirely.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, MetaValue, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 
@@ -185,7 +185,7 @@ fn test_attribute_known_and_dynamic_attributes_still_work() {
         [
             Value::String("coffee".into()),
             Value::String("Shop".into()),
-            Value::Integer(2026),
+            Value::Number(2026.into()),
             Value::String("hello".into()),
             Value::Null,
             Value::Number(dec!(-1)),
@@ -197,7 +197,7 @@ fn test_attribute_known_and_dynamic_attributes_still_work() {
          close.account FROM #accounts",
     );
     assert_eq!(rows[0][0], Value::String("Assets:Cash".into()));
-    assert_eq!(rows[0][1], Value::Integer(7));
+    assert_eq!(rows[0][1], Value::Number(7.into()));
     // A subquery's column has the type of the target it names.
     let rows = run("SELECT e.narration FROM (SELECT entry AS e) LIMIT 1");
     assert_eq!(rows[0][0], Value::String("coffee".into()));
@@ -227,7 +227,7 @@ fn decimal_literals_unaffected() {
 #[test]
 fn attribute_in_where_and_group_by() {
     let rows = run("SELECT count(*) WHERE entry.payee = 'Shop'");
-    assert_eq!(rows[0][0], Value::Integer(2));
+    assert_eq!(rows[0][0], Value::Number(2.into()));
     let rows = run("SELECT entry.narration, count(*) GROUP BY entry.narration");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0], Value::String("coffee".into()));

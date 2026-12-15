@@ -4,7 +4,7 @@
 //! this pair specifically: a consumer surfacing a per-posting weight must call
 //! `rustledger_booking::posting_weight` rather than re-derive it. The `weight`
 //! COLUMN does; the `WEIGHT()` FUNCTION cannot, because it receives a
-//! `Position` whose cost is already resolved to a per-unit `Decimal` — the
+//! `Position` whose cost is already resolved to a per-unit `Number` — the
 //! preserved total that makes the canonical exact is gone by then.
 //!
 //! So the two cannot be made byte-identical without a wider change. What they
@@ -13,17 +13,21 @@
 
 use rustledger_query::{Executor, parse};
 
-/// The `number:` field out of a `Value`'s debug rendering, as a `Decimal`.
-fn number_of(rendered: &str) -> rust_decimal::Decimal {
-    let after = rendered.split("number: ").nth(1).expect("a number field");
-    let text: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
-        .collect();
-    text.parse().expect("a parsable decimal")
+fn amount_number(value: &rustledger_query::Value) -> rustledger_core::Number {
+    match value {
+        rustledger_query::Value::Amount(a) => a.number.clone(),
+        rustledger_query::Value::Position(p) => p.units.number.clone(),
+        rustledger_query::Value::Inventory(inv) => {
+            let mut lots = inv.positions();
+            let n = lots.next().expect("one lot").units.number.clone();
+            assert!(lots.next().is_none());
+            n
+        }
+        _ => panic!("expected an amount or a single lot"),
+    }
 }
 
-fn numbers(source: &str, query: &str) -> Vec<(String, String)> {
+fn numbers(source: &str, query: &str) -> Vec<(rustledger_core::Number, rustledger_core::Number)> {
     let parsed = rustledger_parser::parse(source);
     let directives: Vec<rustledger_core::Directive> =
         parsed.directives.iter().map(|d| (**d).clone()).collect();
@@ -34,7 +38,7 @@ fn numbers(source: &str, query: &str) -> Vec<(String, String)> {
     table
         .rows
         .iter()
-        .map(|r| (format!("{:?}", r[0]), format!("{:?}", r[1])))
+        .map(|r| (amount_number(&r[0]), amount_number(&r[1])))
         .collect()
 }
 
@@ -59,18 +63,17 @@ fn a_total_cost_does_not_produce_invented_precision() {
     // compared `function.len() < column.len() + 4`, which is a proxy: a Debug
     // formatting tweak could move it without any scale changing, and it never
     // states the invariant it is standing in for.
-    let (col_scale, fn_scale) = (number_of(column).scale(), number_of(function).scale());
+    let (col_scale, fn_scale) = (column.scale(), function.scale());
     assert!(
         fn_scale <= col_scale,
         "WEIGHT() invented precision: column scale {col_scale}, function scale \
          {fn_scale} (column={column} function={function})",
     );
-    // And they must still describe the same amount. Compared as `Decimal`,
+    // And they must still describe the same amount. Compared as `Number`,
     // whose equality is numeric — `100 == 100.00` — so this asserts the VALUE
     // while the scale assertion above covers the precision.
     assert_eq!(
-        number_of(function),
-        number_of(column),
+        function, column,
         "WEIGHT() and the weight column must agree numerically",
     );
 }
@@ -92,7 +95,8 @@ fn an_ordinary_per_unit_cost_keeps_its_trailing_zeros() {
     );
     assert_eq!(rows.len(), 1, "one HOOL posting");
     assert_eq!(
-        rows[0].1, rows[0].0,
+        rows[0].1.to_string(),
+        rows[0].0.to_string(),
         "on a plain per-unit cost the function and the column must match exactly",
     );
 }
@@ -126,13 +130,13 @@ fn the_inventory_path_agrees_with_the_position_path() {
     );
     let aggregated = numbers(
         src,
-        "SELECT account, WEIGHT(SUM(position)) WHERE currency = 'HOOL' GROUP BY account",
+        "SELECT SUM(position), WEIGHT(SUM(position)) WHERE currency = 'HOOL' GROUP BY account",
     );
     assert_eq!(per_position.len(), 1, "one HOOL posting");
     assert_eq!(aggregated.len(), 1, "one group");
 
-    let pos_scale = number_of(&per_position[0].1).scale();
-    let inv_scale = number_of(&aggregated[0].1).scale();
+    let pos_scale = per_position[0].1.scale();
+    let inv_scale = aggregated[0].1.scale();
     assert!(
         inv_scale <= pos_scale,
         "WEIGHT() over an inventory invented precision the position path does \
@@ -142,9 +146,8 @@ fn the_inventory_path_agrees_with_the_position_path() {
         per_position[0].1,
     );
     assert_eq!(
-        number_of(&aggregated[0].1),
-        number_of(&per_position[0].1),
-        "the two WEIGHT() paths must agree numerically (Decimal equality \
+        aggregated[0].1, per_position[0].1,
+        "the two WEIGHT() paths must agree numerically (Number equality \
          is numeric, so 100 == 100.00 — only the scale differs)",
     );
 }

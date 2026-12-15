@@ -6,7 +6,8 @@ Core types for the rustledger Beancount implementation.
 
 | Type | Description |
 |------|-------------|
-| `Amount` | Decimal number with currency (e.g., `100.00 USD`) |
+| `Number` | Exact amount with automatic compact decimal, wide decimal or fraction storage |
+| `Amount` | Number with currency, such as `100.00 USD` or `(100 / 3) USD` |
 | `Position` | Units held at a specific cost |
 | `Inventory` | Collection of positions with booking support |
 | `Cost` | Acquisition cost of a lot |
@@ -18,7 +19,7 @@ Core types for the rustledger Beancount implementation.
 
 ```rust
 use rustledger_core::{Amount, Cost, Position, Inventory, BookingMethod, naive_date};
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 
 let mut inv = Inventory::new();
 

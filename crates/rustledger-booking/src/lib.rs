@@ -3,7 +3,7 @@
 //! This crate provides:
 //! - Transaction interpolation (filling in missing amounts)
 //! - Transaction balancing verification
-//! - Tolerance calculation
+//! - Exact balance checks
 //!
 //! # Interpolation
 //!
@@ -31,652 +31,28 @@ mod unread;
 
 pub use book::{
     AppliedTransaction, BOOKING_FAILURE_CODE, Balances, BookedTransaction, BookingEngine,
-    BookingError, CapitalGain, LedgerBookResult, PreBooked, PreBooker, RealizeError,
-    TransactionReplay, account_balances, book, book_transactions, clear_interpolated_marks,
-    posting_lot_total, present_inventory,
+    BookingError, CapitalGain, LedgerBookResult, PreBooked, PreBooker, TransactionReplay,
+    account_balances, book, book_transactions, clear_interpolated_marks, posting_lot_total,
+    present_inventory,
 };
 pub use disposal::UnclassifiedDisposal;
 pub use interpolate::{
     AmbiguousElision, InterpolationError, InterpolationResult, Rollback, UnknownGroup,
     ambiguous_elision, elided_unknown_groups, interpolate, interpolate_in_place,
-    interpolate_with_tolerance_map, interpolate_with_tolerances,
 };
 pub use pad::{
     PadError, PadOrigin, PadPlan, PadResult, PaddedAtCost, Padding, PlannedPadding,
-    SYNTH_PAD_NARRATION_PREFIX, SourcePosition, UnusedPad, balance_tolerance, is_synthesized_pad,
-    merge_with_padding, merge_with_padding_owned, merge_with_padding_spanned,
-    pad_plan_reads_positions, pad_view, plan_pads, process_pads, process_pads_at,
+    SYNTH_PAD_NARRATION_PREFIX, SourcePosition, UnusedPad, is_synthesized_pad, merge_with_padding,
+    merge_with_padding_owned, merge_with_padding_spanned, pad_plan_reads_positions, pad_view,
+    plan_pads, process_pads, process_pads_at,
 };
 pub use record::BookingRecord;
 pub use unread::UnreadInventories;
 
-use bigdecimal::BigDecimal;
-use rust_decimal::Decimal;
-use rust_decimal::prelude::Signed;
+use rustledger_core::Number;
+
 use rustc_hash::FxHashMap;
 use rustledger_core::{Amount, Currency, IncompleteAmount, Transaction};
-
-/// Beancount's default `tolerance_multiplier` option, 0.5: for a caller that
-/// has no ledger options, such as a WIT call that carries none.
-pub const DEFAULT_TOLERANCE_MULTIPLIER: Decimal = Decimal::from_parts(5, 0, 0, false, 1);
-
-/// Option knobs for [`transaction_tolerances`], mirroring the ledger options
-/// that drive tolerance inference (`tolerance_multiplier`,
-/// `infer_tolerance_from_cost`, `inferred_tolerance_default`).
-#[derive(Debug, Clone)]
-pub struct ToleranceOptions<'a> {
-    /// Multiplier applied to each amount's quantum (beancount default 0.5).
-    pub multiplier: Decimal,
-    /// Whether per-unit costs and prices feed the tolerance (accumulated,
-    /// then max'd per currency), per `option "infer_tolerance_from_cost"`.
-    pub infer_from_cost: bool,
-    /// Per-currency tolerances from `option "inferred_tolerance_default"`,
-    /// as beancount applies them (#2685): a named currency's default is a
-    /// floor for that currency wherever the transaction mentions it (units,
-    /// cost or price); the key `"*"` is not a floor but the fallback for a
-    /// mentioned currency left with no tolerance at all.
-    pub defaults: &'a FxHashMap<String, Decimal>,
-}
-
-/// Owned counterpart of [`ToleranceOptions`].
-///
-/// For holders that outlive any one borrow — the booking engine carries one
-/// across a whole ledger so every transaction it interpolates rounds against
-/// the ledger's own knobs.
-#[derive(Debug, Clone)]
-pub struct TolerancePolicy {
-    /// See [`ToleranceOptions::multiplier`].
-    pub multiplier: Decimal,
-    /// See [`ToleranceOptions::infer_from_cost`].
-    pub infer_from_cost: bool,
-    /// See [`ToleranceOptions::defaults`].
-    pub defaults: FxHashMap<String, Decimal>,
-}
-
-impl Default for TolerancePolicy {
-    /// Beancount's defaults: `inferred_tolerance_multiplier` 0.5,
-    /// `infer_tolerance_from_cost` false, no `inferred_tolerance_default`.
-    ///
-    /// Written by hand rather than derived on purpose. A derived `Default`
-    /// would give `multiplier: 0`, which reads downstream as "this currency
-    /// has no tolerance" and would silently switch off both the balance
-    /// check's slack and interpolation's quantization.
-    fn default() -> Self {
-        Self {
-            multiplier: DEFAULT_TOLERANCE_MULTIPLIER,
-            infer_from_cost: false,
-            defaults: FxHashMap::default(),
-        }
-    }
-}
-
-impl TolerancePolicy {
-    /// Borrowed view, for passing to [`transaction_tolerances`].
-    #[must_use]
-    pub const fn options(&self) -> ToleranceOptions<'_> {
-        ToleranceOptions {
-            multiplier: self.multiplier,
-            infer_from_cost: self.infer_from_cost,
-            defaults: &self.defaults,
-        }
-    }
-}
-
-/// Calculate the quantum (smallest unit) of a decimal number based on its precision.
-/// For example: 10.436 has quantum 0.001, 100.00 has quantum 0.01
-#[must_use]
-pub fn decimal_quantum(value: Decimal) -> Decimal {
-    let scale = value.scale();
-    if scale == 0 {
-        Decimal::ONE
-    } else {
-        Decimal::new(1, scale)
-    }
-}
-
-/// Calculate per-currency balance tolerances for a transaction — the
-/// canonical tolerance semantics used by the validation pipeline.
-///
-/// This is the tolerance model that decides whether a transaction balances
-/// (beancount's `infer_tolerance_from_quantum`): each posting amount with
-/// decimal places contributes `quantum(amount) x multiplier`, max'd per
-/// currency; integer amounts contribute nothing (exact balance required).
-///
-/// When `infer_tolerance_from_cost` is enabled, each posting's cost and
-/// price contribute `min(units_quantum * multiplier * number, 0.5)`, capped
-/// at beancount's `MAXIMUM_TOLERANCE` one contribution at a time (#2717);
-/// these contributions are ACCUMULATED (summed) per cost or price currency
-/// across the transaction's postings, and the accumulated value is then
-/// max'd against the base quantum tolerance for that currency. The number
-/// is the per-unit cost, or for a cost spec as written the minimum over its
-/// per-unit and total numbers (`cost_contribution`), and the per-unit
-/// price, which for `@@` is the total over the units.
-///
-/// A tolerance needing more digits than a `Decimal` holds is rounded DOWN,
-/// so the balance check is never looser than the exact tolerance (#2582).
-/// Interpolation's rounding grid is rounded to nearest instead (see
-/// `InterpolationTolerances`).
-#[must_use]
-pub fn transaction_tolerances(
-    txn: &Transaction,
-    opts: &ToleranceOptions<'_>,
-) -> FxHashMap<rustledger_core::Currency, Decimal> {
-    tolerances_rounded(txn, opts, ToleranceRounding::Down).0
-}
-
-/// The tolerances interpolation rounds with (#2582): `bound`, the balance
-/// check's ([`transaction_tolerances`], rounded down), which a quantized
-/// amount must stay within, and the grid it quantizes to, rounded to nearest.
-/// `grid` is `None` when no tolerance needed rounding, so it IS `bound`, which
-/// is every ordinary transaction: the second computation is paid only by one
-/// with a tolerance past `Decimal`'s digits.
-#[derive(Debug, Clone)]
-pub(crate) struct InterpolationTolerances {
-    pub(crate) bound: FxHashMap<rustledger_core::Currency, Decimal>,
-    pub(crate) grid: Option<FxHashMap<rustledger_core::Currency, Decimal>>,
-}
-
-/// The tolerances booking interpolates with: see [`InterpolationTolerances`].
-///
-/// Rounding down is right for the check and wrong for the grid. The grid is
-/// the last digit of `2 x tolerance`, so `0.0049999…9` (28 digits, the floor
-/// of an exact `0.00499999999999999999999999995`) quantizes nothing where
-/// `0.005` quantizes to cents, and an auto-posting booked
-/// `-0.9999999999999999999999999999` where beancount, which rounds its
-/// tolerances to 28 digits, books `-1.00` (#2582 review).
-#[must_use]
-pub(crate) fn interpolation_tolerances(
-    txn: &Transaction,
-    opts: &ToleranceOptions<'_>,
-) -> InterpolationTolerances {
-    let (bound, rounded) = tolerances_rounded(txn, opts, ToleranceRounding::Down);
-    let grid = rounded.then(|| tolerances_rounded(txn, opts, ToleranceRounding::Nearest).0);
-    InterpolationTolerances { bound, grid }
-}
-
-/// Which way a tolerance needing more digits than a `Decimal` holds rounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToleranceRounding {
-    /// Toward negative infinity: never looser, for the balance check.
-    Down,
-    /// To nearest: for interpolation's rounding grid.
-    Nearest,
-}
-
-/// Whether `posting` carries booking's interpolation mark
-/// ([`rustledger_core::AUTOMATIC_META`]). Presence is what counts, as in
-/// beancount.
-fn is_interpolated(posting: &rustledger_core::Posting) -> bool {
-    posting.meta.contains_key(rustledger_core::AUTOMATIC_META)
-}
-
-fn tolerances_rounded(
-    txn: &Transaction,
-    opts: &ToleranceOptions<'_>,
-    rounding: ToleranceRounding,
-) -> (FxHashMap<rustledger_core::Currency, Decimal>, bool) {
-    // Whether any tolerance needed rounding (its exact value has no `Decimal`).
-    let mut rounded = false;
-    // Pre-allocate for typical case (1-2 currencies)
-    let mut tolerances: FxHashMap<rustledger_core::Currency, Decimal> =
-        FxHashMap::with_capacity_and_hasher(txn.postings.len().min(4), Default::default());
-
-    // Default tolerance based on quantum of amounts in postings.
-    // Only amounts with decimal places contribute (Python's `if expo < 0:` guard).
-    // Integer amounts (scale=0) don't contribute — if all amounts for a currency
-    // are integers, the tolerance for that currency stays at 0 (exact balance required).
-    for posting in &txn.postings {
-        // A posting booking interpolated carries no precision of its own,
-        // so it widens nothing, as in beancount's `infer_tolerances`, which
-        // skips a posting marked `__automatic__`. Only a plugin's view of a
-        // booked transaction has the mark (#2653): booking and validation
-        // never see it.
-        if is_interpolated(posting) {
-            continue;
-        }
-        if let Some(units) = posting.amount()
-            && units.number.scale() > 0
-        {
-            let quantum = decimal_quantum(units.number);
-            // Use half the quantum as base tolerance (like Python beancount).
-            // Exact, or rounded DOWN when the product needs more digits than
-            // a `Decimal` holds (a multiplier written to many places): a bare
-            // `*` rounds to nearest, which can widen the tolerance (#2582).
-            let base_tolerance = rustledger_core::checked_mul_exact(quantum, opts.multiplier)
-                .unwrap_or_else(|| {
-                    rounded = true;
-                    ToleranceSum::Exact(to_big(quantum) * to_big(opts.multiplier)).value(rounding)
-                });
-
-            tolerances
-                .entry(units.currency.clone())
-                .and_modify(|t| *t = (*t).max(base_tolerance))
-                .or_insert(base_tolerance);
-        }
-    }
-
-    // Calculate cost-inferred tolerance if enabled.
-    // In Python, cost/price tolerance is only computed for postings where units
-    // have decimal places (expo < 0). Each contribution is capped at
-    // `MAXIMUM_TOLERANCE`, the capped contributions are ACCUMULATED (summed)
-    // across postings, then max'd with the existing tolerance per currency.
-    if opts.infer_from_cost {
-        // Accumulated cost/price tolerances per currency
-        let mut cost_tolerances: FxHashMap<rustledger_core::Currency, ToleranceSum> =
-            FxHashMap::with_capacity_and_hasher(txn.postings.len().min(4), Default::default());
-
-        for posting in &txn.postings {
-            if is_interpolated(posting) {
-                continue;
-            }
-            // A units number written without its currency counts here too
-            // (#2465): beancount's `infer_tolerances` reads `units.number`
-            // whatever the currency, and only the units tolerance lands under
-            // the MISSING currency (which is why the loop above skips it). The
-            // cost or price tolerance it implies is keyed by the cost or price
-            // currency, which is written. Skipping it left an auto-posting
-            // beside `-5.5 {10 USD}` unquantized (`44.75` where beancount, and
-            // rledger with `HOOL` written, book `45`).
-            let units_number = match &posting.units {
-                Some(rustledger_core::IncompleteAmount::Complete(units)) => Some(units.number),
-                Some(rustledger_core::IncompleteAmount::NumberOnly(number)) => Some(*number),
-                _ => None,
-            };
-            if let Some(units_number) = units_number {
-                // Only process postings with decimal amounts (Python: if expo < 0)
-                if units_number.scale() == 0 {
-                    continue;
-                }
-                let units_quantum = decimal_quantum(units_number);
-
-                // Each contribution is CAPPED at `MAXIMUM_TOLERANCE` (0.5)
-                // before it joins the sum, as in beancount's
-                // `infer_tolerances` (#2717). Uncapped, `10.0 X {100000 USD}`
-                // allowed 5,000 USD of imbalance where beancount allows 0.5.
-                if let Some(cost_spec) = &posting.cost
-                    && let Some(cost_currency) = &cost_spec.currency
-                {
-                    cost_tolerances
-                        .entry(cost_currency.clone())
-                        .or_default()
-                        .add(cost_contribution(
-                            units_quantum,
-                            opts.multiplier,
-                            cost_spec.number.as_ref(),
-                        ));
-                }
-
-                // Price contribution: only complete amounts contribute
-                // (incomplete/empty price annotations are filled in by
-                // interpolation later).
-                if let Some(price) = &posting.price
-                    && let Some(price_amt) = price
-                        .amount
-                        .as_ref()
-                        .and_then(rustledger_core::IncompleteAmount::as_amount)
-                {
-                    cost_tolerances
-                        .entry(price_amt.currency.clone())
-                        .or_default()
-                        .add(price_contribution(
-                            units_quantum,
-                            opts.multiplier,
-                            price.kind,
-                            price_amt.number,
-                            units_number,
-                        ));
-                }
-            }
-        }
-
-        // Merge cost tolerances: take max of existing and cost-inferred
-        for (currency, cost_tol) in cost_tolerances {
-            rounded |= matches!(cost_tol, ToleranceSum::Exact(_));
-            let cost_tol = cost_tol.value(rounding);
-            tolerances
-                .entry(currency)
-                .and_modify(|t| *t = (*t).max(cost_tol))
-                .or_insert(cost_tol);
-        }
-    }
-
-    // Apply `inferred_tolerance_default`, by beancount's rule
-    // (`interpolate.infer_tolerances`, #2685):
-    //
-    // * A NAMED currency's default is a floor, and only for a currency the
-    //   transaction mentions (as units, cost or price currency): beancount
-    //   seeds its dict with the defaults of the currencies it has seen, then
-    //   `max`es every inferred tolerance into it.
-    // * `*` is NOT a floor. Beancount pops it at the end and makes it the
-    //   dict's default value, so it reaches only a currency left with no
-    //   tolerance at all (its amounts all integers, say). Flooring every
-    //   currency with it let `*:0.05` pass a two-decimal transaction off by
-    //   0.04, which beancount rejects. Every consumer of this map looks up a
-    //   currency the transaction mentions and treats a missing one as zero,
-    //   so `*` is written under each mentioned currency still missing here.
-    if !opts.defaults.is_empty() {
-        let mut seen: smallvec::SmallVec<[Currency; 4]> = smallvec::SmallVec::new();
-        let mut see = |currency: &Currency| {
-            if !seen.contains(currency) {
-                seen.push(currency.clone());
-            }
-        };
-        for posting in &txn.postings {
-            match &posting.units {
-                Some(IncompleteAmount::Complete(units)) => see(&units.currency),
-                Some(IncompleteAmount::CurrencyOnly(currency)) => see(currency),
-                _ => {}
-            }
-            if let Some(currency) = posting.cost.as_ref().and_then(|c| c.currency.as_ref()) {
-                see(currency);
-            }
-            match posting.price.as_ref().and_then(|p| p.amount.as_ref()) {
-                Some(IncompleteAmount::Complete(price)) => see(&price.currency),
-                Some(IncompleteAmount::CurrencyOnly(currency)) => see(currency),
-                _ => {}
-            }
-        }
-        let wildcard = opts.defaults.get("*");
-        for currency in seen {
-            let named = opts.defaults.get(currency.as_str());
-            match tolerances.entry(currency) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    if let Some(named) = named {
-                        let t = entry.get_mut();
-                        *t = (*t).max(*named);
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    if let Some(default) = named.or(wildcard) {
-                        entry.insert(*default);
-                    }
-                }
-            }
-        }
-    }
-
-    (tolerances, rounded)
-}
-
-/// The largest tolerance one cost or price can contribute: beancount's
-/// `interpolate.MAXIMUM_TOLERANCE` (#2717).
-const MAXIMUM_TOLERANCE: Decimal = Decimal::from_parts(5, 0, 0, false, 1);
-
-/// A cost or price number a contribution multiplies the units tolerance by.
-#[derive(Debug, Clone, Copy)]
-enum Rate {
-    /// A number as written (or as booking left it).
-    Number(Decimal),
-    /// `total / |units|`, a `@@` price whose per-unit number has no `Decimal`
-    /// (`rustledger_core::per_unit_price` is `None`), divided exactly.
-    Quotient { total: Decimal, units: Decimal },
-}
-
-/// A posting's capped cost contribution, as beancount's `infer_tolerances`
-/// computes it for a `Cost` (after booking) or a `CostSpec` (as written).
-///
-/// A `Cost` is one per-unit number: `min(tolerance x number, 0.5)`. That is
-/// [`CostNumber::PerUnit`] and booking's [`CostNumber::PerUnitFromTotal`],
-/// whose per-unit number is the booked `Cost`'s.
-///
-/// A `CostSpec` takes the minimum over `number_per` and `number_total`,
-/// skipping a missing one, starting from 0.5. Beancount's parser reads
-/// `{{T}}` as `number_per = 0`, `number_total = T`, so a total cost written
-/// so contributes `min(0, tolerance x T)`, zero for a positive total, and
-/// still names the currency. `{USD}` (no number at all) contributes 0.5.
-///
-/// [`CostNumber::Compound`] cannot tell an omitted side from a written zero
-/// (`{# 10 USD}` and `{0 # 10 USD}` parse alike), so a zero side counts as
-/// omitted, which is beancount's reading of the one-sided forms. A written
-/// `0 #` contributes `min(0.5, tolerance x total)` where beancount
-/// contributes 0: a deliberate divergence, for a form no real ledger writes.
-/// With both sides written zero (`{0 # 0}`) both count as omitted, so the
-/// cost contributes the 0.5 cap where beancount contributes 0 — the same
-/// divergence, taken twice.
-///
-/// [`CostNumber::PerUnit`]: rustledger_core::CostNumber::PerUnit
-/// [`CostNumber::PerUnitFromTotal`]: rustledger_core::CostNumber::PerUnitFromTotal
-/// [`CostNumber::Compound`]: rustledger_core::CostNumber::Compound
-fn cost_contribution(
-    quantum: Decimal,
-    multiplier: Decimal,
-    number: Option<&rustledger_core::CostNumber>,
-) -> ToleranceSum {
-    use rustledger_core::CostNumber;
-    let rates: smallvec::SmallVec<[Rate; 2]> = match number {
-        None => smallvec::SmallVec::new(),
-        Some(CostNumber::PerUnit { value }) => smallvec::smallvec![Rate::Number(*value)],
-        Some(CostNumber::PerUnitFromTotal(booked)) => {
-            smallvec::smallvec![Rate::Number(booked.per_unit)]
-        }
-        Some(CostNumber::Total { value }) => {
-            smallvec::smallvec![Rate::Number(Decimal::ZERO), Rate::Number(*value)]
-        }
-        Some(CostNumber::Compound { per_unit, total }) => [*per_unit, *total]
-            .into_iter()
-            .filter(|n| !n.is_zero())
-            .map(Rate::Number)
-            .collect(),
-    };
-    ToleranceSum::capped(quantum, multiplier, &rates)
-}
-
-/// A posting's capped price contribution, `min(tolerance x price, 0.5)`.
-///
-/// Beancount's parser turns `@@ T` into the per-unit price `T / |units|`
-/// (zero for zero units), so that is the number a total price contributes
-/// with; it used to contribute the whole total (#2717).
-fn price_contribution(
-    quantum: Decimal,
-    multiplier: Decimal,
-    kind: rustledger_core::PriceKind,
-    number: Decimal,
-    units: Decimal,
-) -> ToleranceSum {
-    let rate = match kind {
-        rustledger_core::PriceKind::Unit => Rate::Number(number),
-        rustledger_core::PriceKind::Total if units.is_zero() => Rate::Number(Decimal::ZERO),
-        rustledger_core::PriceKind::Total => rustledger_core::per_unit_price(number, units).map_or(
-            Rate::Quotient {
-                total: number,
-                units,
-            },
-            Rate::Number,
-        ),
-    };
-    ToleranceSum::capped(quantum, multiplier, &[rate])
-}
-
-/// One currency's accumulated cost/price tolerance: a sum of
-/// `min(units quantum x multiplier x cost or price, 0.5)` contributions
-/// (also the type of one contribution, see `ToleranceSum::capped`).
-///
-/// Since the cap (#2717) a positive contribution is at most 0.5, so only
-/// negative costs or prices (errors in their own right, E4005) still drive a
-/// sum far out of range; the escalation below stays for them, and for
-/// products that need more digits than a `Decimal` holds.
-///
-/// The bare `*` and `+=` it replaces PANICKED: a price near `Decimal::MAX`
-/// times a tolerance of `0.05`, accumulated over twenty-odd postings, leaves
-/// the range, and so does one product under a large `tolerance_multiplier`
-/// (#2554). An ordinary transaction stays on the `Decimal` sum; the first
-/// product or sum that would overflow, OR ROUND, moves this currency to
-/// `BigDecimal`, where nothing does. Rounding counts because `checked_mul`
-/// and `checked_add` round to nearest past 28 digits and still answer:
-/// `0.005 x 1.23456789012345678901234567` came back `...7284` against an
-/// exact `...72835`, a tolerance wider than the true one (#2582).
-#[derive(Debug)]
-enum ToleranceSum {
-    Fast(Decimal),
-    Exact(BigDecimal),
-}
-
-impl Default for ToleranceSum {
-    fn default() -> Self {
-        Self::Fast(Decimal::ZERO)
-    }
-}
-
-impl ToleranceSum {
-    /// Add `quantum x multiplier x rate` uncapped, for the tests of the sum
-    /// itself: a capped contribution never exceeds 0.5, so only this reaches
-    /// the range's top from a handful of terms.
-    #[cfg(test)]
-    fn add_product(&mut self, quantum: Decimal, multiplier: Decimal, rate: Decimal) {
-        use rustledger_core::checked_mul_exact;
-        let product = checked_mul_exact(quantum, multiplier)
-            .and_then(|tolerance| checked_mul_exact(tolerance, rate))
-            .map_or_else(
-                || Self::Exact(to_big(quantum) * to_big(multiplier) * to_big(rate)),
-                Self::Fast,
-            );
-        self.add(product);
-    }
-
-    /// Add one contribution, exactly.
-    fn add(&mut self, contribution: Self) {
-        use rustledger_core::checked_add_exact;
-        if let (Self::Fast(sum), Self::Fast(term)) = (&mut *self, &contribution)
-            && let Some(next) = checked_add_exact(*sum, *term)
-        {
-            *sum = next;
-            return;
-        }
-        let term = match contribution {
-            Self::Fast(term) => to_big(term),
-            Self::Exact(term) => term,
-        };
-        *self = Self::Exact(match std::mem::take(self) {
-            Self::Fast(sum) => to_big(sum) + term,
-            Self::Exact(sum) => sum + term,
-        });
-    }
-
-    /// `min(MAXIMUM_TOLERANCE, quantum x multiplier x rate, ...)` over
-    /// `rates`, exactly: beancount's capped contribution (#2717).
-    ///
-    /// The units tolerance `quantum x multiplier` is a factor here, not a
-    /// precomputed `Decimal`: rounding it first would carry its error into the
-    /// product, and in either direction, since a rate can be negative.
-    fn capped(quantum: Decimal, multiplier: Decimal, rates: &[Rate]) -> Self {
-        use rustledger_core::checked_mul_exact;
-        let fast = rates.iter().try_fold(MAXIMUM_TOLERANCE, |min, rate| {
-            let Rate::Number(rate) = rate else {
-                return None;
-            };
-            let product = checked_mul_exact(quantum, multiplier)
-                .and_then(|tolerance| checked_mul_exact(tolerance, *rate))?;
-            Some(min.min(product))
-        });
-        if let Some(min) = fast {
-            return Self::Fast(min);
-        }
-        let tolerance = to_big(quantum) * to_big(multiplier);
-        let min = rates
-            .iter()
-            .map(|rate| match rate {
-                Rate::Number(rate) => &tolerance * to_big(*rate),
-                Rate::Quotient { total, units } => {
-                    &tolerance * to_big(*total) / to_big(units.abs())
-                }
-            })
-            .fold(to_big(MAXIMUM_TOLERANCE), std::cmp::min);
-        // Back on the fast path when the minimum is a `Decimal` exactly: a
-        // product that overflowed and lost to the cap leaves nothing rounded.
-        rustledger_core::decimal_from_big_exact(&min).map_or(Self::Exact(min), Self::Fast)
-    }
-
-    /// The tolerance, CLAMPED to `±Decimal::MAX` when the exact sum is past it.
-    ///
-    /// The one place this crate clamps, and why it is not the saturation #1863
-    /// rejected: that fabricated an AMOUNT, which flows into balances. A
-    /// tolerance is only ever the right-hand side of `|residual| <= tolerance`.
-    /// A booked residual is a `Decimal`, at most `MAX`, so every one of them is
-    /// inside both the true tolerance and the clamped one -- the comparison
-    /// gives the same answer. Only the validator's exact residual
-    /// (`calculate_residual_precise`, a `BigDecimal`) can exceed `MAX`, and
-    /// against it the clamp is the STRICTER bound: it can report an imbalance
-    /// the true tolerance would have allowed, never hide one. A negative sum
-    /// (negative prices, E4005) past `-MAX` loses to the base tolerance in the
-    /// `max` that follows, exactly as the true value would.
-    ///
-    /// An exact sum back inside the range is rounded DOWN, never to nearest,
-    /// for the same reason: rounding `MAX - 0.4` to nearest gave `MAX`, a
-    /// tolerance wider than the true one, which could pass a residual the
-    /// true tolerance fails. Rounded down it can only be stricter
-    /// (`a_tolerance_is_never_looser_than_its_exact_sum`).
-    ///
-    /// [`ToleranceRounding::Nearest`] rounds an in-range sum to nearest
-    /// instead, for interpolation's grid only (see
-    /// [`interpolation_tolerances`]); the cap is the same.
-    fn value(self, rounding: ToleranceRounding) -> Decimal {
-        match self {
-            Self::Fast(sum) => sum,
-            Self::Exact(sum) if rounding == ToleranceRounding::Nearest => {
-                use std::str::FromStr;
-                let cap = if sum.sign() == bigdecimal::num_bigint::Sign::Minus {
-                    -Decimal::MAX
-                } else {
-                    Decimal::MAX
-                };
-                // The parser rounds excess digits to nearest itself; 28
-                // places first so it is never handed more than that scale.
-                let rounded = sum.with_scale_round(28, bigdecimal::RoundingMode::HalfEven);
-                Decimal::from_str(&rounded.to_plain_string()).unwrap_or(cap)
-            }
-            Self::Exact(sum) => {
-                use std::str::FromStr;
-                let cap = if sum.sign() == bigdecimal::num_bigint::Sign::Minus {
-                    -Decimal::MAX
-                } else {
-                    Decimal::MAX
-                };
-                // At most 28 fractional digits, floored, so the parser is
-                // never handed more than a `Decimal`'s scale; `to_plain_string`,
-                // not `Display` (exponent form). The parser still rounds the
-                // digits to NEAREST and fails only on magnitude.
-                let floored = sum.with_scale_round(28, bigdecimal::RoundingMode::Floor);
-                let Ok(nearest) = Decimal::from_str(&floored.to_plain_string()) else {
-                    return cap;
-                };
-                if to_big(nearest) <= sum {
-                    return nearest;
-                }
-                // Rounded up: step one unit in its last place down. Nearest
-                // rounding is off by at most half that unit, so the step lands
-                // below `sum`. The only step that leaves the mantissa's range
-                // is below `-MAX`, where any negative tolerance answers alike.
-                Decimal::try_from_i128_with_scale(nearest.mantissa() - 1, nearest.scale())
-                    .unwrap_or(-Decimal::MAX)
-            }
-        }
-    }
-}
-
-/// Calculate the tolerance for a bare set of amounts (low-level primitive).
-///
-/// Tolerance is the maximum of all individual amount tolerances, using each
-/// amount's fixed [`Amount::inferred_tolerance`]. This is **not** the
-/// pipeline's transaction-balancing tolerance: it ignores the ledger options
-/// (`tolerance_multiplier`, `infer_tolerance_from_cost`,
-/// `inferred_tolerance_default`). For the semantics that decide whether a
-/// transaction balances, use [`transaction_tolerances`].
-#[must_use]
-pub fn calculate_tolerance(amounts: &[&Amount]) -> FxHashMap<Currency, Decimal> {
-    // Pre-allocate for typical case (1-3 currencies per transaction)
-    let mut tolerances: FxHashMap<Currency, Decimal> =
-        FxHashMap::with_capacity_and_hasher(amounts.len().min(4), Default::default());
-
-    for amount in amounts {
-        let tol = amount.inferred_tolerance();
-        tolerances
-            .entry(amount.currency.clone())
-            .and_modify(|t| *t = (*t).max(tol))
-            .or_insert(tol);
-    }
-
-    tolerances
-}
 
 /// Extract the currency named in a posting's price annotation, if any.
 ///
@@ -747,59 +123,6 @@ pub(crate) fn infer_cost_currency_from_postings(transaction: &Transaction) -> Op
     None
 }
 
-/// Numeric backend for the posting-weight engine. `Decimal` is the fast path;
-/// `BigDecimal` the arbitrary-precision path used near the `rust_decimal`
-/// 28-digit ceiling. Both implement this trait so the balance-weight ladder
-/// (cost-spec resolution + price formula) lives in exactly ONE place
-/// ([`residual_weight`]): a new `CostNumber` variant or a sign fix then forces a
-/// compile error / change at a single site instead of silently drifting between
-/// the fast and precise residual functions.
-///
-/// `abs`/`signum` are taken on the source `Decimal` (exact — they add no
-/// digits); only the *multiplications* run in `D`, so `D = BigDecimal`
-/// reproduces the precise path's arithmetic byte-for-byte.
-/// Arithmetic is CHECKED, not saturating. `rust_decimal` has a hard 96-bit
-/// magnitude ceiling (~7.9e28) whose `+`/`*` panic on overflow, and clamping
-/// instead is not an option here: `Decimal::MIN == -Decimal::MAX` exactly, so a
-/// clamped debit and a clamped credit cancel to a residual of *precisely zero*
-/// and the transaction certifies as balanced (PR #1890 shipped that and was
-/// closed — a ledger off by 1e40 passed `rledger check`). So `D = Decimal`
-/// reports "cannot represent" and the caller escalates to `D = BigDecimal`,
-/// which has no ceiling and gives Python beancount's answer exactly.
-trait WeightNum: Clone + Default {
-    fn from_decimal(d: Decimal) -> Self;
-    /// `None` when the product is outside this backend's range.
-    fn checked_mul(self, rhs: Self) -> Option<Self>;
-    /// `None` when the sum is outside this backend's range.
-    fn checked_add(self, rhs: Self) -> Option<Self>;
-}
-
-impl WeightNum for Decimal {
-    fn from_decimal(d: Decimal) -> Self {
-        d
-    }
-    fn checked_mul(self, rhs: Self) -> Option<Self> {
-        rustledger_core::checked_mul_exact(self, rhs)
-    }
-    fn checked_add(self, rhs: Self) -> Option<Self> {
-        rustledger_core::checked_add_exact(self, rhs)
-    }
-}
-
-impl WeightNum for BigDecimal {
-    fn from_decimal(d: Decimal) -> Self {
-        to_big(d)
-    }
-    // Arbitrary precision and unbounded magnitude: these never fail, which is
-    // what makes BigDecimal a sound escalation target for the Decimal tier.
-    fn checked_mul(self, rhs: Self) -> Option<Self> {
-        Some(self * rhs)
-    }
-    fn checked_add(self, rhs: Self) -> Option<Self> {
-        Some(self + rhs)
-    }
-}
-
 /// Resolve the currency a posting's cost weight is denominated in: the explicit
 /// cost currency, else the price currency, else `infer_currency()` (called
 /// lazily — only when the first two are absent). Returns `None` if the posting
@@ -817,147 +140,36 @@ pub(crate) fn cost_currency_of(
         .or_else(infer_currency)
 }
 
-/// The canonical per-posting **cost** weight contribution — the single
-/// `CostNumber` ladder shared by [`residual_weight`] and `interpolate` (so the
-/// "cost beats price" weight rule and a future `CostNumber` variant live in one
-/// place rather than drifting between balance-checking and interpolation).
-///
-/// Returns `None` for a posting with no cost spec, an empty `{}` spec (no
-/// determinable number), or when no cost currency resolves. `interpolate`
-/// instantiates this at `Decimal`.
-/// The weight arithmetic left this backend's range. Distinct from `Ok(None)`,
-/// which means the posting legitimately contributes no cost weight.
-struct Overflow;
-
-fn cost_weight<D: WeightNum>(
+/// Resolve the signed cost weight once for interpolation and validation.
+fn cost_weight(
     posting: &rustledger_core::Posting,
     units: &Amount,
     infer_currency: impl FnOnce() -> Option<Currency>,
-) -> Result<Option<(Currency, D)>, Overflow> {
-    let Some(cost_spec) = posting.cost.as_deref() else {
-        return Ok(None);
-    };
-    // Match the number FIRST so an empty `{}` spec short-circuits without
-    // resolving (and possibly inferring) the cost currency.
-    let Some(number) = cost_spec.number.as_ref() else {
-        return Ok(None);
-    };
-    let weight = cost_number_weight_generic::<D>(units.number, number).ok_or(Overflow)?;
-    let Some(cost_curr) = cost_currency_of(posting, infer_currency) else {
-        return Ok(None);
-    };
-    Ok(Some((cost_curr, weight)))
+) -> Option<(Currency, Number)> {
+    let number = posting.cost.as_ref()?.number.as_ref()?;
+    Some((
+        cost_currency_of(posting, infer_currency)?,
+        number.total_for(units.number.clone()),
+    ))
 }
 
-/// The `CostNumber`-variant weight arithmetic, generic over the numeric
-/// backend — the single implementation behind [`cost_number_weight`] and
-/// [`cost_weight`]. A new `CostNumber` variant forces a change HERE and
-/// nowhere else.
-fn cost_number_weight_generic<D: WeightNum>(
-    units_number: Decimal,
-    number: &rustledger_core::CostNumber,
-) -> Option<D> {
-    let signum = units_number.signum();
-    // `PerUnitFromTotal` and `Total` both carry a preserved total — using it
-    // avoids the division-then-multiplication precision loss of recomputing from
-    // `per_unit`. `PerUnit` goes through multiplication.
-    match *number {
-        rustledger_core::CostNumber::Total { value: total } => {
-            D::from_decimal(total).checked_mul(D::from_decimal(signum))
-        }
-        rustledger_core::CostNumber::PerUnitFromTotal(b) => {
-            D::from_decimal(b.total).checked_mul(D::from_decimal(signum))
-        }
-        rustledger_core::CostNumber::PerUnit { value: per_unit } => {
-            D::from_decimal(units_number).checked_mul(D::from_decimal(per_unit))
-        }
-        // Compound `{a # b}` (beancount compound_amount): the cost totals
-        // `N*a + b`, so the weight is the per-unit product (sign embedded
-        // in `units`) plus the signed lump total (#1700).
-        //
-        // DELIBERATE DIVERGENCE FROM PYTHON — see #1943.
-        //
-        // We compute the weight from what the author WROTE. beancount instead
-        // treats a `#` cost spec as incomplete and SOLVES it from the residual,
-        // discarding the written number when the two disagree:
-        //
-        //   10 AAPL {# 9.95 USD} against -9.95 USD    both -> 0.995   (agree)
-        //   10 AAPL {# 9.95 USD} against -19.90 USD   beancount -> 1.990
-        //                                             ours      -> 0.995, E3001
-        //   20 AAPL {45.23 # USD} against -45.23 USD  beancount -> 2.2615
-        //                                             ours      -> 45.23,  E3001
-        //
-        // In the second row the user typed a total of 9.95 and beancount books
-        // 19.90. Silently replacing a cost basis is the failure an accounting
-        // tool should least want: it propagates into capital gains and every
-        // cost-denominated report with nothing to indicate it. E3001 instead
-        // says the file is inconsistent, which is true and actionable.
-        //
-        // The cost of the deviation: we reject three `parser-lima` fixtures
-        // beancount accepts. No real-world file in the compat corpus hits it.
-        // Registered in `KNOWN_POSTING_DIVERGENCES` (scripts/compat-values.py)
-        // so the oracle does not re-report it, and pinned by
-        // `compound_cost_uses_the_written_numbers` below.
-        rustledger_core::CostNumber::Compound { per_unit, total } => {
-            let w = D::from_decimal(units_number).checked_mul(D::from_decimal(per_unit))?;
-            w.checked_add(D::from_decimal(total).checked_mul(D::from_decimal(signum))?)
-        }
-    }
-}
-
-/// The canonical weight of a cost number: what `units_number` of a posting
-/// with this cost spec contributes to the transaction balance, in the cost
-/// currency (Beancount's "weight" of a costed posting).
-///
-/// This is the exact arithmetic the balance validator's residual uses —
-/// `Total`/`PerUnitFromTotal` take the preserved total (sign following
-/// units), avoiding the division-then-multiplication precision loss of
-/// recomputing from `per_unit` (#1106/#1113); `Compound {a # b}` totals
-/// `N·a + b` (#1700). Consumers surfacing a per-posting weight (BQL `weight`
-/// column, `currency_accounts` grouping) MUST use this rather than re-derive
-/// the ladder, or they drift from `rledger check` on those shapes.
-///
-/// Returns `None` when the weight is outside `rust_decimal`'s ~7.9e28 range.
-/// Callers that need an answer regardless must recompute in `BigDecimal` (as
-/// the balance validator does); callers that merely display a weight should
-/// omit it rather than substitute a clamped figure, which would be reported as
-/// exact.
-///
-/// Deliberately checked rather than saturating: `Decimal::MIN` is exactly
-/// `-Decimal::MAX`, so clamped opposite-sign weights cancel to a residual of
-/// zero and an unbalanced transaction certifies as balanced (#1863).
+/// Signed cost in the cost currency.
 #[must_use]
-pub fn cost_number_weight(
-    units_number: Decimal,
-    number: &rustledger_core::CostNumber,
-) -> Option<Decimal> {
-    cost_number_weight_generic::<Decimal>(units_number, number)
+pub fn cost_number_weight(units_number: Number, number: &rustledger_core::CostNumber) -> Number {
+    number.total_for(units_number)
 }
 
-/// The canonical weight of a price annotation: what `units_number` of a
-/// posting priced `@`/`@@` contributes to the transaction balance, in the
-/// price currency.
-///
-/// `@` (per-unit): `|units| × price × sign(units)`. `@@` (total): the price
-/// is a positive magnitude in the source, so the weight is
-/// `price × sign(units)` — credit-side postings flip to `−price`
-/// (issue #1052). Zero units weigh zero for both kinds. Same single-source
-/// rule as [`cost_number_weight`], including its `None`-on-overflow contract.
-///
-/// Deliberately more exact than beancount: an `@@` total is weighed at the
-/// total as written (#2031). Beancount divides it to a per-unit price at 28
-/// significant digits and multiplies back, so `3 HOOL @@ 1000 USD` weighs
-/// `999.9999999999999999999999999 USD` there and, with a zero tolerance, a
-/// transaction balanced to the cent is refused (#2831). See
-/// `docs/reference/compatibility.md`, "Total Prices That Do Not Divide
-/// Evenly"; pinned by `crates/rustledger-loader/tests/total_price_face_value_test.rs`.
+/// Signed price in the quoted currency.
 #[must_use]
 pub fn price_weight(
-    units_number: Decimal,
-    price_number: Decimal,
+    units_number: Number,
+    price_number: Number,
     kind: rustledger_core::PriceKind,
-) -> Option<Decimal> {
-    price_weight_generic::<Decimal>(units_number, price_number, kind)
+) -> Number {
+    match kind {
+        rustledger_core::PriceKind::Unit => units_number * price_number,
+        rustledger_core::PriceKind::Total => units_number.signum() * price_number,
+    }
 }
 
 /// The canonical weight of a whole posting: the amount, **in the currency the
@@ -994,10 +206,6 @@ pub fn price_weight(
 ///
 /// Aligning the two would change BQL `weight` results, so it is deliberately
 /// left alone here — but do not describe this as "the rule `check` uses".
-///
-/// Also `None` when the weight leaves `rust_decimal`'s range: BQL's `weight`
-/// column and the budget report render this figure directly, and a clamped
-/// number displayed as an exact total is worse than a blank cell.
 #[must_use]
 pub fn posting_weight(posting: &rustledger_core::Posting) -> Option<Amount> {
     let units = posting.amount()?;
@@ -1006,7 +214,7 @@ pub fn posting_weight(posting: &rustledger_core::Posting) -> Option<Amount> {
         && let Some(currency) = cost_spec.currency.clone()
     {
         return Some(Amount::new(
-            cost_number_weight(units.number, number)?,
+            cost_number_weight(units.number.clone(), number),
             currency,
         ));
     }
@@ -1014,101 +222,31 @@ pub fn posting_weight(posting: &rustledger_core::Posting) -> Option<Amount> {
         && let Some(price_amt) = price_ann.amount()
     {
         return Some(Amount::new(
-            price_weight(units.number, price_amt.number, price_ann.kind)?,
+            price_weight(
+                units.number.clone(),
+                price_amt.number.clone(),
+                price_ann.kind,
+            ),
             price_amt.currency.clone(),
         ));
     }
     Some(units.clone())
 }
 
-/// The price-annotation weight arithmetic, generic over the numeric backend —
-/// the single implementation behind [`price_weight`] and [`residual_weight`].
-///
-/// The expanded `abs * price * signum` form (rather than `units * price`) is
-/// kept so `D = Decimal` and `D = BigDecimal` reproduce the pre-refactor
-/// residual arithmetic exactly.
-fn price_weight_generic<D: WeightNum>(
-    units_number: Decimal,
-    price_number: Decimal,
-    kind: rustledger_core::PriceKind,
-) -> Option<D> {
-    let signum = units_number.signum();
-    match kind {
-        rustledger_core::PriceKind::Unit => D::from_decimal(units_number.abs())
-            .checked_mul(D::from_decimal(price_number))?
-            .checked_mul(D::from_decimal(signum)),
-        rustledger_core::PriceKind::Total => {
-            D::from_decimal(price_number).checked_mul(D::from_decimal(signum))
-        }
-    }
+/// Reports need a map. Balance checks reuse the small ordered buffer from interpolation.
+trait ResidualSink {
+    /// Return the running total for this currency, inserting zero if needed.
+    fn slot(&mut self, currency: &Currency) -> &mut Number;
 }
 
-/// The canonical per-posting balance weight, summed per currency, generic over
-/// the numeric backend. Single source of truth for [`calculate_residual`] and
-/// [`calculate_residual_precise`].
-///
-/// DELIBERATELY not the same rule as [`posting_weight`], which serves BQL's
-/// `weight` column and the budget report. That one infers a cost number with no
-/// currency and refuses to let a bare `{}` fall through to a price; this one
-/// does neither, because #1026 turns on it — aligning the two flips E3001
-/// pass/fail for every ledger containing a bare-cost-plus-price posting. See
-/// `posting_weight`'s docs for the other half of this pair. Revisit only if
-/// #1026 is settled such that one rule can serve both.
-///
-/// Weight rule (Beancount): a cost spec puts the weight in the cost currency
-/// (`cost` beats `price`); else a price annotation puts it in the price
-/// currency; else the weight is the units themselves.
-fn residual_weight<D: WeightNum>(transaction: &Transaction) -> Option<FxHashMap<Currency, D>> {
-    // Pre-allocate for typical case (1-2 currencies per transaction)
-    let mut residuals: FxHashMap<Currency, D> =
-        FxHashMap::with_capacity_and_hasher(transaction.postings.len().min(4), Default::default());
-    residual_weight_into(transaction, &mut residuals)?;
-    Some(residuals)
-}
-
-/// Where [`residual_weight_into`] sums each currency's weights. Whatever the
-/// container, a currency's first weight is added to `D::default()` and each
-/// later one to the running sum, by the one `accumulate!` in
-/// `residual_weight_into`.
-trait ResidualSink<D> {
-    /// The running sum of `currency`, created at `D::default()`.
-    fn slot(&mut self, currency: &Currency) -> &mut D;
-}
-
-impl<D: Default> ResidualSink<D> for FxHashMap<Currency, D> {
-    fn slot(&mut self, currency: &Currency) -> &mut D {
-        // `entry` takes the key owned: a clone of an interned name is a
-        // reference-count bump.
+impl ResidualSink for FxHashMap<Currency, Number> {
+    fn slot(&mut self, currency: &Currency) -> &mut Number {
         self.entry(currency.clone()).or_default()
     }
 }
 
-/// A sink for the one or two currencies a transaction's weights land in, on
-/// the stack. [`residual_is_zero`] reads only whether every sum is zero, so it
-/// needs no map, and the allocation the map makes per transaction was the
-/// larger part of the check. Currencies are told apart by `==`, the equality
-/// the map's keys use.
-struct InlineResiduals<D>(smallvec::SmallVec<[(Currency, D); 2]>);
-
-impl<D: Default> ResidualSink<D> for InlineResiduals<D> {
-    fn slot(&mut self, currency: &Currency) -> &mut D {
-        let at = if let Some(at) = self.0.iter().position(|(c, _)| c == currency) {
-            at
-        } else {
-            self.0.push((currency.clone(), D::default()));
-            self.0.len() - 1
-        };
-        &mut self.0[at].1
-    }
-}
-
-/// [`residual_weight`], summing into `residuals`: the one implementation of
-/// the weight rule, whichever container the caller sums into. `None` when the
-/// arithmetic leaves `D`'s range.
-fn residual_weight_into<D: WeightNum>(
-    transaction: &Transaction,
-    residuals: &mut impl ResidualSink<D>,
-) -> Option<()> {
+/// Accumulate the exact weights in the caller's preferred container.
+fn residual_weight_into(transaction: &Transaction, residuals: &mut impl ResidualSink) {
     // Lazily compute inferred currency only when needed (most transactions don't need it)
     let mut inferred_cost_currency: Option<Option<Currency>> = None;
     let get_inferred_currency = |cache: &mut Option<Option<Currency>>| -> Option<Currency> {
@@ -1123,24 +261,14 @@ fn residual_weight_into<D: WeightNum>(
             continue;
         };
 
-        // Accumulate `amount` into `currency`'s running residual, or bail out
-        // of the whole computation if the sum leaves `D`'s range.
-        macro_rules! accumulate {
-            ($currency:expr, $amount:expr) => {{
-                let slot = residuals.slot(&$currency);
-                *slot = std::mem::take(slot).checked_add($amount)?;
-            }};
-        }
-
         // Determine the "weight" of this posting for balance purposes.
-        let cost_contribution = cost_weight::<D>(posting, units, || {
+        let cost_contribution = cost_weight(posting, units, || {
             get_inferred_currency(&mut inferred_cost_currency)
-        })
-        .ok()?;
+        });
 
         if let Some((currency, amount)) = cost_contribution {
             // Cost-based posting: weight is in the cost currency
-            accumulate!(currency, amount);
+            *residuals.slot(&currency) += amount;
         } else if posting.cost.is_some() {
             // Cost spec exists but has no determinable cost number
             // (e.g., empty `{}`). The CANONICAL weight of a cost-tracked
@@ -1151,29 +279,22 @@ fn residual_weight_into<D: WeightNum>(
             // booking pass will resolve via lot matching, and the
             // interpolation rule (in `interpolate.rs`) accounts for
             // this posting as one cost-unknown for its currency group.
-        } else if let Some(price) = &posting.price {
-            // Price annotation: converts units to the price currency.
-            if let Some(amt) = price.amount.as_ref().and_then(IncompleteAmount::as_amount) {
-                let signed = price_weight_generic::<D>(units.number, amt.number, price.kind)?;
-                accumulate!(amt.currency, signed);
-            } else {
-                // Incomplete or bare-sigil price annotation — can't
-                // calculate a price-currency conversion, fall back to units.
-                accumulate!(units.currency, D::from_decimal(units.number));
-            }
+        } else if let Some(price) = &posting.price
+            && let Some(amt) = price.amount()
+        {
+            *residuals.slot(&amt.currency) +=
+                price_weight(units.number.clone(), amt.number.clone(), price.kind);
         } else {
-            // Simple posting: weight is just the units
-            accumulate!(units.currency, D::from_decimal(units.number));
+            // Simple postings and incomplete prices contribute their units.
+            *residuals.slot(&units.currency) += &units.number;
         }
     }
-
-    Some(())
 }
 
 /// Calculate the residual (imbalance) of a transaction.
 ///
 /// Returns a map of currency -> residual amount.
-/// A balanced transaction has all residuals within tolerance.
+/// A balanced transaction has zero residual in each currency.
 ///
 /// # TLA+ Specification
 ///
@@ -1187,247 +308,38 @@ fn residual_weight_into<D: WeightNum>(
 // clippy::implicit_hasher still fires for a concrete `FxBuildHasher` (it wants
 // the fn generic over `S: BuildHasher`); the explicit fast hasher is the point.
 #[allow(clippy::implicit_hasher)]
-/// Returns `None` if any intermediate sum or product would overflow or round. `None` means "unknown", NOT "balanced" — a caller must escalate to
-/// [`calculate_residual_precise`], which cannot fail. Treating `None` as an
-/// empty map would certify an arbitrarily unbalanced transaction as clean.
-pub fn calculate_residual(transaction: &Transaction) -> Option<FxHashMap<Currency, Decimal>> {
-    residual_weight::<Decimal>(transaction)
+pub fn calculate_residual(transaction: &Transaction) -> FxHashMap<Currency, Number> {
+    let mut residuals =
+        FxHashMap::with_capacity_and_hasher(transaction.postings.len().min(4), Default::default());
+    residual_weight_into(transaction, &mut residuals);
+    residuals
 }
 
-/// Whether [`calculate_residual`] finds every currency's residual exactly
-/// zero (`Some`, every value zero): the balance check's fast tier, which
-/// reports nothing for such a transaction. `false` when the residual leaves
-/// `Decimal`'s range, which is "unknown", never "balanced".
-///
-/// The same computation as `calculate_residual`, summed on the stack rather
-/// than into a map, since only the verdict is read.
+/// Check the same residuals in a stack buffer when only a verdict is needed.
 #[must_use]
 pub(crate) fn residual_is_zero(transaction: &Transaction) -> bool {
-    let mut residuals = InlineResiduals::<Decimal>(smallvec::SmallVec::new());
-    residual_weight_into(transaction, &mut residuals).is_some()
-        && residuals.0.iter().all(|(_, residual)| residual.is_zero())
+    let mut residuals = interpolate::Residuals::default();
+    residual_weight_into(transaction, &mut residuals);
+    residuals.iter().all(|(_, residual)| residual.is_zero())
 }
 
-/// Convert a `rust_decimal::Decimal` to `BigDecimal` for arbitrary-precision arithmetic.
-///
-/// Individual `Decimal` values are representable exactly (≤28 significant digits).
-/// The precision loss only occurs during arithmetic, so converting before operations
-/// preserves full precision.
-fn to_big(d: Decimal) -> BigDecimal {
-    // The canonical conversion lives in core, shared with the weighted-average
-    // escalation (#2353); this crate's precise residual (#1240) uses the same
-    // one so the two cannot drift.
-    rustledger_core::to_bigdecimal(d)
-}
-
-/// Split `value` in the ratio `num / den`, correctly rounded.
-///
-/// Multiply-before-divide is the fast path, and the reason it comes first:
-/// `value * num / den` makes a set of shares covering the whole sum come back
-/// to exactly `value`, where dividing first leaves a residue on each share.
-/// Beancount splits this way and rledger matches it.
-///
-/// The catch is that the intermediate product can leave `Decimal` when the
-/// answer does not — at either end. At the top, splitting `5e14` over `1e15`
-/// of `1e15` gives an ordinary `5e14`, while `value * num` is `5e29`. At the
-/// bottom, `1e-16 * 1e-13` needs 29 decimal places, `checked_mul` rounds it to
-/// zero without failing, and the representable share `1e-19` would come back
-/// `Some(0)`. Whenever the product is not exact, it is formed in `BigDecimal`
-/// instead, divided there, and rounded ONCE into `Decimal`.
-///
-/// # Why not divide first, which is what the budget crate's copy did
-///
-/// Because every reordering underflows on some input, and an underflow does
-/// not fail — it returns a number. `2 * MAX / MAX` is `2`; dividing first gives
-/// `2 / MAX`, about `2.5e-29`, below `Decimal`'s `1e-28` floor, so it rounds to
-/// zero and the share comes back `Some(0)`. Dividing the OTHER operand first
-/// fails the same way on `MAX * 2 / MAX`. Choosing the larger numerator avoids
-/// the outright zero (both quotients cannot underflow at once while the
-/// product overflows) but still keeps as few as ~14 significant digits in the
-/// worst case. Exact-then-round keeps all of them, and only runs when the fast
-/// path's product was not exact.
-///
-/// This is the same underflow class as #2344, where a `checked_div` that
-/// SUCCEEDED returned a zero that could not reproduce its total. Checked
-/// arithmetic catches the top of the range; the bottom has to be designed
-/// out.
-///
-/// # Callers
-///
-/// Two derived this independently before it was shared: the budget accrual
-/// split (`rustledger-budget`) and the per-lot share of a `@@` total price in
-/// this crate's gains (#2346). Both carried the divide-first fallback, so both
-/// carried the underflow.
-///
-/// # Rounding and scale
-///
-/// The slow path rounds to nearest with ties away from zero, which is what
-/// `Decimal::from_str` does; `rust_decimal` arithmetic on the fast path breaks
-/// ties to even. They can only disagree on an exact tie at the 29th
-/// significant digit, one unit in the last place. The one tie that is NOT
-/// left to the fast path is the one whose even neighbor is zero, a share of
-/// exactly half of `1e-28`: that would make a nonzero share zero, so it is
-/// handed to the slow path, which gives `1e-28`.
-///
-/// For an EXACT quotient whose ideal scale is non-negative, both paths give
-/// Python's ideal-exponent scale, `value.scale() + num.scale() - den.scale()`:
-/// `900 * 1 / 1000` is `0.9`, not `rust_decimal`'s `0.90`, and
-/// `100.00 * 1 / 1` keeps its `100.00`. The fast path gets there
-/// through `checked_div_python_scale`; the exact path gets there through
-/// `with_ideal_scale`, the same helper, because `BigDecimal` division does not
-/// reliably do it on its own. The fast path's
-/// scale was previously `rust_decimal`'s, which put invented trailing zeros
-/// into anything that emits a `Decimal` verbatim — the capgains CSV and JSON
-/// exports (#2349).
-///
-/// An INEXACT quotient is a deliberate deviation, not covered by the above.
-/// Python rounds it to its 28-significant-digit context (`100 / 3` is
-/// `33.33333333333333333333333333`); `rust_decimal` keeps as many digits as its
-/// 96-bit mantissa holds, up to 29 (`33.333333333333333333333333333`). That is
-/// more precision, not less, and it is untouched by the ideal-exponent step:
-/// `rust_decimal` never emits a trailing zero on an inexact quotient — none in
-/// 210,563 integer quotients and 103,207 with fractional operands measured —
-/// so there is nothing for the normalization to strip.
-///
-/// A NEGATIVE ideal scale is the other deliberate deviation. It arises when the
-/// divisor is finer than the dividend — a whole-number total split across
-/// fractional lots — and Python then switches to exponent form: `900 * 1 / 1.5`
-/// is `6.0E+2`. `rust_decimal` has no negative scale, so it writes `600`. Same
-/// value; and `600` is what a CSV or JSON consumer expects anyway.
-///
-/// An ideal scale ABOVE 28 — 18-decimal lots sold by a posting written with
-/// one place asks for `18 + 18 - 1 = 35` — is padded to at most
-/// `Decimal::MAX_SCALE`, the most a `Decimal` can validly hold. Python's own
-/// digit count there comes from its 28-digit context rounding the product
-/// before dividing, so the number of trailing zeros can differ; the value
-/// does not.
-///
-/// # Returns
-///
-/// `None` when `den` is zero, or when the correctly rounded result is outside
-/// `Decimal`'s range. Nothing clamps or saturates: a fabricated share presented
-/// as the user's own money is the failure this area exists to avoid.
+/// Allocate a share exactly. A zero denominator has no result.
 #[must_use]
-pub fn prorate(value: Decimal, num: Decimal, den: Decimal) -> Option<Decimal> {
-    use std::str::FromStr;
-
-    if den.is_zero() {
-        return None;
-    }
-    // The fast path is taken only when the product is EXACT. `checked_mul`
-    // does not fail when the product needs more than 28 decimal places or more
-    // than 96 bits — it rounds and returns `Some` anyway, and at the bottom of
-    // the range that rounding is to ZERO: `1e-16 * 1e-13` becomes `0`, and the
-    // share `1e-19` comes back `Some(0)`. An exact product keeps the sum of its
-    // factors' scales (`rust_decimal` does not normalize), so a smaller scale
-    // is the tell. The check can reject an exact product whose trailing zeros
-    // were dropped to fit; that only costs the exact path's time.
-    //
-    // `checked_div_python_scale`, not `checked_div`: `rust_decimal` keeps a
-    // non-minimal scale for an exact quotient (`900 / 1000` is `0.90`), where
-    // Python reduces to the ideal exponent (`0.9`). With the product exact, its
-    // scale IS `value.scale() + num.scale()`, so an exact share lands on
-    // Python's scale for the whole of `value * num / den` (#2349). An inexact
-    // one keeps `rust_decimal`'s precision; see the doc above.
-    //
-    // A ZERO share of a nonzero product falls through too. `rust_decimal`'s
-    // division breaks ties to even, so a quotient of exactly half the `1e-28`
-    // floor rounds to zero: `1e-25 * 0.002 / 4` is `5e-29`, which this path
-    // returned as `0`, a nonzero share flushed to nothing, the same class as
-    // the underflow above. The exact path rounds that tie away from zero, to
-    // `1e-28`. Every other zero quotient is below half the floor, and the
-    // exact path rounds it to zero as well, so the fall-through costs time
-    // only, and only for a zero share.
-    if let Some(share) = value
-        .checked_mul(num)
-        .filter(|p| p.scale() == value.scale() + num.scale())
-        .and_then(|p| {
-            rustledger_core::checked_div_python_scale(p, den)
-                .filter(|share| !share.is_zero() || p.is_zero())
-        })
-    {
-        return Some(share);
-    }
-    // Reached when the product overflowed, was rounded to fit, or divided to
-    // a zero it should not be. Either way
-    // the exact product is formed here and divided, and the result is rounded
-    // once. A share genuinely below `Decimal`'s `1e-28` floor rounds to the
-    // nearest representable value (`6e-29` to `1e-28`, `1e-29` to `0`), which
-    // is correct rounding rather than the silent flush the fast path did.
-    let exact = to_big(value) * to_big(num) / to_big(den);
-    // `to_plain_string`, not `Display`: `Display` switches to exponent form
-    // (`5e+20`), which `Decimal::from_str` accepts today only by coincidence.
-    // Parsing rounds to what `Decimal` can hold, and fails if the magnitude
-    // cannot fit at all — which is exactly the `None` wanted.
-    //
-    let rounded = Decimal::from_str(&exact.to_plain_string()).ok()?;
-    // `BigDecimal`'s division does NOT reliably land on Python's ideal
-    // exponent. It does on small scales — `100.00` keeps its places, `900/1000`
-    // is `0.9` — but `0.500000000000000000 * 1.000000000000000000 /
-    // 2.000000000000000000`, an ordinary 18-decimal token split, comes out `0.25`
-    // where Python gives `0.250000000000000000`. So an EXACT share gets the
-    // ideal scale explicitly, through the same helper `checked_div_python_scale`
-    // uses. An inexact one is left as parsed: normalizing it could strip a
-    // trailing zero that is a significant rounded digit, which Python keeps.
-    if to_big(rounded) == exact {
-        let ideal_scale =
-            i64::from(value.scale()) + i64::from(num.scale()) - i64::from(den.scale());
-        return Some(rustledger_core::with_ideal_scale(rounded, ideal_scale));
-    }
-    Some(rounded)
+pub fn prorate(value: Number, num: Number, den: Number) -> Option<Number> {
+    let places = i64::from(value.scale()) + i64::from(num.scale()) - i64::from(den.scale());
+    (value * num)
+        .checked_div(den)
+        .map(|share| rustledger_core::with_ideal_scale(share, places))
 }
 
-/// Calculate the residual of a transaction using arbitrary-precision arithmetic.
-///
-/// This mirrors [`calculate_residual`] but uses `BigDecimal` to avoid precision loss
-/// when amounts have near-28-digit precision. `rust_decimal` is limited to 28-29
-/// significant digits; this function handles arbitrary precision correctly.
+/// A fully booked transaction must have zero weight in each currency.
 #[must_use]
-#[allow(clippy::implicit_hasher)]
-pub fn calculate_residual_precise(transaction: &Transaction) -> FxHashMap<Currency, BigDecimal> {
-    // `BigDecimal`'s `WeightNum` ops are total, so `residual_weight` cannot
-    // return `None` here. This is the property that makes the Decimal tier's
-    // `None` recoverable rather than fatal.
-    residual_weight::<BigDecimal>(transaction)
-        .expect("BigDecimal arithmetic is unbounded and cannot overflow")
-}
-
-/// Check if a transaction is balanced within the given tolerances
-/// (low-level primitive).
-///
-/// The caller supplies the tolerance map. The validation pipeline does not
-/// call this: it computes tolerances via [`transaction_tolerances`] and
-/// escalates non-zero residuals to [`calculate_residual_precise`] (the
-/// two-tier check from #1240). Pair this with [`transaction_tolerances`] —
-/// not [`calculate_tolerance`] — if you need pipeline-equivalent balancing.
-#[must_use]
-#[allow(clippy::implicit_hasher)]
-pub fn is_balanced(transaction: &Transaction, tolerances: &FxHashMap<Currency, Decimal>) -> bool {
-    // Overflow in the fast tier means this tier has no answer, NOT that the
-    // transaction is unbalanced: accumulation is order-dependent, so postings
-    // of `[+7e28, +7e28, -7e28, -7e28]` overflow the running sum even though
-    // they total exactly zero. Returning `false` is therefore a conservative
-    // under-approximation — it can report a balanced transaction as unbalanced,
-    // never the reverse.
-    //
-    // Acceptable only because this is a low-level primitive that the pipeline
-    // does not use (see the doc above): `validate_transaction_balance`
-    // escalates to `calculate_residual_precise`, which has no ceiling and gets
-    // the exact answer. A caller who needs that must do the same rather than
-    // trust this `false`.
-    let Some(residuals) = calculate_residual(transaction) else {
-        return false;
-    };
-
-    for (currency, residual) in residuals {
-        let tolerance = tolerances.get(&currency).copied().unwrap_or(Decimal::ZERO); // Default 0 (exact balance for integer-only currencies)
-
-        if residual.abs() > tolerance {
-            return false;
-        }
-    }
-
-    true
+pub fn is_balanced(transaction: &Transaction) -> bool {
+    transaction
+        .postings
+        .iter()
+        .all(|p| p.amount().is_some() && p.cost.as_ref().is_none_or(|c| c.number.is_some()))
+        && residual_is_zero(transaction)
 }
 
 /// Normalize total prices (`@@`) to per-unit prices (`@`) on a transaction.
@@ -1448,17 +360,14 @@ pub fn normalize_prices(txn: &mut Transaction) {
         {
             let normalized = match price.amount.as_ref().and_then(IncompleteAmount::as_amount) {
                 Some(total_amount) if !units.number.is_zero() => {
-                    // Checked (#2327 follow-up, found by the widened fuzzer in
-                    // #2340): a total far larger than the unit count makes this
-                    // quotient leave `Decimal`'s range, where a bare `/` PANICS.
-                    // `None` leaves the `@@` price as written, which is what the
-                    // zero-units arm below already does when it cannot convert.
-                    // So does a quotient that underflowed to zero.
-                    rustledger_core::per_unit_price(total_amount.number, units.number).map(
-                        |per_unit| {
-                            PriceAnnotation::unit(Amount::new(per_unit, &total_amount.currency))
-                        },
+                    // Preserve the total when the unit quantity is zero.
+                    rustledger_core::per_unit_price(
+                        total_amount.number.clone(),
+                        units.number.clone(),
                     )
+                    .map(|per_unit| {
+                        PriceAnnotation::unit(Amount::new(per_unit, &total_amount.currency))
+                    })
                 }
                 Some(_) => None, // units.number is zero — leave alone
                 None => {
@@ -1485,7 +394,7 @@ pub fn normalize_prices(txn: &mut Transaction) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
     use rustledger_core::{CostSpec, IncompleteAmount, NaiveDate, Posting, PriceAnnotation};
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
@@ -1502,7 +411,7 @@ mod tests {
         // PerUnit: units × per_unit.
         assert_eq!(
             cost_number_weight(dec!(10), &CostNumber::PerUnit { value: dec!(5.00) }),
-            Some(dec!(50.00)),
+            dec!(50.00),
         );
         // Total: preserved total, sign following units.
         assert_eq!(
@@ -1512,7 +421,7 @@ mod tests {
                     value: dec!(100.00)
                 }
             ),
-            Some(dec!(100.00)),
+            dec!(100.00),
         );
         assert_eq!(
             cost_number_weight(
@@ -1521,23 +430,22 @@ mod tests {
                     value: dec!(100.00)
                 }
             ),
-            Some(dec!(-100.00)),
+            dec!(-100.00),
         );
-        // PerUnitFromTotal: the preserved total EXACTLY — not per_unit × units,
-        // which for 100/3 would give 99.99999... at the 28-digit ceiling.
+        // A recurring unit cost recovers the original total exactly.
         let booked = CostNumber::PerUnitFromTotal(BookedCost {
             per_unit: dec!(100.00) / dec!(3),
             total: dec!(100.00),
         });
-        assert_eq!(cost_number_weight(dec!(3), &booked), Some(dec!(100.00)));
-        assert_eq!(cost_number_weight(dec!(-3), &booked), Some(dec!(-100.00)));
+        assert_eq!(cost_number_weight(dec!(3), &booked), dec!(100.00));
+        assert_eq!(cost_number_weight(dec!(-3), &booked), dec!(-100.00));
         // Compound {a # b}: N·a + b, lump signed with units (#1700).
         let compound = CostNumber::Compound {
             per_unit: dec!(5.00),
             total: dec!(10.00),
         };
-        assert_eq!(cost_number_weight(dec!(10), &compound), Some(dec!(60.00)));
-        assert_eq!(cost_number_weight(dec!(-10), &compound), Some(dec!(-60.00)));
+        assert_eq!(cost_number_weight(dec!(10), &compound), dec!(60.00));
+        assert_eq!(cost_number_weight(dec!(-10), &compound), dec!(-60.00));
     }
 
     /// #1943: a compound `{a # b}` cost weighs what the AUTHOR WROTE.
@@ -1553,8 +461,8 @@ mod tests {
     /// pass and would silently reintroduce cost bases the user never wrote.
     #[test]
     fn compound_cost_uses_the_written_numbers() {
-        use rust_decimal_macros::dec;
         use rustledger_core::CostNumber;
+        use rustledger_core::dec;
         // `{# 9.95}` — per-unit 0, total 9.95, 10 units.
         assert_eq!(
             cost_number_weight(
@@ -1564,7 +472,7 @@ mod tests {
                     total: dec!(9.95),
                 }
             ),
-            Some(dec!(9.95)),
+            dec!(9.95),
             "the weight is the WRITTEN total, not one solved from the residual",
         );
         // `{45.23 # }` — per-unit 45.23, total 0, 20 units.
@@ -1576,7 +484,7 @@ mod tests {
                     total: dec!(0),
                 }
             ),
-            Some(dec!(904.60)),
+            dec!(904.60),
             "a written per-unit stays per-unit; beancount would divide by units",
         );
     }
@@ -1587,26 +495,26 @@ mod tests {
         // `@` per-unit: units × price, sign through units.
         assert_eq!(
             price_weight(dec!(10), dec!(1.50), PriceKind::Unit),
-            Some(dec!(15.00)),
+            dec!(15.00),
         );
         assert_eq!(
             price_weight(dec!(-10), dec!(1.50), PriceKind::Unit),
-            Some(dec!(-15.00)),
+            dec!(-15.00),
         );
         // `@@` total: positive magnitude in source, sign follows units —
         // the #1052 credit-side flip.
         assert_eq!(
             price_weight(dec!(10), dec!(15.00), PriceKind::Total),
-            Some(dec!(15.00)),
+            dec!(15.00),
         );
         assert_eq!(
             price_weight(dec!(-10), dec!(15.00), PriceKind::Total),
-            Some(dec!(-15.00)),
+            dec!(-15.00),
         );
         // Zero units weigh zero for both kinds.
         assert_eq!(
             price_weight(dec!(0), dec!(15.00), PriceKind::Total),
-            Some(dec!(0))
+            dec!(0)
         );
     }
 
@@ -1626,7 +534,7 @@ mod tests {
                 Amount::new(dec!(-50.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
     }
 
@@ -1642,7 +550,7 @@ mod tests {
                 Amount::new(dec!(-45.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         assert_eq!(residual.get("USD"), Some(&dec!(5.00)));
     }
 
@@ -1658,16 +566,11 @@ mod tests {
                 Amount::new(dec!(-50.00), "USD"),
             ));
 
-        let tolerances = calculate_tolerance(&[
-            &Amount::new(dec!(50.00), "USD"),
-            &Amount::new(dec!(-50.00), "USD"),
-        ]);
-
-        assert!(is_balanced(&txn, &tolerances));
+        assert!(is_balanced(&txn));
     }
 
     #[test]
-    fn test_is_balanced_within_tolerance() {
+    fn a_subcent_difference_is_unbalanced() {
         let txn = Transaction::new(date(2024, 1, 15), "Test")
             .with_synthesized_posting(Posting::new(
                 "Expenses:Food",
@@ -1678,77 +581,12 @@ mod tests {
                 Amount::new(dec!(-50.00), "USD"),
             ));
 
-        let tolerances = calculate_tolerance(&[
-            &Amount::new(dec!(50.004), "USD"),
-            &Amount::new(dec!(-50.00), "USD"),
-        ]);
-
-        // 0.004 is within tolerance of 0.005 (scale 2 -> 0.005)
-        assert!(is_balanced(&txn, &tolerances));
-    }
-
-    #[test]
-    fn test_is_balanced_detects_imbalance() {
-        // Mutation guard (#1238): the existing is_balanced tests only
-        // assert the TRUE (balanced) cases, so replacing the whole body
-        // with `true` survived the suite — the balance check could be
-        // wholly broken and no test would notice. Assert the FALSE case.
-        let txn = Transaction::new(date(2024, 1, 15), "Test")
-            .with_synthesized_posting(Posting::new(
-                "Expenses:Food",
-                Amount::new(dec!(50.00), "USD"),
-            ))
-            .with_synthesized_posting(Posting::new(
-                "Assets:Cash",
-                Amount::new(dec!(-49.00), "USD"),
-            ));
-        // Residual is 1.00 USD against zero tolerance — clearly unbalanced.
-        let mut tolerances = FxHashMap::default();
-        tolerances.insert(Currency::from("USD"), Decimal::ZERO);
-        assert!(
-            !is_balanced(&txn, &tolerances),
-            "a 1.00 USD residual with zero tolerance must be detected as unbalanced"
-        );
-    }
-
-    #[test]
-    fn test_is_balanced_at_exact_tolerance_boundary() {
-        // Mutation guard (#1238): the comparison is `residual.abs() >
-        // tolerance`, so a residual EXACTLY at the tolerance is balanced
-        // (strict greater-than). This kills the `>`->`>=` and `>`->`==`
-        // mutants, both of which would wrongly reject the boundary case.
-        let txn = Transaction::new(date(2024, 1, 15), "Test")
-            .with_synthesized_posting(Posting::new(
-                "Expenses:Food",
-                Amount::new(dec!(50.01), "USD"),
-            ))
-            .with_synthesized_posting(Posting::new(
-                "Assets:Cash",
-                Amount::new(dec!(-50.00), "USD"),
-            ));
-        // Residual 0.01 exactly equals the tolerance: balanced under `>`.
-        let mut tolerances = FxHashMap::default();
-        tolerances.insert(Currency::from("USD"), dec!(0.01));
-        assert!(
-            is_balanced(&txn, &tolerances),
-            "a residual exactly at the tolerance must be treated as balanced"
-        );
-    }
-
-    #[test]
-    fn test_calculate_tolerance() {
-        let amounts = [
-            Amount::new(dec!(100), "USD"),    // scale 0 -> tol 0.5
-            Amount::new(dec!(50.00), "USD"),  // scale 2 -> tol 0.005
-            Amount::new(dec!(25.000), "EUR"), // scale 3 -> tol 0.0005
-        ];
-
-        let refs: Vec<&Amount> = amounts.iter().collect();
-        let tolerances = calculate_tolerance(&refs);
-
-        // USD should use the max tolerance (0.5 from scale 0)
-        assert_eq!(tolerances.get("USD"), Some(&dec!(0.5)));
-        assert_eq!(tolerances.get("EUR"), Some(&dec!(0.0005)));
+        assert!(!is_balanced(&txn));
+        let txn = txn.with_synthesized_posting(Posting::auto("Expenses:Rounding"));
+        assert!(!is_balanced(&txn));
+        let booked = interpolate(&txn).unwrap().transaction;
+        assert_eq!(booked.postings[2].amount().unwrap().number, dec!(-0.004));
+        assert!(is_balanced(&booked));
     }
 
     // =========================================================================
@@ -1774,7 +612,7 @@ mod tests {
                 Amount::new(dec!(-1500.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Cost posting contributes 10 * 150 = 1500 USD
         // Cash posting contributes -1500 USD
         // Residual should be 0
@@ -1783,15 +621,8 @@ mod tests {
         assert_eq!(residual.get("AAPL"), None);
     }
 
-    /// Fitness function: the fast (`Decimal`) and precise (`BigDecimal`) residual
-    /// paths now share one generic engine ([`residual_weight`]), so they must
-    /// produce equal residuals per currency. Guards against a future
-    /// re-specialization of one path drifting from the other. Exercises every
-    /// weight arm in a single transaction.
     #[test]
-    fn fast_and_precise_residual_agree_across_weight_arms() {
-        use std::str::FromStr;
-
+    fn exact_residual_across_weight_arms() {
         let txn = Transaction::new(date(2024, 1, 15), "Every weight arm")
             // per-unit cost
             .with_synthesized_posting(
@@ -1822,24 +653,10 @@ mod tests {
             // simple
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-12.34), "USD")));
 
-        let fast = calculate_residual(&txn).expect("fixture fits in Decimal");
-        let precise = calculate_residual_precise(&txn);
-
-        assert_eq!(
-            fast.len(),
-            precise.len(),
-            "fast {fast:?} and precise {precise:?} cover different currency sets"
-        );
-        for (currency, fval) in &fast {
-            let pval = precise.get(currency).expect("currency present in precise");
-            // Compare via the precise value's string form parsed back to Decimal
-            // (exact for these values) — avoids BigDecimal scale-sensitive `==`.
-            let pval_as_dec = Decimal::from_str(&pval.to_string()).unwrap();
-            assert_eq!(
-                *fval, pval_as_dec,
-                "fast and precise residual disagree for {currency}: {fval} vs {pval}"
-            );
-        }
+        let residual = calculate_residual(&txn);
+        assert_eq!(residual.len(), 2);
+        assert_eq!(residual["USD"], dec!(1037.66));
+        assert_eq!(residual["EUR"], dec!(-59));
     }
 
     /// Test residual calculation with total cost.
@@ -1861,7 +678,7 @@ mod tests {
                 Amount::new(dec!(-1500.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Total cost posting contributes 1500 * signum(10) = 1500 USD
         // Cash posting contributes -1500 USD
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
@@ -1885,7 +702,7 @@ mod tests {
                 Amount::new(dec!(1500.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Total cost with negative units: 1500 * signum(-10) = -1500 USD
         // Cash posting contributes +1500 USD
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
@@ -1904,7 +721,7 @@ mod tests {
             )
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-10), "AAPL")));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Empty cost spec posting doesn't contribute, only the second posting does
         assert_eq!(residual.get("AAPL"), Some(&dec!(-10)));
     }
@@ -1933,38 +750,13 @@ mod tests {
             )
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(1500), "USD")));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Pre-fix: residual[USD] = 0 (price-as-weight contributed
         // -1500, cancelling cash's +1500).
         // Post-fix: residual[USD] = +1500 (cost-unknown skipped, only
         // cash contributes; the residual stays open for booking-pass
         // lot matching to resolve via cost basis).
         assert_eq!(residual.get("USD"), Some(&dec!(1500)));
-    }
-
-    /// Companion to the previous test for the `BigDecimal` variant.
-    /// Same fix, same semantics.
-    #[test]
-    fn test_calculate_residual_precise_empty_cost_spec_with_price_skips_not_uses_price() {
-        use bigdecimal::BigDecimal;
-        use std::str::FromStr;
-
-        let txn = Transaction::new(date(2024, 1, 15), "Sale, empty cost + price")
-            .with_synthesized_posting(
-                Posting::new("Assets:Stock", Amount::new(dec!(-10), "HOOL"))
-                    .with_cost(CostSpec::empty())
-                    .with_price(rustledger_core::PriceAnnotation::unit(Amount::new(
-                        dec!(150),
-                        "USD",
-                    ))),
-            )
-            .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(1500), "USD")));
-
-        let residual = calculate_residual_precise(&txn);
-        assert_eq!(
-            residual.get("USD"),
-            Some(&BigDecimal::from_str("1500").unwrap())
-        );
     }
 
     // =========================================================================
@@ -1982,7 +774,7 @@ mod tests {
             )
             .with_synthesized_posting(Posting::new("Assets:EUR", Amount::new(dec!(85.00), "EUR")));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Price posting: |-100| * 0.85 * signum(-100) = -85 EUR
         // EUR posting: +85 EUR
         // Total: 0 EUR
@@ -2001,7 +793,7 @@ mod tests {
             )
             .with_synthesized_posting(Posting::new("Assets:EUR", Amount::new(dec!(85.00), "EUR")));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Total price: 85 * signum(-100) = -85 EUR
         // EUR posting: +85 EUR
         assert_eq!(residual.get("EUR"), Some(&dec!(0)));
@@ -2020,7 +812,7 @@ mod tests {
                 Amount::new(dec!(-100.30), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Price posting: |85| * 1.18 * signum(85) = 100.30 USD
         // USD posting: -100.30 USD
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
@@ -2040,7 +832,7 @@ mod tests {
             )
             .with_synthesized_posting(Posting::new("Assets:EUR", Amount::new(dec!(85.00), "EUR")));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         assert_eq!(residual.get("EUR"), Some(&dec!(0)));
     }
 
@@ -2058,7 +850,7 @@ mod tests {
             )
             .with_synthesized_posting(Posting::new("Assets:EUR", Amount::new(dec!(85.00), "EUR")));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         assert_eq!(residual.get("EUR"), Some(&dec!(0)));
     }
 
@@ -2076,7 +868,7 @@ mod tests {
                 Amount::new(dec!(-100.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Falls back to units since no currency in incomplete amount
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
     }
@@ -2095,7 +887,7 @@ mod tests {
                 Amount::new(dec!(-100.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
     }
 
@@ -2112,7 +904,7 @@ mod tests {
                 Amount::new(dec!(-100.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Falls back to units
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
     }
@@ -2130,7 +922,7 @@ mod tests {
                 Amount::new(dec!(-100.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
     }
 
@@ -2160,7 +952,7 @@ mod tests {
                 Amount::new(dec!(-1510.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // 10 * 150 + 10 - 1510 = 0
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
     }
@@ -2189,7 +981,7 @@ mod tests {
                 Amount::new(dec!(-250.00), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Stock posting with cost: -10 * 150 = -1500 USD (cost takes precedence)
         // Cash: +1750 USD
         // Gains: -250 USD
@@ -2228,7 +1020,7 @@ mod tests {
                 Amount::new(dec!(-500.00), "EUR"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
         assert_eq!(residual.get("EUR"), Some(&dec!(0)));
     }
@@ -2243,7 +1035,7 @@ mod tests {
             ))
             .with_synthesized_posting(Posting::auto("Assets:Cash")); // No units
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Only the complete posting is counted
         assert_eq!(residual.get("USD"), Some(&dec!(50.00)));
     }
@@ -2277,7 +1069,7 @@ mod tests {
                 Amount::new(dec!(-1000), "USD"),
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Cost posting should contribute 10 * 100 = 1000 USD (inferred from other posting)
         // Equity posting contributes -1000 USD
         // Residual should be 0
@@ -2303,7 +1095,7 @@ mod tests {
             )
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-1000), "USD")));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         assert_eq!(residual.get("USD"), Some(&dec!(0)));
     }
 
@@ -2324,7 +1116,7 @@ mod tests {
                 Amount::new(dec!(-1000), "USD"), // USD posting
             ));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Should use EUR (explicit) not USD (from other posting)
         assert_eq!(residual.get("EUR"), Some(&dec!(1000)));
         assert_eq!(residual.get("USD"), Some(&dec!(-1000)));
@@ -2345,7 +1137,7 @@ mod tests {
             )
             .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-1000), "USD")));
 
-        let residual = calculate_residual(&txn).expect("fixture fits in Decimal");
+        let residual = calculate_residual(&txn);
         // Should use EUR (from price annotation) not USD (from other posting)
         assert_eq!(residual.get("EUR"), Some(&dec!(1000)));
         assert_eq!(residual.get("USD"), Some(&dec!(-1000)));
@@ -2408,612 +1200,5 @@ mod tests {
 
         let inferred = infer_cost_currency_from_postings(&txn);
         assert_eq!(inferred.as_deref(), Some("JPY"));
-    }
-
-    /// #2554: the cost/price tolerance accumulated with bare `*` and `+=`.
-    /// Twenty-two postings at a price of `MAX` sum `22 x 0.05 x MAX`, and
-    /// one posting under a large multiplier overflows its own product: both
-    /// panicked. Each product is past `MAX`; since #2717 each is capped at
-    /// beancount's `MAXIMUM_TOLERANCE`, so the sum is `22 x 0.5`.
-    #[test]
-    fn cost_tolerance_past_the_range_clamps_instead_of_panicking() {
-        let price = |n: Decimal| PriceAnnotation {
-            kind: rustledger_core::PriceKind::Unit,
-            amount: Some(IncompleteAmount::Complete(Amount::new(n, "USD"))),
-        };
-        let at = |units: Decimal, p: Decimal| {
-            Posting::new("Assets:Stock", Amount::new(units, "CORP")).with_price(price(p))
-        };
-        let defaults = FxHashMap::default();
-        let opts = |multiplier| ToleranceOptions {
-            multiplier,
-            infer_from_cost: true,
-            defaults: &defaults,
-        };
-        let usd = Currency::from("USD");
-
-        let mut many = Transaction::new(NaiveDate::default(), "many");
-        for i in 0..22 {
-            let units = if i % 2 == 0 { dec!(0.1) } else { dec!(-0.1) };
-            many = many.with_synthesized_posting(at(units, Decimal::MAX));
-        }
-        assert_eq!(
-            transaction_tolerances(&many, &opts(dec!(0.5)))[&usd],
-            dec!(11)
-        );
-    }
-
-    /// #2685: `inferred_tolerance_default "*"` is beancount's FALLBACK, not a
-    /// floor. `*:0.05` leaves a currency written to cents at 0.005 (so a
-    /// 0.04 residual fails, as bean-check reports it), reaches a currency
-    /// written only in integers, and loses to a named default; a currency
-    /// mentioned only as a price or cost currency gets it too.
-    #[test]
-    fn the_wildcard_default_is_a_fallback_not_a_floor() {
-        let usd = Currency::from("USD");
-        let eur = Currency::from("EUR");
-        let tolerances = |defaults: &[(&str, Decimal)], txn: &Transaction| {
-            let defaults: FxHashMap<String, Decimal> = defaults
-                .iter()
-                .map(|(c, d)| ((*c).to_string(), *d))
-                .collect();
-            transaction_tolerances(
-                txn,
-                &ToleranceOptions {
-                    multiplier: dec!(0.5),
-                    infer_from_cost: false,
-                    defaults: &defaults,
-                },
-            )
-        };
-        let txn = |a: Amount, b: Amount| {
-            Transaction::new(NaiveDate::default(), "t")
-                .with_synthesized_posting(Posting::new("Assets:A", a))
-                .with_synthesized_posting(Posting::new("Assets:B", b))
-        };
-        let cents = txn(
-            Amount::new(dec!(10.00), "USD"),
-            Amount::new(dec!(-9.96), "USD"),
-        );
-        let whole = txn(Amount::new(dec!(10), "USD"), Amount::new(dec!(-10), "USD"));
-
-        // Inferred 0.005 stands; the wildcard does not raise it.
-        assert_eq!(tolerances(&[("*", dec!(0.05))], &cents)[&usd], dec!(0.005));
-        // Nothing inferred: the wildcard is the tolerance.
-        assert_eq!(tolerances(&[("*", dec!(0.05))], &whole)[&usd], dec!(0.05));
-        // A named default floors, and beats the wildcard where nothing is inferred.
-        assert_eq!(
-            tolerances(&[("*", dec!(0.05)), ("USD", dec!(0.02))], &cents)[&usd],
-            dec!(0.02)
-        );
-        assert_eq!(
-            tolerances(&[("*", dec!(0.05)), ("USD", dec!(0.001))], &whole)[&usd],
-            dec!(0.001)
-        );
-        // A named default for a currency the transaction never mentions is
-        // not in the map (beancount seeds only the currencies it has seen).
-        assert!(!tolerances(&[("EUR", dec!(0.02))], &cents).contains_key(&eur));
-
-        // A currency mentioned only as a price currency gets the wildcard.
-        let priced = Transaction::new(NaiveDate::default(), "p")
-            .with_synthesized_posting(
-                Posting::new("Assets:Eur", Amount::new(dec!(-5), "EUR")).with_price(
-                    PriceAnnotation {
-                        kind: rustledger_core::PriceKind::Unit,
-                        amount: Some(IncompleteAmount::Complete(Amount::new(dec!(2), "USD"))),
-                    },
-                ),
-            )
-            .with_synthesized_posting(Posting::new("Assets:Stock", Amount::new(dec!(1), "GGG")));
-        assert_eq!(tolerances(&[("*", dec!(0.05))], &priced)[&usd], dec!(0.05));
-    }
-
-    /// The product alone: `0.1 x 1,000,000 x 9e23` is `9e28`, past `MAX`,
-    /// and capped at 0.5 (#2717) without panicking.
-    #[test]
-    fn one_cost_tolerance_product_past_the_range_clamps() {
-        let price = |n: Decimal| PriceAnnotation {
-            kind: rustledger_core::PriceKind::Unit,
-            amount: Some(IncompleteAmount::Complete(Amount::new(n, "USD"))),
-        };
-        let defaults = FxHashMap::default();
-        let opts = ToleranceOptions {
-            multiplier: dec!(1000000),
-            infer_from_cost: true,
-            defaults: &defaults,
-        };
-        let one = Transaction::new(NaiveDate::default(), "one").with_synthesized_posting(
-            Posting::new("Assets:Stock", Amount::new(dec!(0.1), "CORP"))
-                .with_price(price(dec!(900000000000000000000000))),
-        );
-        assert_eq!(
-            transaction_tolerances(&one, &opts)[&Currency::from("USD")],
-            dec!(0.5)
-        );
-    }
-
-    /// #2582: the issue's transaction. `1.00 CORP @ 1.23456789012345678901234567
-    /// USD` has an exact cost tolerance of `0.005 x` the price,
-    /// `0.00617283945061728394506172835`, one digit more than a `Decimal`
-    /// holds. `checked_mul` rounded it UP to `...7284`, so a residual `5e-30`
-    /// past the true tolerance passed. It is rounded down now.
-    #[test]
-    fn a_cost_tolerance_needing_a_29th_digit_rounds_down() {
-        let defaults = FxHashMap::default();
-        let opts = ToleranceOptions {
-            multiplier: dec!(0.5),
-            infer_from_cost: true,
-            defaults: &defaults,
-        };
-        let txn = Transaction::new(NaiveDate::default(), "t")
-            .with_synthesized_posting(
-                Posting::new("Assets:Stock", Amount::new(dec!(1.00), "CORP")).with_price(
-                    PriceAnnotation::unit(Amount::new(dec!(1.23456789012345678901234567), "USD")),
-                ),
-            )
-            .with_synthesized_posting(Posting::new(
-                "Assets:Cash",
-                Amount::new(dec!(-1.2283950506728395050672839416), "USD"),
-            ));
-        let tolerance = transaction_tolerances(&txn, &opts)[&Currency::from("USD")];
-        assert_eq!(tolerance.to_string(), "0.0061728394506172839450617283");
-    }
-
-    /// #2582 review: interpolation's grid takes the tolerance rounded to
-    /// NEAREST. The exact `0.005 x 0.9999999999999999999999999999` needs 31
-    /// digits; floored it is `0.0049999…9`, whose doubled last digit is in the
-    /// 28th place, so an auto-posting went unquantized
-    /// (`-0.9999999999999999999999999999`) where main and beancount book
-    /// `-1.00`. The balance check keeps the floor.
-    #[test]
-    fn the_interpolation_grid_rounds_a_long_tolerance_to_nearest() {
-        let defaults = FxHashMap::default();
-        let opts = ToleranceOptions {
-            multiplier: dec!(0.5),
-            infer_from_cost: true,
-            defaults: &defaults,
-        };
-        let txn = Transaction::new(NaiveDate::default(), "t")
-            .with_synthesized_posting(
-                Posting::new("Assets:Stock", Amount::new(dec!(1.00), "CORP")).with_price(
-                    PriceAnnotation::unit(Amount::new(dec!(0.9999999999999999999999999999), "USD")),
-                ),
-            )
-            .with_synthesized_posting(Posting::auto("Assets:Cash"));
-        let usd = Currency::from("USD");
-        assert_eq!(
-            transaction_tolerances(&txn, &opts)[&usd].to_string(),
-            "0.0049999999999999999999999999"
-        );
-        assert_eq!(
-            interpolation_tolerances(&txn, &opts).grid.expect("rounded")[&usd].to_string(),
-            "0.0050000000000000000000000000"
-        );
-        let booked = crate::interpolate_with_tolerances(&txn, &opts).expect("interpolates");
-        let cash = booked.transaction.postings[1].amount().expect("filled");
-        assert_eq!(cash.number, dec!(-1.00));
-    }
-
-    /// A transaction whose cost tolerance needs a 29th digit, priced at
-    /// `price`, under `multiplier`, beside an optional `other` USD posting and
-    /// an auto-posting: its floored tolerance and the cash interpolation books.
-    fn floored_tolerance_case(
-        multiplier: Decimal,
-        price: Decimal,
-        other: Option<Decimal>,
-    ) -> (Decimal, Decimal) {
-        let defaults = FxHashMap::default();
-        let opts = ToleranceOptions {
-            multiplier,
-            infer_from_cost: true,
-            defaults: &defaults,
-        };
-        let mut txn = Transaction::new(NaiveDate::default(), "t").with_synthesized_posting(
-            Posting::new("Assets:Stock", Amount::new(dec!(1.00), "CORP"))
-                .with_price(PriceAnnotation::unit(Amount::new(price, "USD"))),
-        );
-        if let Some(n) = other {
-            txn = txn.with_synthesized_posting(Posting::new("Assets:Other", Amount::new(n, "USD")));
-        }
-        txn = txn.with_synthesized_posting(Posting::auto("Assets:Cash"));
-        let tolerance = transaction_tolerances(&txn, &opts)[&Currency::from("USD")];
-        let booked = crate::interpolate_with_tolerances(&txn, &opts).expect("interpolates");
-        let cash = booked
-            .transaction
-            .postings
-            .last()
-            .unwrap()
-            .amount()
-            .unwrap()
-            .number;
-        (tolerance, cash)
-    }
-
-    /// #2582 review: a floored tolerance still quantizes on the grid of the
-    /// nearest one. `0.005 x 0.99…9` (28 nines) floors to `0.0049999…9`,
-    /// which alone quantizes nothing; the auto-posting books `-1.00`, as main
-    /// and beancount book it.
-    #[test]
-    fn a_floored_tolerance_quantizes_on_the_nearest_grid() {
-        let (tolerance, cash) =
-            floored_tolerance_case(dec!(0.5), dec!(0.9999999999999999999999999999), None);
-        assert_eq!(tolerance.to_string(), "0.0049999999999999999999999999");
-        assert_eq!(cash, dec!(-1.00));
-    }
-
-    /// #2582 review, second round: on that grid the quantized amount can miss
-    /// the floored tolerance by a unit. Under multiplier 0.25 the cash solves
-    /// to `-2.0050000000000000000000000000`; cents give `-2.00`, a residual of
-    /// exactly `0.005` against a tolerance of `0.0049999…9`, which the
-    /// validator refuses (E3001) though no number in it was written by the
-    /// author. It is left unquantized instead, and balances.
-    #[test]
-    fn a_quantized_amount_never_misses_the_floored_tolerance() {
-        let (tolerance, cash) = floored_tolerance_case(
-            dec!(0.25),
-            dec!(1.9999999999999999999999999999),
-            Some(dec!(0.0050000000000000000000000001)),
-        );
-        assert_eq!(tolerance.to_string(), "0.0049999999999999999999999999");
-        let residual =
-            dec!(1.9999999999999999999999999999) + dec!(0.0050000000000000000000000001) + cash;
-        assert!(
-            residual.abs() <= tolerance,
-            "residual {residual} past {tolerance}"
-        );
-    }
-
-    /// #2582 review, third round: a tolerance exact at 28 places is not
-    /// floored, and quantizes nothing, as on main and in beancount.
-    /// `0.01 x 3 x 0.33…3` (26 threes) is exactly `0.0099999999999999999999999999`.
-    #[test]
-    fn an_exact_28_place_tolerance_quantizes_nothing() {
-        let (tolerance, cash) =
-            floored_tolerance_case(dec!(3), dec!(0.33333333333333333333333333), None);
-        assert_eq!(tolerance.to_string(), "0.0099999999999999999999999999");
-        assert_eq!(cash.to_string(), "-0.3333333333333333333333333300");
-    }
-
-    /// Book `postings` (each `(account, units, commodity, price or None)`)
-    /// plus an auto-posting to `Assets:Cash`, with `infer_tolerance_from_cost`
-    /// at the default multiplier. Returns the balance check's USD tolerance,
-    /// the cash amount booked, and the residual it leaves.
-    fn book_with_cash(
-        postings: &[(&str, Decimal, &str, Option<Decimal>)],
-    ) -> (Decimal, Decimal, Decimal) {
-        let defaults = FxHashMap::default();
-        let opts = ToleranceOptions {
-            multiplier: dec!(0.5),
-            infer_from_cost: true,
-            defaults: &defaults,
-        };
-        let mut txn = Transaction::new(NaiveDate::default(), "t");
-        let mut weight = Decimal::ZERO;
-        for &(account, units, commodity, price) in postings {
-            let mut posting = Posting::new(account, Amount::new(units, commodity));
-            if let Some(p) = price {
-                posting = posting.with_price(PriceAnnotation::unit(Amount::new(p, "USD")));
-                weight += units * p;
-            } else {
-                weight += units;
-            }
-            txn = txn.with_synthesized_posting(posting);
-        }
-        txn = txn.with_synthesized_posting(Posting::auto("Assets:Cash"));
-        let tolerance = transaction_tolerances(&txn, &opts)[&Currency::from("USD")];
-        let booked = crate::interpolate_with_tolerances(&txn, &opts).expect("interpolates");
-        let cash = booked
-            .transaction
-            .postings
-            .last()
-            .unwrap()
-            .amount()
-            .unwrap()
-            .number;
-        (tolerance, cash, weight + cash)
-    }
-
-    /// #2582 review, round 4: the bound is the balance check's tolerance
-    /// itself, not one guessed from the grid's scale. Here the nearest
-    /// tolerance is `50` at scale 27 (the parser re-rounds past the
-    /// mantissa), a whole unit at that scale above the floor; quantizing the
-    /// cash to hundreds missed the floor by that unit, an E3001.
-    #[test]
-    fn the_bound_is_the_floored_tolerance_whatever_its_scale() {
-        let (tolerance, _, residual) = book_with_cash(&[
-            (
-                "Assets:Stock",
-                dec!(1.00),
-                "CORP",
-                Some(dec!(9999.999999999999999999999999)),
-            ),
-            (
-                "Assets:Stock",
-                dec!(1.00),
-                "XYZ",
-                Some(dec!(0.0000000000000000000000009995)),
-            ),
-            ("Assets:Other", dec!(50), "USD", None),
-        ]);
-        assert!(
-            residual.abs() <= tolerance,
-            "residual {residual} past {tolerance}"
-        );
-    }
-
-    /// #2582 review, round 4: a tolerance exact at 28 places quantizes as on
-    /// main and in beancount, half-grid residual included: `0.1 x 0.5 x 0.1`
-    /// is exactly `0.005` at scale 28, and the cash books `-0.10`.
-    #[test]
-    fn an_exact_28_place_tolerance_quantizes_as_before() {
-        let (_, cash, _) = book_with_cash(&[
-            (
-                "Assets:Stock",
-                dec!(1.0),
-                "CORP",
-                Some(dec!(0.1000000000000000000000000000)),
-            ),
-            ("Assets:Other", dec!(0.005), "USD", None),
-        ]);
-        assert_eq!(cash, dec!(-0.10));
-    }
-
-    /// The units tolerance `quantum x tolerance_multiplier` rounds down too:
-    /// with a multiplier written to 28 places, `0.01 x` it needs 30, and a
-    /// bare `*` rounded `...5` up (#2582).
-    #[test]
-    fn a_units_tolerance_needing_more_digits_rounds_down() {
-        let defaults = FxHashMap::default();
-        let opts = ToleranceOptions {
-            multiplier: dec!(0.5555555555555555555555555555),
-            infer_from_cost: false,
-            defaults: &defaults,
-        };
-        let txn = Transaction::new(NaiveDate::default(), "t")
-            .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(1.00), "USD")))
-            .with_synthesized_posting(Posting::auto("Equity:Opening"));
-        let tolerance = transaction_tolerances(&txn, &opts)[&Currency::from("USD")];
-        // Exact: 0.005555555555555555555555555555.
-        assert_eq!(tolerance.to_string(), "0.0055555555555555555555555555");
-    }
-
-    /// Each cost shape contributes what beancount's `infer_tolerances` gives
-    /// its `Cost` or `CostSpec`, capped at `MAXIMUM_TOLERANCE` (#2717).
-    #[test]
-    fn a_cost_contribution_is_beancounts_capped_minimum() {
-        use rustledger_core::{BookedCost, CostNumber};
-        // Units written to tenths: 0.1 x 0.5 = 0.05.
-        let contribution = |number: Option<CostNumber>| {
-            cost_contribution(dec!(0.1), dec!(0.5), number.as_ref()).value(ToleranceRounding::Down)
-        };
-        let per_unit = |value| Some(CostNumber::PerUnit { value });
-        assert_eq!(contribution(per_unit(dec!(2))), dec!(0.1));
-        assert_eq!(contribution(per_unit(dec!(100000))), dec!(0.5));
-        // Past `Decimal`'s range, and still the cap, exactly.
-        let huge = cost_contribution(dec!(0.1), dec!(0.5), per_unit(Decimal::MAX).as_ref());
-        assert!(
-            matches!(huge, ToleranceSum::Fast(v) if v == dec!(0.5)),
-            "{huge:?}"
-        );
-        // A booked total cost: its per-unit number, a `Cost`'s.
-        let booked = BookedCost::new(dec!(200), dec!(300), dec!(1.5));
-        assert_eq!(
-            contribution(Some(CostNumber::PerUnitFromTotal(booked))),
-            dec!(0.5)
-        );
-        // `{{T}}` as written is beancount's `number_per = 0`, `number_total = T`.
-        assert_eq!(
-            contribution(Some(CostNumber::Total { value: dec!(300) })),
-            dec!(0)
-        );
-        // `{a # b}`: the minimum; an omitted side (parsed as zero) is skipped.
-        let compound = |per_unit, total| Some(CostNumber::Compound { per_unit, total });
-        assert_eq!(contribution(compound(dec!(2), dec!(3))), dec!(0.1));
-        assert_eq!(contribution(compound(dec!(0), dec!(3))), dec!(0.15));
-        assert_eq!(contribution(compound(dec!(3), dec!(0))), dec!(0.15));
-        // `{0 # 0}`: both sides count as omitted, so this is the `{USD}`
-        // case — the cap, where beancount gives 0 (the deliberate
-        // divergence above, taken twice).
-        assert_eq!(contribution(compound(dec!(0), dec!(0))), dec!(0.5));
-        // `{USD}`: no number at all, so the cap itself.
-        assert_eq!(contribution(None), dec!(0.5));
-        // A negative cost is not raised to anything (beancount's `min`).
-        assert_eq!(contribution(per_unit(dec!(-100))), dec!(-5));
-    }
-
-    /// A price contributes its per-unit price, capped; `@@` is divided by the
-    /// units first, as beancount's parser divides it.
-    #[test]
-    fn a_price_contribution_is_per_unit_and_capped() {
-        use rustledger_core::PriceKind;
-        let contribution = |kind, number, units| {
-            price_contribution(dec!(0.1), dec!(0.5), kind, number, units)
-                .value(ToleranceRounding::Down)
-        };
-        assert_eq!(contribution(PriceKind::Unit, dec!(2), dec!(1.5)), dec!(0.1));
-        assert_eq!(
-            contribution(PriceKind::Unit, dec!(20), dec!(1.5)),
-            dec!(0.5)
-        );
-        assert_eq!(
-            contribution(PriceKind::Total, dec!(3), dec!(-1.5)),
-            dec!(0.1)
-        );
-        assert_eq!(
-            contribution(PriceKind::Total, dec!(300), dec!(1.5)),
-            dec!(0.5)
-        );
-        assert_eq!(contribution(PriceKind::Total, dec!(3), dec!(0.0)), dec!(0));
-        // A quotient with no `Decimal` (too small), divided exactly instead.
-        let tiny = contribution(
-            PriceKind::Total,
-            dec!(0.0000000000000000000000000001),
-            dec!(1000.0),
-        );
-        assert_eq!(tiny, Decimal::ZERO);
-        // Too large: the cap.
-        assert_eq!(
-            contribution(PriceKind::Total, Decimal::MAX, dec!(0.0000000001)),
-            dec!(0.5)
-        );
-    }
-
-    /// The cap is on each contribution, not on the currency's sum.
-    #[test]
-    fn capped_contributions_sum_per_currency() {
-        let defaults = FxHashMap::default();
-        let opts = ToleranceOptions {
-            multiplier: dec!(0.5),
-            infer_from_cost: true,
-            defaults: &defaults,
-        };
-        let at_cost = |account: &str, currency: &str| {
-            Posting::new(account, Amount::new(dec!(1.0), currency)).with_cost(
-                CostSpec::empty()
-                    .with_number(rustledger_core::CostNumber::PerUnit { value: dec!(100) })
-                    .with_currency("USD"),
-            )
-        };
-        let txn = Transaction::new(NaiveDate::default(), "t")
-            .with_synthesized_posting(at_cost("Assets:A", "X"))
-            .with_synthesized_posting(at_cost("Assets:B", "Y"))
-            .with_synthesized_posting(
-                Posting::new("Assets:C", Amount::new(dec!(1.0), "Z"))
-                    .with_price(PriceAnnotation::unit(Amount::new(dec!(100), "USD"))),
-            )
-            .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-300), "USD")));
-        assert_eq!(
-            transaction_tolerances(&txn, &opts)[&Currency::from("USD")],
-            dec!(1.5)
-        );
-    }
-
-    /// A sum that leaves the range and comes back is exact, not clamped:
-    /// `MAX + MAX - MAX` is `MAX`, and `MAX + MAX - MAX - 1` is `MAX - 1`.
-    #[test]
-    fn tolerance_sum_recovers_an_in_range_total_exactly() {
-        let mut sum = ToleranceSum::default();
-        sum.add_product(Decimal::MAX, Decimal::ONE, Decimal::ONE);
-        sum.add_product(Decimal::MAX, Decimal::ONE, Decimal::ONE);
-        sum.add_product(Decimal::MAX, Decimal::ONE, Decimal::NEGATIVE_ONE);
-        sum.add_product(Decimal::ONE, Decimal::ONE, Decimal::NEGATIVE_ONE);
-        assert_eq!(
-            sum.value(ToleranceRounding::Down),
-            Decimal::MAX - Decimal::ONE
-        );
-
-        let mut negative = ToleranceSum::default();
-        negative.add_product(Decimal::MAX, Decimal::ONE, Decimal::NEGATIVE_ONE);
-        negative.add_product(Decimal::MAX, Decimal::ONE, Decimal::NEGATIVE_ONE);
-        assert_eq!(negative.value(ToleranceRounding::Down), -Decimal::MAX);
-    }
-
-    /// The tolerance a `ToleranceSum` hands out is never LOOSER than the exact
-    /// sum it stands for (#2554, robcohen's decision on the cap). The balance
-    /// check is `|residual| <= tolerance`, so a value at or below the exact
-    /// sum can only turn a pass into a failure, never a failure into a pass --
-    /// against booking's `Decimal` residuals and the validator's exact
-    /// `BigDecimal` one alike.
-    ///
-    /// Two ways out of the exact sum: the cap at `±MAX`, and parsing an
-    /// in-range sum back into a `Decimal`, which ROUNDS to nearest. The second
-    /// rounded `MAX - 0.4` up to `MAX`, a tolerance 0.4 wider than the true
-    /// one (independent review of #2554).
-    #[test]
-    fn a_tolerance_is_never_looser_than_its_exact_sum() {
-        let big = |d: Decimal| rustledger_core::to_bigdecimal(d);
-        let max = Decimal::MAX;
-        let tenth = dec!(0.1);
-        // (tolerance, rate) contributions, each run through the sum.
-        let cases: Vec<Vec<(Decimal, Decimal)>> = vec![
-            // Past the range: capped at MAX.
-            vec![(max, Decimal::ONE), (max, Decimal::ONE)],
-            vec![(tenth, max); 11],
-            // Past the range and back in, landing on a sum with more digits
-            // than a `Decimal` holds, rounding UP and rounding down.
-            vec![
-                (max, Decimal::ONE),
-                (max, Decimal::ONE),
-                (max, Decimal::NEGATIVE_ONE),
-                (dec!(0.4), Decimal::NEGATIVE_ONE),
-            ],
-            vec![
-                (max, Decimal::ONE),
-                (max, Decimal::ONE),
-                (max, Decimal::NEGATIVE_ONE),
-                (dec!(0.6), Decimal::NEGATIVE_ONE),
-            ],
-            // Back in range with a long fraction.
-            vec![
-                (max, Decimal::ONE),
-                (max, Decimal::ONE),
-                (max, Decimal::NEGATIVE_ONE),
-                (max, Decimal::NEGATIVE_ONE),
-                (dec!(1.0000000000000000000000000001), dec!(0.7)),
-                (dec!(0.0000000000000000000000000001), dec!(0.5)),
-            ],
-            // A negative sum: no residual passes it, capped or not.
-            vec![(max, Decimal::NEGATIVE_ONE), (max, Decimal::NEGATIVE_ONE)],
-            vec![
-                (max, Decimal::ONE),
-                (max, Decimal::NEGATIVE_ONE),
-                (max, Decimal::NEGATIVE_ONE),
-                (dec!(0.4), Decimal::ONE),
-            ],
-            // Ordinary sums stay exact.
-            vec![(dec!(0.005), dec!(101.25)), (dec!(0.05), dec!(3))],
-            // In range, but the product needs a 29th digit: `checked_mul`
-            // rounded it UP, a unit in the 28th place past the exact
-            // `0.00617283945061728394506172835` (#2582).
-            vec![(dec!(0.005), dec!(1.23456789012345678901234567))],
-            // And the sum: two products exact alone, their sum rounded up.
-            vec![
-                (dec!(1), dec!(4.0000000000000000000000000007)),
-                (dec!(1), dec!(4)),
-            ],
-        ];
-        for contributions in cases {
-            let mut sum = ToleranceSum::default();
-            let mut exact = BigDecimal::from(0);
-            for &(tolerance, rate) in &contributions {
-                sum.add_product(tolerance, Decimal::ONE, rate);
-                exact += big(tolerance) * big(rate);
-            }
-            let value = sum.value(ToleranceRounding::Down);
-            // A negative sum is capped at `-MAX`, above it, but every negative
-            // tolerance fails every residual alike: it only has to stay
-            // negative.
-            assert!(
-                big(value) <= exact
-                    || (exact.sign() == bigdecimal::num_bigint::Sign::Minus
-                        && value < Decimal::ZERO),
-                "{contributions:?}: tolerance {value} is looser than the exact {exact}"
-            );
-            // The balance check never passes where the exact tolerance fails:
-            // probe residuals at, around and past both bounds.
-            let ulp = BigDecimal::new(1.into(), 40);
-            for residual in [
-                BigDecimal::from(0),
-                big(value),
-                big(value) + &ulp,
-                exact.clone(),
-                exact.clone() + &ulp,
-                big(max),
-                big(max) + &ulp,
-                big(max) * BigDecimal::from(2),
-            ] {
-                if residual.abs() <= big(value) {
-                    assert!(
-                        residual.abs() <= exact,
-                        "{contributions:?}: residual {residual} passes {value} but not {exact}"
-                    );
-                }
-            }
-            // Against any `Decimal` residual (all a booked residual can be),
-            // a positive tolerance at or past `MAX` answers as the true one.
-            if exact >= big(max) {
-                assert_eq!(value, max, "{contributions:?}");
-            }
-        }
     }
 }

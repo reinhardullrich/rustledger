@@ -9,7 +9,7 @@ use serde::Deserialize;
 /// errors instead of silently coercing them to zero.
 ///
 /// Pre-fix every amount-bearing field on the wire used
-/// `unwrap_or_else(|_| Decimal::from(0))`, which meant a balance
+/// `unwrap_or_else(|_| Number::from(0))`, which meant a balance
 /// assertion like `{"amount": {"number": "garbage", "currency":
 /// "USD"}}` was accepted as `0 USD` — silently defeating balance
 /// checks (review B-4.1). All callers now propagate the parse error
@@ -18,7 +18,7 @@ fn parse_input_amount(
     field: &str,
     amount: &InputAmount,
 ) -> Result<rustledger_core::Amount, String> {
-    let number = rustledger_core::Decimal::from_str_exact(&amount.number)
+    let number = rustledger_core::Number::from_str_exact(&amount.number)
         .map_err(|e| format!("invalid {field} number {:?}: {e}", amount.number))?;
     Ok(rustledger_core::Amount {
         number,
@@ -276,21 +276,15 @@ fn parse_account(context: &str, value: &str) -> Result<rustledger_core::Account,
 
 /// Convert `InputEntry` to core Directive.
 ///
-/// A booked `PerUnitFromTotal` cost must be consistent to `Decimal`'s
-/// precision ([`rustledger_core::BookedCost::try_new`]). For a ledger that
-/// sets `use_total_cost_lot_matching`, use [`input_entry_to_directive_with`].
+/// Booked totals must equal the exact product of units and unit cost.
 pub fn input_entry_to_directive(entry: &InputEntry) -> Result<Directive, String> {
     input_entry_to_directive_with(entry, false)
 }
 
-/// [`input_entry_to_directive`], with the ledger's `use_total_cost_lot_matching`.
-///
-/// When `stated_totals` is set, a booked cost whose total is the one the
-/// author stated is accepted too
-/// ([`rustledger_core::BookedCost::try_new_for`]).
+/// Compatibility entry point. Lot selection never changes the cost invariant.
 pub fn input_entry_to_directive_with(
     entry: &InputEntry,
-    stated_totals: bool,
+    _stated_totals: bool,
 ) -> Result<Directive, String> {
     match entry {
         InputEntry::Transaction {
@@ -338,7 +332,7 @@ pub fn input_entry_to_directive_with(
                             // PerUnit and dropping the supplied total
                             // would itself be a corruption pattern.
                             let parse = |s: &str| {
-                                rustledger_core::Decimal::from_str_exact(s).map_err(|e| {
+                                rustledger_core::Number::from_str_exact(s).map_err(|e| {
                                     format!("invalid cost number {s:?}: {e}")
                                 })
                             };
@@ -371,18 +365,13 @@ pub fn input_entry_to_directive_with(
                                     // units. Missing units → reject (not
                                     // "fall back to PerUnit", which would
                                     // silently drop the supplied total).
-                                    let units_n = posting_units.as_ref().map(|a| a.number).ok_or_else(|| {
+                                    let units_n = posting_units.as_ref().map(|a| a.number.clone()).ok_or_else(|| {
                                         "PerUnitFromTotal cost requires units on the posting — \
                                          this is the post-booking shape and is meaningless without units. \
                                          Send `{kind:\"per_unit\", value:...}` or `{kind:\"total\", value:...}` for unbooked specs.".to_string()
                                     })?;
-                                    // Strict unless the ledger sets
-                                    // `use_total_cost_lot_matching`: a sale
-                                    // booked under it pairs its lot's per-unit
-                                    // cost with the total as written
-                                    // (beancount#1055).
-                                    let booked = rustledger_core::BookedCost::try_new_for(
-                                        per_unit_d, total_d, units_n, stated_totals,
+                                    let booked = rustledger_core::BookedCost::try_new(
+                                        per_unit_d, total_d, units_n,
                                     )
                                     .map_err(|e| format!("{e}"))?;
                                     Some(rustledger_core::CostNumber::PerUnitFromTotal(booked))
@@ -768,13 +757,9 @@ mod tests {
         );
     }
 
-    /// `use_total_cost_lot_matching` (beancount#1055): a sale booked under it
-    /// pairs its lot's per-unit cost (`100.0405186…`) with the total as
-    /// written (`100.04`), consistent only at the total's precision. Only a
-    /// ledger that sets the option accepts that pair here; without it the
-    /// check is the strict one, as before the option existed.
+    /// Lot matching cannot waive the exact cost invariant.
     #[test]
-    fn test_input_entry_to_directive_stated_total_only_with_the_option() {
+    fn test_input_entry_rejects_inexact_cost_with_either_option() {
         let entry_json = r#"{
             "type": "transaction",
             "date": "2015-10-02",
@@ -806,7 +791,10 @@ mod tests {
             input_entry_to_directive_with(&entry, false).expect_err("off: strict"),
             strict
         );
-        assert!(input_entry_to_directive_with(&entry, true).is_ok());
+        assert_eq!(
+            input_entry_to_directive_with(&entry, true).unwrap_err(),
+            strict
+        );
     }
 
     #[test]

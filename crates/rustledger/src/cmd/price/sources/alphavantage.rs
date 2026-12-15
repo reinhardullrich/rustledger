@@ -7,7 +7,7 @@ use super::{
 };
 use crate::cmd::price::PriceResponse;
 use anyhow::{Context, Result};
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use std::env;
 use std::str::FromStr;
 use std::time::Duration;
@@ -198,7 +198,7 @@ impl AlphaVantageSource {
             .and_then(serde_json::Value::as_str)
             .with_context(|| "Missing price in quote")?;
 
-        let price = Decimal::from_str(price_str)
+        let price = Number::from_str(price_str)
             .with_context(|| format!("Failed to parse price: {price_str}"))?;
 
         // The quote's OWN trading day when present — a weekend fetch must
@@ -255,7 +255,7 @@ impl AlphaVantageSource {
             .and_then(serde_json::Value::as_str)
             .with_context(|| "Missing exchange rate")?;
 
-        let price = Decimal::from_str(price_str)
+        let price = Number::from_str(price_str)
             .with_context(|| format!("Failed to parse rate: {price_str}"))?;
 
         // The quote's OWN refresh day when present ("6. Last Refreshed"
@@ -521,7 +521,7 @@ mod tests {
         let d = |day| rustledger_core::naive_date(2024, 1, day).unwrap();
         let point = |day| PricePoint {
             date: d(day),
-            price: Decimal::ONE,
+            price: Number::ONE,
             currency: None,
         };
         let kept = AlphaVantageSource::drop_unsettled(vec![point(11), point(12)], d(12));

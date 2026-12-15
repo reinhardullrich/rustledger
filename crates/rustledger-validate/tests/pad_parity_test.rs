@@ -28,12 +28,10 @@
 mod common;
 
 use common::validate_with_options;
-use rust_decimal::Decimal;
-use rust_decimal_macros::dec;
+use rustledger_core::Number;
+use rustledger_core::dec;
 use rustledger_core::{Directive, NaiveDate};
 use rustledger_validate::{ErrorCode, ValidationOptions};
-
-const DEFAULT: Decimal = rustledger_booking::DEFAULT_TOLERANCE_MULTIPLIER;
 
 /// Two lots of the same cost, told apart by a label.
 const LOTS_2: &str = "(5 STK {10 USD, 2024-01-02}, 5 STK {10 USD, 2024-01-02, \"b\"})";
@@ -68,7 +66,7 @@ struct Shape {
     name: String,
     source: String,
     /// Padding beancount inserts, in order: the padded account and the units.
-    padding: Vec<(&'static str, Decimal)>,
+    padding: Vec<(&'static str, Number)>,
     /// Dates of beancount's `Balance failed` errors.
     failed: Vec<&'static str>,
     /// Dates of beancount's `Unused Pad entry` errors.
@@ -76,8 +74,6 @@ struct Shape {
     /// beancount's `Attempt to pad an entry with cost` errors, one per lot,
     /// word for word as bean-check prints them.
     cost_messages: Vec<&'static str>,
-    /// The ledger's `tolerance_multiplier` option.
-    tolerance_multiplier: Decimal,
 }
 
 fn shapes() -> Vec<Shape> {
@@ -103,7 +99,6 @@ fn shapes() -> Vec<Shape> {
             failed: vec![],
             unused: vec![],
             cost_messages: vec![],
-            tolerance_multiplier: DEFAULT,
         });
         // Already satisfied: no padding, `Unused Pad entry`.
         out.push(Shape {
@@ -117,7 +112,6 @@ fn shapes() -> Vec<Shape> {
             failed: vec![],
             unused: vec!["2024-01-02"],
             cost_messages: vec![],
-            tolerance_multiplier: DEFAULT,
         });
         // A balance on an unopened target is compared: `Balance failed`.
         out.push(Shape {
@@ -130,7 +124,6 @@ fn shapes() -> Vec<Shape> {
             failed: vec!["2024-01-05"],
             unused: vec![],
             cost_messages: vec![],
-            tolerance_multiplier: DEFAULT,
         });
         // A zero difference uses up the currency: `Unused Pad entry` and
         // `Balance failed` on the second balance, the target opened or not.
@@ -149,7 +142,6 @@ fn shapes() -> Vec<Shape> {
             failed: vec!["2024-01-05"],
             unused: vec!["2024-01-02"],
             cost_messages: vec![],
-            tolerance_multiplier: DEFAULT,
         });
     }
     // A superseded pad is never used again: `Unused Pad entry` on it and
@@ -164,7 +156,6 @@ fn shapes() -> Vec<Shape> {
         failed: vec!["2024-01-12"],
         unused: vec!["2024-01-09"],
         cost_messages: vec![],
-        tolerance_multiplier: DEFAULT,
     });
     // The padding is dated at the pad, so a balance on the source between
     // the pad and the balance it satisfies sees it (bean-check: clean).
@@ -178,7 +169,6 @@ fn shapes() -> Vec<Shape> {
         failed: vec![],
         unused: vec![],
         cost_messages: vec![],
-        tolerance_multiplier: DEFAULT,
     });
     // A pad that padded USD is no contender for EUR after a later pad: each
     // balance uses the latest pad (bean-check: clean).
@@ -197,7 +187,6 @@ fn shapes() -> Vec<Shape> {
         failed: vec![],
         unused: vec![],
         cost_messages: vec![],
-        tolerance_multiplier: DEFAULT,
     });
     // The ordinary case, as a control.
     out.push(Shape {
@@ -211,7 +200,6 @@ fn shapes() -> Vec<Shape> {
         failed: vec![],
         unused: vec![],
         cost_messages: vec![],
-        tolerance_multiplier: DEFAULT,
     });
     out
 }
@@ -229,7 +217,7 @@ fn shapes_2901() -> Vec<Shape> {
     };
     let shape = |name: &str,
                  source: String,
-                 padding: Vec<(&'static str, Decimal)>,
+                 padding: Vec<(&'static str, Number)>,
                  failed: Vec<&'static str>,
                  unused: Vec<&'static str>,
                  cost_messages: Vec<&'static str>| Shape {
@@ -239,7 +227,6 @@ fn shapes_2901() -> Vec<Shape> {
         failed,
         unused,
         cost_messages,
-        tolerance_multiplier: DEFAULT,
     };
     let buy = |lots: &str| format!("2024-01-02 * \"buy\"\n{lots}  Assets:Cash  -100 USD\n");
     let mut out = vec![
@@ -374,9 +361,6 @@ fn shapes_2901() -> Vec<Shape> {
             vec!["2024-01-03"],
             vec![],
         ),
-        // A difference within the balance's inferred tolerance (0.005 for
-        // `100.00`) is not padded: `Unused Pad entry`, and the currency is
-        // used up, so the account keeps its 100.004.
         shape(
             "a difference within the inferred tolerance",
             format!(
@@ -385,13 +369,11 @@ fn shapes_2901() -> Vec<Shape> {
                  2024-01-15 balance Assets:A 100.004 USD\n",
                 opens(&["Assets:A", "Equity:O"])
             ),
+            vec![("Assets:A", dec!(-0.004))],
+            vec!["2024-01-15"],
             vec![],
-            vec![],
-            vec!["2024-01-03"],
             vec![],
         ),
-        // Within an explicit tolerance: not padded, and the later exact
-        // balance fails on the 99.5 the account still holds.
         shape(
             "a difference within an explicit tolerance",
             format!(
@@ -400,9 +382,9 @@ fn shapes_2901() -> Vec<Shape> {
                  2024-01-15 balance Assets:A 100 USD\n",
                 opens(&["Assets:A", "Equity:O"])
             ),
+            vec![("Assets:A", dec!(0.5))],
             vec![],
-            vec!["2024-01-15"],
-            vec!["2024-01-03"],
+            vec![],
             vec![],
         ),
         // The same lot held in two sub-accounts is one position: one error.
@@ -730,8 +712,6 @@ fn shapes_2901() -> Vec<Shape> {
             vec!["2023-12-31"],
             vec![REG_C_FIRST],
         ),
-        // A later balance just beyond the tolerance (0.016 against 0.01)
-        // fails: pins the balance check's tolerance to the pad's.
         shape(
             "a later balance just beyond the tolerance",
             format!(
@@ -740,28 +720,24 @@ fn shapes_2901() -> Vec<Shape> {
                  2024-01-15 balance Assets:A 100.02 USD\n",
                 opens(&["Assets:A", "Equity:O"])
             ),
-            vec![],
+            vec![("Assets:A", dec!(-0.004))],
             vec!["2024-01-15"],
-            vec!["2024-01-03"],
+            vec![],
             vec![],
         ),
     ];
-    // `option "tolerance_multiplier" "2"`: 99.97 against `balance 100.00` is
-    // within 2 * 2 * 0.01, so nothing is padded and the pad is unused
-    // (bean-check: `Unused Pad entry`). At the default it pads 0.03.
-    let mut multiplier = shape(
-        "a difference within a tolerance_multiplier of 2",
+    let multiplier = shape(
+        "a three-cent discrepancy is padded exactly",
         format!(
             "{}2024-01-02 * \"x\"\n  Assets:A  99.97 USD\n  Equity:O  -99.97 USD\n\
              2024-01-03 pad Assets:A Equity:O\n2024-01-10 balance Assets:A 100.00 USD\n",
             opens(&["Assets:A", "Equity:O"])
         ),
+        vec![("Assets:A", dec!(0.03))],
         vec![],
         vec![],
-        vec!["2024-01-03"],
         vec![],
     );
-    multiplier.tolerance_multiplier = dec!(2);
     out.push(multiplier);
     out
 }
@@ -796,18 +772,16 @@ fn test_validator_padding_matches_process_pads_and_beancount() {
         let directives = parse(&shape.source);
 
         // The canonical padding.
-        let pads = rustledger_booking::process_pads(
-            &directives,
-            rustledger_booking::Padding::new(shape.tolerance_multiplier, true),
-        );
-        let padding: Vec<(&str, Decimal)> = pads
+        let pads =
+            rustledger_booking::process_pads(&directives, rustledger_booking::Padding::DEFAULT);
+        let padding: Vec<(&str, Number)> = pads
             .padding_transactions
             .iter()
             .map(|t| {
                 let target = &t.postings[0];
                 (
                     target.account.as_str(),
-                    target.amount().expect("padding has units").number,
+                    target.amount().expect("padding has units").number.clone(),
                 )
             })
             .collect();
@@ -820,8 +794,7 @@ fn test_validator_padding_matches_process_pads_and_beancount() {
         );
 
         // The validator, padding inline.
-        let options =
-            ValidationOptions::default().with_tolerance_multiplier(shape.tolerance_multiplier);
+        let options = ValidationOptions::default();
         let errors = validate_with_options(&directives, options.clone());
         let inline_failures = failures(&errors);
         let inline_unused = dates(
@@ -899,16 +872,13 @@ fn test_validator_reports_padding_at_cost_beside_an_unrepresentable_group() {
          2024-01-10 balance Assets:P:B 2 STK\n"
     );
     let directives = parse(&source);
-    let pads = rustledger_booking::process_pads(
-        &directives,
-        rustledger_booking::Padding::new(DEFAULT, true),
-    );
+    let pads = rustledger_booking::process_pads(&directives, rustledger_booking::Padding::DEFAULT);
     let canonical = pads
         .errors
         .iter()
         .filter(|e| e.message.starts_with("Attempt to pad an entry with cost"))
         .count();
-    assert_eq!(canonical, 1, "{:?}", pads.errors);
+    assert_eq!(canonical, 2, "{:?}", pads.errors);
     let errors = validate_with_options(&directives, ValidationOptions::default());
     let inline = errors
         .iter()

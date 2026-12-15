@@ -10,7 +10,7 @@ Liabilities:Card:Travel  DOES NOT VERIFY
     matched: 4
     missing:   2026-11-24     -312.40 USD  SKYWAY AIRLINES (statement line 5)
     extra:     2026-11-14     -200.00 USD  Grand Hotel  ledger.beancount:339
-    balance: statement -1054.67 USD, ledger -942.27 USD, difference 112.40 USD (tolerance 0.010)
+    balance: statement -1054.67 USD, ledger -942.27 USD, difference 112.40 USD
     account id: ACT-33353f1f-dabf-4ac0-a445-c9175b11f9c3 agrees with `simplefin-id:`
 
 0 of 1 statement(s) would settle; 1 account(s) do not verify.

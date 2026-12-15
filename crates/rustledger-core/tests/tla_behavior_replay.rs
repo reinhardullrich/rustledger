@@ -26,7 +26,7 @@
 //! compared within a rounding tolerance that is many orders of magnitude
 //! below any genuine conformance bug at the model bounds.
 
-use rust_decimal::Decimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, BookingError, BookingMethod, Cost, Inventory, Position};
 use serde_json::Value;
 
@@ -78,21 +78,21 @@ fn day(d: i64) -> rustledger_core::NaiveDate {
         .expect("valid model date")
 }
 
-fn dec(v: &Value) -> Decimal {
-    Decimal::from(v.as_i64().expect("integer"))
+fn dec(v: &Value) -> Number {
+    Number::from(v.as_i64().expect("integer"))
 }
 
 /// Sorted per-key unit totals over the inventory, keyed by an extractor —
 /// the shared abstraction the lot-family specs are compared through.
-fn totals_by<K: Ord + Clone>(inv: &Inventory, key: impl Fn(&Position) -> K) -> Vec<(K, Decimal)> {
-    let mut acc: std::collections::BTreeMap<K, Decimal> = std::collections::BTreeMap::new();
+fn totals_by<K: Ord + Clone>(inv: &Inventory, key: impl Fn(&Position) -> K) -> Vec<(K, Number)> {
+    let mut acc: std::collections::BTreeMap<K, Number> = std::collections::BTreeMap::new();
     for p in inv.positions() {
-        *acc.entry(key(p)).or_default() += p.units.number;
+        *acc.entry(key(p)).or_default() += p.units.number.clone();
     }
     acc.into_iter().filter(|(_, n)| !n.is_zero()).collect()
 }
 
-fn spec_totals(state: &Value) -> Vec<(i64, Decimal)> {
+fn spec_totals(state: &Value) -> Vec<(i64, Number)> {
     state["totals"]
         .as_array()
         .expect("totals")
@@ -136,8 +136,7 @@ fn replay_lot_selection(
                     inv.add(Position::with_cost(
                         Amount::new(units, CURRENCY),
                         lot_cost(key),
-                    ))
-                    .expect("fixture fits in Decimal");
+                    ));
                 }
                 "Reduce" => {
                     let units = dec(&params["units"]);
@@ -179,7 +178,7 @@ fn replay_every_fifo_behavior() {
     replay_lot_selection(
         "FIFOCorrect",
         BookingMethod::Fifo,
-        |d| Cost::new(Decimal::ONE, "USD").with_date(day(d)),
+        |d| Cost::new(Number::ONE, "USD").with_date(day(d)),
         |p| {
             i64::from(
                 p.cost
@@ -197,7 +196,7 @@ fn replay_every_lifo_behavior() {
     replay_lot_selection(
         "LIFOCorrect",
         BookingMethod::Lifo,
-        |d| Cost::new(Decimal::ONE, "USD").with_date(day(d)),
+        |d| Cost::new(Number::ONE, "USD").with_date(day(d)),
         |p| {
             i64::from(
                 p.cost
@@ -215,13 +214,13 @@ fn replay_every_hifo_behavior() {
     replay_lot_selection(
         "HIFOCorrect",
         BookingMethod::Hifo,
-        |c| Cost::new(Decimal::from(c), "USD").with_date(day(1)),
+        |c| Cost::new(Number::from(c), "USD").with_date(day(1)),
         |p| {
             p.cost
                 .as_ref()
                 .expect("costed lot")
                 .number
-                .try_into()
+                .to_i64()
                 .expect("small model cost")
         },
     );
@@ -257,16 +256,15 @@ fn replay_every_strict_behavior() {
                     let cur = params["currency"].as_i64().expect("currency");
                     inv.add(Position::with_cost(
                         Amount::new(units, commodity(cur)),
-                        Cost::new(Decimal::from(next_cost), "USD").with_date(day(1)),
-                    ))
-                    .expect("fixture fits in Decimal");
+                        Cost::new(Number::from(next_cost), "USD").with_date(day(1)),
+                    ));
                     next_cost += 1;
                 }
                 "Reduce" => {
                     let cur = params["currency"].as_i64().expect("currency");
                     let expect = params["expect"].as_str().expect("expect");
                     let result = inv.reduce(
-                        &Amount::new(-Decimal::ONE, commodity(cur)),
+                        &Amount::new(-Number::ONE, commodity(cur)),
                         None,
                         BookingMethod::Strict,
                     );
@@ -288,7 +286,7 @@ fn replay_every_strict_behavior() {
                 }
                 other => panic!("STRICTCorrect: unknown action {other:?}"),
             }
-            let impl_totals: Vec<(i64, Decimal)> = totals_by(&inv, |p| {
+            let impl_totals: Vec<(i64, Number)> = totals_by(&inv, |p| {
                 p.units
                     .currency
                     .as_ref()
@@ -331,8 +329,7 @@ fn replay_every_average_behavior() {
                     inv.add(Position::with_cost(
                         Amount::new(dec(&params["units"]), CURRENCY),
                         Cost::new(dec(&params["cost"]), "USD").with_date(day(1)),
-                    ))
-                    .expect("fixture fits in Decimal");
+                    ));
                 }
                 "Reduce" => {
                     inv.reduce(
@@ -357,19 +354,25 @@ fn replay_every_average_behavior() {
             // Value conformance against the model's EXACT rational
             // valueNum/valueDen: compare value*den to num. The implementation
             // divides in 28-digit Decimal, so allow its rounding — 1e-12 is
-            // ~17 orders above accumulated Decimal error and ~7 below the
+            // ~17 orders above accumulated Number error and ~7 below the
             // smallest genuine conformance discrepancy at these bounds
             // (>= 1/(den*den')).
-            let pool_value: Decimal = inv
+            let pool_value: Number = inv
                 .positions()
                 .filter(|p| p.units.currency.as_ref() == CURRENCY)
-                .map(|p| p.units.number * p.cost.as_ref().map(|c| c.number).unwrap_or_default())
+                .map(|p| {
+                    p.units.number.clone()
+                        * p.cost
+                            .as_ref()
+                            .map(|c| c.number.clone())
+                            .unwrap_or_default()
+                })
                 .sum();
             let num = dec(&state["value_num"]);
             let den = dec(&state["value_den"]);
-            let diff = (pool_value * den - num).abs();
+            let diff = (pool_value.clone() * den.clone() - num.clone()).abs();
             assert!(
-                diff <= Decimal::new(1, 12),
+                diff <= Number::new(1, 12),
                 "AVERAGECorrect behavior {bi} step {si} ({action}): pool value \
                  diverged — impl {pool_value} vs model {num}/{den} (diff*den = {diff})"
             );
@@ -393,8 +396,8 @@ fn replay_every_none_behavior() {
         .enumerate()
     {
         let mut inv = Inventory::new();
-        let mut added = Decimal::ZERO;
-        let mut reduced = Decimal::ZERO;
+        let mut added = Number::ZERO;
+        let mut reduced = Number::ZERO;
         for (si, step) in behavior.as_array().expect("behavior").iter().enumerate() {
             let action = step[0].as_str().expect("action");
             let params = &step[1];
@@ -402,8 +405,7 @@ fn replay_every_none_behavior() {
             match action {
                 "AddUnits" => {
                     let units = dec(&params["units"]);
-                    inv.add(Position::simple(Amount::new(units, CURRENCY)))
-                        .expect("fixture fits in Decimal");
+                    inv.add(Position::simple(Amount::new(units.clone(), CURRENCY)));
                     added += units;
                 }
                 "Reduce" => {
@@ -411,13 +413,17 @@ fn replay_every_none_behavior() {
                     // NONE performs no booking: always enabled, shorts allowed
                     // from ANY balance (the +N → negative case was rejected
                     // until #1686 — found by this suite's first run).
-                    inv.reduce(&Amount::new(-units, CURRENCY), None, BookingMethod::None)
-                        .unwrap_or_else(|e| {
-                            panic!(
-                                "NONECorrect behavior {bi} step {si}: model-enabled \
+                    inv.reduce(
+                        &Amount::new(-units.clone(), CURRENCY),
+                        None,
+                        BookingMethod::None,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "NONECorrect behavior {bi} step {si}: model-enabled \
                                  Reduce failed: {e}"
-                            )
-                        });
+                        )
+                    });
                     reduced += units;
                 }
                 other => panic!("NONECorrect: unknown action {other:?}"),
@@ -451,12 +457,12 @@ fn replay_every_conservation_behavior() {
         return;
     };
     let behaviors = corpus["behaviors"].as_array().expect("behaviors array");
-    let cost = Cost::new(Decimal::ONE, "USD").with_date(day(1));
+    let cost = Cost::new(Number::ONE, "USD").with_date(day(1));
 
     for (bi, behavior) in behaviors.iter().enumerate() {
         let mut inv = Inventory::new();
-        let mut total_added = Decimal::ZERO;
-        let mut total_reduced = Decimal::ZERO;
+        let mut total_added = Number::ZERO;
+        let mut total_reduced = Number::ZERO;
 
         for (si, step) in behavior
             .as_array()
@@ -474,31 +480,33 @@ fn replay_every_conservation_behavior() {
             match action {
                 "Add" => {
                     inv.add(Position::with_cost(
-                        Amount::new(units, CURRENCY),
+                        Amount::new(units.clone(), CURRENCY),
                         cost.clone(),
-                    ))
-                    .expect("fixture fits in Decimal");
-                    total_added += units;
+                    ));
+                    total_added += units.clone();
                 }
                 "Reduce" => {
                     // Enabledness obligation: the model only emits this
                     // transition when the guard held, so the implementation
                     // must be able to take it.
                     let result = inv
-                        .reduce(&Amount::new(-units, CURRENCY), None, BookingMethod::Fifo)
+                        .reduce(
+                            &Amount::new(-units.clone(), CURRENCY),
+                            None,
+                            BookingMethod::Fifo,
+                        )
                         .unwrap_or_else(|e| {
                             panic!(
                                 "behavior {bi} step {si}: model-enabled Reduce({units}) \
                                  failed in the implementation: {e}"
                             )
                         });
-                    let matched: Decimal =
-                        result.matched.iter().map(|p| p.units.number.abs()).sum();
+                    let matched: Number = result.matched.iter().map(|p| p.units.number.abs()).sum();
                     assert_eq!(
                         matched, units,
                         "behavior {bi} step {si}: Reduce matched {matched}, spec reduced {units}"
                     );
-                    total_reduced += units;
+                    total_reduced += units.clone();
                 }
                 other => panic!("behavior {bi} step {si}: unknown action {other:?}"),
             }
@@ -548,12 +556,10 @@ fn replay_every_multi_currency_behavior() {
                 // invariant is about units per currency, which a cost does
                 // not change; identical lots merge (#2118), as the model's
                 // counts do.
-                "Add" => inv
-                    .add(Position::with_cost(
-                        Amount::new(units, currency),
-                        Cost::new(Decimal::ONE, "COST"),
-                    ))
-                    .expect("fixture fits in Decimal"),
+                "Add" => inv.add(Position::with_cost(
+                    Amount::new(units, currency),
+                    Cost::new(Number::ONE, "COST"),
+                )),
                 "Reduce" => {
                     inv.reduce(&Amount::new(-units, currency), None, BookingMethod::Fifo)
                         .unwrap_or_else(|e| {

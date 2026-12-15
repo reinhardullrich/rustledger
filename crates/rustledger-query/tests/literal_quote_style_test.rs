@@ -20,7 +20,7 @@
 //! collapsed. That is consistent with the value semantics pinned in
 //! `string_literal_escapes_test.rs`, where `''` stays in the value.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::ast::{Expr, Literal, QuoteStyle, QuotedString};
 use rustledger_query::{Executor, Value, parse};

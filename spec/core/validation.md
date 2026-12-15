@@ -113,21 +113,11 @@ This document catalogs all validation errors and warnings with their trigger con
 2024-01-16 balance Assets:Checking  200 USD  ; ERROR: Actually 100 USD
 ```
 
-### BALANCE_TOLERANCE_EXCEEDED
-
-**Code:** `E2002`
-
-**Condition:** Balance is within default tolerance but exceeds explicit tolerance.
-
-**Message:** `Balance {actual} exceeds tolerance {tolerance} for assertion {expected}`
-
-**Severity:** Error
-
 ### PAD_WITHOUT_BALANCE
 
 **Code:** `E2003`
 
-**Condition:** `pad` directive that inserts no padding (beancount's `Unused Pad entry`): no subsequent `balance` on its account, every balance it reaches already holds (within that balance's tolerance), or a later `pad` on the account supersedes it.
+**Condition:** `pad` directive that inserts no padding (beancount's `Unused Pad entry`): no subsequent `balance` on its account, every balance it reaches already holds, or a later `pad` on the account supersedes it.
 
 **Message:** `Pad directive for {account} has no subsequent balance assertion for {currency}`
 
@@ -212,6 +202,14 @@ This document catalogs all validation errors and warnings with their trigger con
 
 **Severity:** Warning
 
+### TXN_GAIN_DISCREPANCY
+
+**Code:** `E3005`
+
+**Condition:** For a priced sale or short cover, the gain from the quote differs from the gain booked against the settlement. The loader checks a single asset, one cash leg and at most one income posting in the same settlement currency. It skips transfers, FX and separate fee postings. Check the quote, cash and fees. The warning changes no postings.
+
+**Severity:** Warning
+
 ## Booking Errors
 
 ### BOOKING_NO_MATCHING_LOT
@@ -270,47 +268,13 @@ This document catalogs all validation errors and warnings with their trigger con
   Assets:Cash
 ```
 
-### ARITHMETIC_OVERFLOW
+### BOOKING_ZERO_QUANTITY
 
 **Code:** `E4004`
 
-**Condition:** An amount, or a running total derived from one, exceeds the range
-of rledger's decimal type (a 96-bit type, roughly ±7.9×10²⁸ with ~28 significant
-digits). A reduction also raises it when what it takes from a lot, or what the
-lot keeps, needs more significant digits than the type holds: a lot of
-`100000000000` sold down by `0.000000000000000001` has no exact remainder, and
-rounding it would keep units the sale took.
-
-**Message:** `{currency} amount exceeds the representable range (±7.9e28, at most 28-29 significant digits); split the transaction, denominate it in larger units (thousands, millions) so the number is smaller, or write fewer decimal places`
+**Condition:** Booking needs a per-unit cost but the quantity is zero. Check the quantity and cost specification. A division by zero has no defined result.
 
 **Severity:** Error
-
-rledger reports this rather than rounding or clamping the value. Clamping would
-be unsound in both directions: a clamped figure is printed as if it were exact,
-and because `Decimal::MIN == -Decimal::MAX`, a clamped debit and a clamped credit
-cancel to a residual of exactly zero — an arbitrarily unbalanced transaction
-would certify as balanced.
-
-Note that a *product* can leave the range while both of its operands are far
-inside it, since a product needs roughly the sum of its operands' digits. A
-transaction can therefore parse cleanly and still overflow during booking.
-
-Python beancount does not have this limit: its `decimal` context keeps 28
-significant digits but has effectively unbounded magnitude. Where rledger can
-reach the same answer it does — a transaction whose postings are all explicit is
-checked in arbitrary precision, so its imbalance is reported exactly (E3001)
-rather than as an overflow. E4004 is emitted where a representable result is
-genuinely required: an interpolated posting amount, an inventory total, or a
-cost basis.
-
-```beancount
-2024-01-01 open Assets:Stock
-2024-01-01 open Assets:Cash
-
-2024-02-01 * "cost basis needs 33 digits"
-  Assets:Stock  10000000000000000 HOOL {10000000000000.00 USD}
-  Assets:Cash   ; ERROR: the interpolated USD amount cannot be represented
-```
 
 ### BOOKING_NEGATIVE_COST
 

@@ -307,6 +307,9 @@ pub fn bail_on_booking_errors(ledger: &rustledger_loader::Ledger, file: &Path) -
             || file.display().to_string(),
             |loc| format!("{}:{}:{}", loc.file.display(), loc.line, loc.column),
         );
+        if error.code == "E4004" {
+            anyhow::bail!("{site}: {}: {}", error.code, error.message);
+        }
         anyhow::bail!(
             "{site}: {}: {}. Refusing to report an unbalanced transaction.",
             error.code,

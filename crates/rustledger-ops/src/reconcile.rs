@@ -4,9 +4,7 @@
 //! to check the closing total. Offsetting omissions cannot be detected. Generates
 //! balance assertion directives for the ledger.
 
-use bigdecimal::BigDecimal;
-use rust_decimal::Decimal;
-use rustledger_core::to_bigdecimal;
+use rustledger_core::Number;
 use rustledger_core::{Amount, Balance, Directive, MetaValue, Metadata, NaiveDate, Transaction};
 
 /// A balance point extracted from a bank statement.
@@ -17,7 +15,7 @@ pub struct StatementBalance {
     /// Account this balance applies to.
     pub account: String,
     /// The balance amount.
-    pub number: Decimal,
+    pub number: Number,
     /// Currency.
     pub currency: String,
 }
@@ -28,11 +26,11 @@ pub struct ReconciliationResult {
     /// Whether the computed balance matches the statement balance.
     pub matches: bool,
     /// The expected balance (from the statement).
-    pub expected: Decimal,
+    pub expected: Number,
     /// The computed balance (sum of all transaction postings for the account).
-    pub computed: Decimal,
+    pub computed: Number,
     /// The difference (expected - computed).
-    pub difference: Decimal,
+    pub difference: Number,
     /// A balance assertion directive to add to the ledger.
     pub balance_directive: Directive,
 }
@@ -52,9 +50,9 @@ pub struct ReconciliationResult {
 pub fn reconcile(
     directives: &[Directive],
     ending_balance: &StatementBalance,
-    opening_balance: Option<Decimal>,
+    opening_balance: Option<Number>,
 ) -> Result<ReconciliationResult, &'static str> {
-    let total = to_bigdecimal(opening_balance.unwrap_or_default())
+    let total = opening_balance.clone().unwrap_or_default()
         + account_total(
             directives,
             &ending_balance.account,
@@ -62,16 +60,13 @@ pub fn reconcile(
             |date| date <= ending_balance.date,
             false,
         );
-    let total =
-        rustledger_core::decimal_from_big_exact(&total).ok_or("statement total out of range")?;
-    let difference = rustledger_core::checked_sub_exact(ending_balance.number, total)
-        .ok_or("statement difference out of range")?;
+    let difference = &ending_balance.number - &total;
     let matches = opening_balance.is_some() && difference.is_zero();
     let balance_directive = create_balance_directive(ending_balance)?;
 
     Ok(ReconciliationResult {
         matches,
-        expected: ending_balance.number,
+        expected: ending_balance.number.clone(),
         computed: total,
         difference,
         balance_directive,
@@ -86,7 +81,7 @@ fn account_total<'a>(
     currency: &str,
     include: impl Fn(NaiveDate) -> bool,
     descendants: bool,
-) -> BigDecimal {
+) -> Number {
     directives
         .into_iter()
         .filter_map(|d| match d {
@@ -103,7 +98,7 @@ fn transaction_total(
     account: &str,
     currency: &str,
     descendants: bool,
-) -> BigDecimal {
+) -> Number {
     txn.postings
         .iter()
         .filter(|p| {
@@ -115,7 +110,7 @@ fn transaction_total(
         })
         .filter_map(|p| p.amount())
         .filter(|u| u.currency.as_str() == currency)
-        .map(|u| to_bigdecimal(u.number))
+        .map(|u| &u.number)
         .sum()
 }
 
@@ -125,16 +120,12 @@ pub(crate) fn account_tree_total<'a>(
     account: &str,
     currency: &str,
     include: impl Fn(NaiveDate) -> bool,
-) -> BigDecimal {
+) -> Number {
     account_total(directives, account, currency, include, true)
 }
 
 /// The movement of a statement account including its sub-accounts.
-pub(crate) fn transaction_tree_total(
-    txn: &Transaction,
-    account: &str,
-    currency: &str,
-) -> BigDecimal {
+pub(crate) fn transaction_tree_total(txn: &Transaction, account: &str, currency: &str) -> Number {
     transaction_total(txn, account, currency, true)
 }
 
@@ -150,12 +141,12 @@ pub fn create_balance_directive(balance: &StatementBalance) -> Result<Directive,
         .date
         .tomorrow()
         .map_err(|_| "statement date has no next day")?;
-    let amount = Amount::new(balance.number, balance.currency.as_str());
+    let amount = Amount::new(balance.number.clone(), balance.currency.as_str());
     let mut meta = Metadata::default();
     meta.insert("import-reconcile".to_string(), MetaValue::Bool(true));
     Ok(Directive::Balance(
         Balance::new(date, balance.account.as_str(), amount)
-            .with_tolerance(Decimal::ZERO)
+            .with_tolerance(Number::ZERO)
             .with_meta(meta),
     ))
 }
@@ -169,7 +160,7 @@ mod tests {
         let txn = Transaction::new(date.parse::<NaiveDate>().unwrap(), "Test")
             .with_synthesized_posting(Posting::new(
                 account,
-                Amount::new(amount.parse::<Decimal>().unwrap(), currency),
+                Amount::new(amount.parse::<Number>().unwrap(), currency),
             ))
             .with_synthesized_posting(Posting::auto("Expenses:Unknown"));
         Directive::Transaction(txn)
@@ -185,12 +176,12 @@ mod tests {
         let balance = StatementBalance {
             date: "2024-01-31".parse().unwrap(),
             account: "Assets:Checking".to_string(),
-            number: Decimal::new(102_000, 2), // 1020.00 (opening 1000 + 20 net)
+            number: Number::new(102_000, 2), // 1020.00 (opening 1000 + 20 net)
             currency: "USD".to_string(),
         };
-        let result = reconcile(&directives, &balance, Some(Decimal::new(100_000, 2))).unwrap();
+        let result = reconcile(&directives, &balance, Some(Number::new(100_000, 2))).unwrap();
         assert!(result.matches);
-        assert_eq!(result.difference, Decimal::ZERO);
+        assert_eq!(result.difference, Number::ZERO);
     }
 
     #[test]
@@ -199,13 +190,13 @@ mod tests {
         let balance = StatementBalance {
             date: "2024-01-31".parse().unwrap(),
             account: "Assets:Checking".to_string(),
-            number: Decimal::new(100_000, 2), // 1000.00
+            number: Number::new(100_000, 2), // 1000.00
             currency: "USD".to_string(),
         };
         // Opening 1000, spent 50, should be 950 but statement says 1000
-        let result = reconcile(&directives, &balance, Some(Decimal::new(100_000, 2))).unwrap();
+        let result = reconcile(&directives, &balance, Some(Number::new(100_000, 2))).unwrap();
         assert!(!result.matches);
-        assert_eq!(result.difference, Decimal::new(5000, 2)); // 50.00
+        assert_eq!(result.difference, Number::new(5000, 2)); // 50.00
     }
 
     #[test]
@@ -217,7 +208,7 @@ mod tests {
         let balance = StatementBalance {
             date: "2024-01-31".parse().unwrap(),
             account: "Assets:Checking".to_string(),
-            number: Decimal::new(5000, 2), // 50.00
+            number: Number::new(5000, 2), // 50.00
             currency: "USD".to_string(),
         };
         let result = reconcile(&directives, &balance, None).unwrap();
@@ -234,10 +225,10 @@ mod tests {
         let balance = StatementBalance {
             date: "2024-01-31".parse().unwrap(),
             account: "Assets:Checking".to_string(),
-            number: Decimal::new(-5000, 2), // -50.00
+            number: Number::new(-5000, 2), // -50.00
             currency: "USD".to_string(),
         };
-        let result = reconcile(&directives, &balance, Some(Decimal::ZERO)).unwrap();
+        let result = reconcile(&directives, &balance, Some(Number::ZERO)).unwrap();
         assert!(result.matches);
     }
 
@@ -246,18 +237,18 @@ mod tests {
         let mut close = StatementBalance {
             date: "2024-01-31".parse().unwrap(),
             account: "Assets:A".into(),
-            number: Decimal::new(9, 3),
+            number: Number::new(9, 3),
             currency: "BTC".into(),
         };
         let rows = [make_txn("2024-02-01", "Assets:A", "0.009", "BTC")];
         assert!(
-            !reconcile(&rows, &close, Some(Decimal::ZERO))
+            !reconcile(&rows, &close, Some(Number::ZERO))
                 .unwrap()
                 .matches
         );
         close.date = "2024-02-01".parse().unwrap();
         assert!(
-            reconcile(&rows, &close, Some(Decimal::ZERO))
+            reconcile(&rows, &close, Some(Number::ZERO))
                 .unwrap()
                 .matches
         );
@@ -270,15 +261,15 @@ mod tests {
         let balance = StatementBalance {
             date: "2024-01-31".parse().unwrap(),
             account: "Assets:Checking".to_string(),
-            number: Decimal::new(100_000, 2),
+            number: Number::new(100_000, 2),
             currency: "USD".to_string(),
         };
         let directive = create_balance_directive(&balance).unwrap();
         if let Directive::Balance(b) = &directive {
-            assert_eq!(b.tolerance(), Some(Decimal::ZERO));
+            assert_eq!(b.tolerance(), Some(Number::ZERO));
             assert_eq!(b.date, "2024-02-01".parse::<NaiveDate>().unwrap());
             assert_eq!(b.account.as_str(), "Assets:Checking");
-            assert_eq!(b.amount.number, Decimal::new(100_000, 2));
+            assert_eq!(b.amount.number, Number::new(100_000, 2));
             assert_eq!(b.amount.currency.as_str(), "USD");
         } else {
             panic!("Expected Balance directive");
@@ -290,7 +281,7 @@ mod tests {
         let balance = StatementBalance {
             date: "2024-01-31".parse().unwrap(),
             account: "Assets:Checking".to_string(),
-            number: Decimal::new(100_000, 2),
+            number: Number::new(100_000, 2),
             currency: "USD".to_string(),
         };
         let directive = create_balance_directive(&balance).unwrap();
@@ -306,27 +297,27 @@ mod tests {
         let txn = Transaction::new("2024-01-15".parse::<NaiveDate>().unwrap(), "Test")
             .with_synthesized_posting(Posting::new(
                 "Assets:Broker",
-                Amount::new(Decimal::new(-40, 0), "USD"),
+                Amount::new(Number::new(-40, 0), "USD"),
             ))
             .with_synthesized_posting(Posting::new(
                 "Assets:Broker:Cash",
-                Amount::new(Decimal::new(100, 0), "USD"),
+                Amount::new(Number::new(100, 0), "USD"),
             ))
             .with_synthesized_posting(Posting::new(
                 "Assets:BrokerOther",
-                Amount::new(Decimal::new(7, 0), "USD"),
+                Amount::new(Number::new(7, 0), "USD"),
             ));
         assert_eq!(
             transaction_tree_total(&txn, "Assets:Broker", "USD"),
-            to_bigdecimal(Decimal::new(60, 0))
+            Number::new(60, 0)
         );
         assert_eq!(
             transaction_total(&txn, "Assets:Broker", "USD", false),
-            to_bigdecimal(Decimal::new(-40, 0))
+            Number::new(-40, 0)
         );
         assert_eq!(
             transaction_tree_total(&txn, "Assets:Broker", "EUR"),
-            to_bigdecimal(Decimal::ZERO)
+            Number::ZERO
         );
     }
 }

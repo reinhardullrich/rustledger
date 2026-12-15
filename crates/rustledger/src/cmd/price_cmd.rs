@@ -1002,7 +1002,7 @@ fn price_label(response: &crate::cmd::price::PriceResponse, declared: &str) -> R
 /// newline, a control character or lower case would write a line that does
 /// not parse, or that parses as something else (`USD\n2024-01-01 open ...`).
 /// It is checked against the parser's own commodity rule. The number needs no
-/// check: it is a `Decimal`, whose `Display` is always a plain decimal the
+/// check: it is a `Number`, whose `Display` is always a plain decimal the
 /// grammar reads (no exponent, no grouping).
 ///
 /// Only the beancount form is checked: the plain `SYMBOL: price CURRENCY`

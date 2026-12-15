@@ -26,8 +26,6 @@ pub enum ErrorCode {
     // === Balance Errors (E2xxx) ===
     /// E2001: Balance assertion failed.
     BalanceAssertionFailed,
-    /// E2002: Balance exceeds explicit tolerance.
-    BalanceToleranceExceeded,
     /// E2003: Pad without subsequent balance assertion.
     PadWithoutBalance,
     // E2004 (multiple pads for one balance) was removed in 0.25.0: a pad
@@ -56,6 +54,8 @@ pub enum ErrorCode {
     NoPostings,
     /// E3004: Transaction has single posting (warning).
     SinglePosting,
+    /// E3005: Quoted and booked gains differ in a simple sale or cover.
+    GainDiscrepancy,
 
     // === Booking Errors (E4xxx) ===
     /// E4001: No matching lot for reduction.
@@ -64,8 +64,8 @@ pub enum ErrorCode {
     InsufficientUnits,
     /// E4003: Ambiguous lot match in STRICT mode.
     AmbiguousLotMatch,
-    /// E4004: Arithmetic exceeded the representable decimal range.
-    ArithmeticOverflow,
+    /// E4004: A per-unit cost would require division by zero.
+    ZeroQuantity,
     /// E4005: Cost amount is negative (cost must be non-negative).
     NegativeCost,
     /// E4006: A posting held at a cost has zero units (beancount's "Amount
@@ -117,7 +117,7 @@ impl ErrorCode {
     pub const fn for_booking_error(err: &rustledger_core::BookingError) -> Self {
         use rustledger_core::BookingError as B;
         match err {
-            B::Overflow(_) => Self::ArithmeticOverflow,
+            B::ZeroQuantity { .. } => Self::ZeroQuantity,
             B::InsufficientUnits { .. } => Self::InsufficientUnits,
             B::AmbiguousMatch { .. } => Self::AmbiguousLotMatch,
             // A merge checksum failure means the pool booking recorded is not
@@ -128,7 +128,8 @@ impl ErrorCode {
             // AVERAGE sale stating a cost its pool does not have (#2603).
             // So is a date or label on an AVERAGE sale (#2627): the pool
             // carries neither.
-            B::NoMatchingLot { .. }
+            B::InvalidLotTotal
+            | B::NoMatchingLot { .. }
             | B::CurrencyMismatch { .. }
             | B::MergeMismatch { .. }
             | B::MergeSpecMismatch { .. }
@@ -182,9 +183,6 @@ impl ErrorCode {
             B::CostPriceCurrencyMismatch { .. } | B::NoLotInInferredCostCurrency { .. } => {
                 Some(Self::NoMatchingLot)
             }
-            // A per-unit cost too small for a decimal (#2689) is not the
-            // range overflow E4004 describes, and no other code says it.
-            B::PerUnitCostUnderflow { .. } => None,
             // A hole in `apply`'s rollback guard (#3260): the engine's own
             // fault, not a fact about any directive, whatever the posting's
             // failure was.
@@ -216,7 +214,6 @@ impl ErrorCode {
         Self::AccountCloseNotEmpty,
         Self::InvalidAccountName,
         Self::BalanceAssertionFailed,
-        Self::BalanceToleranceExceeded,
         Self::PadWithoutBalance,
         Self::PadWithCost,
         Self::DuplicateBalanceAssertion,
@@ -224,10 +221,11 @@ impl ErrorCode {
         Self::MultipleInterpolation,
         Self::NoPostings,
         Self::SinglePosting,
+        Self::GainDiscrepancy,
         Self::NoMatchingLot,
         Self::InsufficientUnits,
         Self::AmbiguousLotMatch,
-        Self::ArithmeticOverflow,
+        Self::ZeroQuantity,
         Self::NegativeCost,
         Self::ZeroUnitsAtCost,
         Self::UndeclaredCurrency,
@@ -254,7 +252,6 @@ impl ErrorCode {
             Self::InvalidAccountName => "E1005",
             // Balance errors
             Self::BalanceAssertionFailed => "E2001",
-            Self::BalanceToleranceExceeded => "E2002",
             Self::PadWithoutBalance => "E2003",
             Self::PadWithCost => "E2005",
             Self::DuplicateBalanceAssertion => "E2006",
@@ -263,11 +260,12 @@ impl ErrorCode {
             Self::MultipleInterpolation => "E3002",
             Self::NoPostings => "E3003",
             Self::SinglePosting => "E3004",
+            Self::GainDiscrepancy => "E3005",
             // Booking errors
             Self::NoMatchingLot => "E4001",
             Self::InsufficientUnits => "E4002",
             Self::AmbiguousLotMatch => "E4003",
-            Self::ArithmeticOverflow => "E4004",
+            Self::ZeroQuantity => "E4004",
             Self::NegativeCost => "E4005",
             Self::ZeroUnitsAtCost => "E4006",
             // Currency errors
@@ -299,6 +297,7 @@ impl ErrorCode {
             self,
             Self::FutureDate
                 | Self::SinglePosting
+                | Self::GainDiscrepancy
                 | Self::AccountCloseNotEmpty
                 | Self::InvalidPrecisionMetadata
                 | Self::MalformedBudget
@@ -336,7 +335,6 @@ impl ErrorCode {
             Self::AccountCloseNotEmpty => "Account closed with a non-zero balance",
             Self::InvalidAccountName => "Invalid account name",
             Self::BalanceAssertionFailed => "Balance assertion failed",
-            Self::BalanceToleranceExceeded => "Balance exceeds explicit tolerance",
             Self::PadWithoutBalance => "Pad without a subsequent balance assertion",
             Self::PadWithCost => "Pad of a currency held at cost",
             Self::DuplicateBalanceAssertion => "Duplicate balance assertion with different amounts",
@@ -344,10 +342,11 @@ impl ErrorCode {
             Self::MultipleInterpolation => "Multiple postings missing amounts for one currency",
             Self::NoPostings => "Transaction has no postings",
             Self::SinglePosting => "Transaction has a single posting",
+            Self::GainDiscrepancy => "Priced gain differs from booked gain",
             Self::NoMatchingLot => "No matching lot for reduction",
             Self::InsufficientUnits => "Not enough units in matching lots",
             Self::AmbiguousLotMatch => "Ambiguous lot match under STRICT booking",
-            Self::ArithmeticOverflow => "Amount exceeds the representable range",
+            Self::ZeroQuantity => "Cannot divide a cost by zero units",
             Self::NegativeCost => "Negative cost",
             Self::ZeroUnitsAtCost => "Zero units held at a cost",
             Self::UndeclaredCurrency => "Currency used without a commodity declaration",
@@ -410,17 +409,8 @@ impl ErrorCode {
             }
             Self::BalanceAssertionFailed => {
                 "A `balance` assertion does not match the computed balance of the \
-                 account (including its sub-accounts) at that date.\n\nThe comparison \
-                 uses a tolerance inferred from the asserted amount's precision.\n\n\
-                 Fix: correct the asserted amount, add the missing transactions, or \
-                 insert a `pad` directive to absorb the difference. The reported \
-                 difference is the exact discrepancy."
-            }
-            Self::BalanceToleranceExceeded => {
-                "A `balance` assertion with an explicit tolerance, e.g. \
-                 `balance Assets:Cash 100.00 ~ 0.05 USD`, differs from the computed \
-                 balance by more than that tolerance.\n\nFix: correct the amount, \
-                 widen the explicit tolerance, or add the missing transactions."
+                 account and its subaccounts at that date.\n\nFix: check for missing transactions \
+                 or correct the assertion. Every difference must be accounted for."
             }
             Self::PadWithoutBalance => {
                 "A `pad` directive is never consumed by a later `balance` assertion \
@@ -451,7 +441,7 @@ impl ErrorCode {
             }
             Self::TransactionUnbalanced => {
                 "The weights of a transaction's postings do not sum to zero per \
-                 currency (beyond the inferred tolerance).\n\nA posting's weight is \
+                 currency.\n\nA posting's weight is \
                  its amount, converted through its cost (`{...}`) or price \
                  (`@`/`@@`) when present.\n\nFix: correct the amounts, or leave \
                  exactly one posting's amount blank and rustledger will interpolate \
@@ -466,6 +456,9 @@ impl ErrorCode {
                 "Reserved for a transaction with zero postings.\n\nNever emitted in \
                  practice: rustledger (like Python beancount) treats a posting-less \
                  transaction as a structurally-valid no-op."
+            }
+            Self::GainDiscrepancy => {
+                "The stated sale or cover price gives a different gain from the journal. Check the price, settlement amount and any missing fee. Record a confirmed rounding difference explicitly."
             }
             Self::SinglePosting => {
                 "A transaction has exactly one posting, which cannot balance on its \
@@ -492,14 +485,8 @@ impl ErrorCode {
                  or label `{\"lot-a\"}` — or open the account with a non-strict \
                  method: `2024-01-01 open Assets:Stock \"FIFO\"`."
             }
-            Self::ArithmeticOverflow => {
-                "An amount, or a running total, is larger than rledger's decimal type \
-                 can represent (about ±7.9×10²⁸ — a 96-bit type with ~28 significant \
-                 digits).\n\nrledger reports this instead of rounding or clamping: a \
-                 clamped figure would be printed as if it were exact, and two clamped \
-                 figures of opposite sign cancel to zero, which would make an \
-                 unbalanced transaction look balanced.\n\nFix: split the transaction, \
-                 or use larger units (thousands, millions) for the commodity."
+            Self::ZeroQuantity => {
+                "A per-unit cost requires a nonzero quantity. Check the units and lot selection."
             }
             Self::NegativeCost => {
                 "A posting's cost amount is negative — a cost basis must be \
@@ -767,7 +754,7 @@ mod tests {
             },
             I::NegativeInferredCost {
                 currency: usd(),
-                per_unit: rust_decimal::Decimal::NEGATIVE_ONE,
+                per_unit: rustledger_core::Number::NEGATIVE_ONE,
             },
             I::AmbiguousInferredCostCurrency {
                 candidates: "EUR, USD".into(),
@@ -784,19 +771,14 @@ mod tests {
             I::NegativeInferredPrice {
                 account: acct(),
                 currency: usd(),
-                price: rust_decimal::Decimal::NEGATIVE_ONE,
+                price: rustledger_core::Number::NEGATIVE_ONE,
             },
             I::CannotInferCurrency { account: acct() },
             I::DoesNotBalance {
                 currency: usd(),
-                residual: rust_decimal::Decimal::ONE,
+                residual: rustledger_core::Number::ONE,
             },
             I::Unrepresentable { currency: usd() },
-            I::PerUnitCostUnderflow {
-                currency: usd(),
-                total: rust_decimal::Decimal::ONE,
-                units: rust_decimal::Decimal::TEN,
-            },
         ];
         for e in interpolation {
             let err = B::Interpolation(e);
@@ -805,13 +787,6 @@ mod tests {
         }
         let not_booked = B::NotBooked { account: acct() };
         assert_eq!(ErrorCode::booking_failure_code_str(&not_booked), "BOOK");
-        let underflow = B::PerUnitCostUnderflow {
-            account: acct(),
-            currency: usd(),
-            total: rust_decimal::Decimal::ONE,
-            units: rust_decimal::Decimal::TEN,
-        };
-        assert_eq!(ErrorCode::booking_failure_code_str(&underflow), "BOOK");
         for err in [
             B::CostPriceCurrencyMismatch {
                 account: acct(),
@@ -830,8 +805,8 @@ mod tests {
         let inventory = B::Inventory(rustledger_core::AccountedBookingError {
             error: Inv::InsufficientUnits {
                 currency: Currency::from("X"),
-                requested: rust_decimal::Decimal::TWO,
-                available: rust_decimal::Decimal::ONE,
+                requested: rustledger_core::Number::TWO,
+                available: rustledger_core::Number::ONE,
             },
             account: acct(),
         });

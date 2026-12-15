@@ -68,7 +68,6 @@ expression: out
               "expected": "-120.00",
               "actual": "-120.00",
               "difference": "0.00",
-              "tolerance": "0.010",
               "holds": true
             }
           ],

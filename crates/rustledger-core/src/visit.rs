@@ -38,7 +38,7 @@
 //! value types pure.
 
 use crate::{
-    CostNumber, Decimal, Directive, IncompleteAmount, MetaValue, Metadata, PriceAnnotation,
+    CostNumber, Directive, IncompleteAmount, MetaValue, Metadata, Number, PriceAnnotation,
 };
 
 /// Walk every position a currency name can appear in this directive,
@@ -335,7 +335,6 @@ fn visit_meta_value_currency<'a>(v: &'a MetaValue, visit: &mut impl FnMut(&'a st
         | MetaValue::Date(_)
         | MetaValue::Number(_)
         | MetaValue::Bool(_)
-        | MetaValue::Int(_)
         | MetaValue::None => {}
     }
 }
@@ -354,7 +353,6 @@ fn visit_meta_value_account<'a>(v: &'a MetaValue, visit: &mut impl FnMut(&'a str
         | MetaValue::Number(_)
         | MetaValue::Bool(_)
         | MetaValue::Amount(_)
-        | MetaValue::Int(_)
         | MetaValue::None => {}
     }
 }
@@ -373,7 +371,6 @@ fn visit_meta_value_tag<'a>(v: &'a MetaValue, visit: &mut impl FnMut(&'a str)) {
         | MetaValue::Number(_)
         | MetaValue::Bool(_)
         | MetaValue::Amount(_)
-        | MetaValue::Int(_)
         | MetaValue::None => {}
     }
 }
@@ -392,7 +389,6 @@ fn visit_meta_value_link<'a>(v: &'a MetaValue, visit: &mut impl FnMut(&'a str)) 
         | MetaValue::Number(_)
         | MetaValue::Bool(_)
         | MetaValue::Amount(_)
-        | MetaValue::Int(_)
         | MetaValue::None => {}
     }
 }
@@ -432,7 +428,7 @@ fn visit_price_currency<'a>(price: &'a PriceAnnotation, visit: &mut impl FnMut(&
 ///   posting's metadata, in insertion order
 /// - `Custom.values` entries that are `MetaValue::Number` or
 ///   `MetaValue::Amount`
-pub fn visit_numbers<'a>(directive: &'a Directive, visit: &mut impl FnMut(&'a Decimal)) {
+pub fn visit_numbers<'a>(directive: &'a Directive, visit: &mut impl FnMut(&'a Number)) {
     match directive {
         Directive::Transaction(txn) => {
             visit_meta_numbers(&txn.meta, visit);
@@ -508,7 +504,7 @@ pub fn visit_metadata<'a>(directive: &'a Directive, visit: &mut impl FnMut(&'a M
 
 fn visit_incomplete_amount_number<'a>(
     amount: &'a IncompleteAmount,
-    visit: &mut impl FnMut(&'a Decimal),
+    visit: &mut impl FnMut(&'a Number),
 ) {
     match amount {
         IncompleteAmount::Complete(a) => visit(&a.number),
@@ -517,7 +513,7 @@ fn visit_incomplete_amount_number<'a>(
     }
 }
 
-fn visit_meta_numbers<'a>(meta: &'a Metadata, visit: &mut impl FnMut(&'a Decimal)) {
+fn visit_meta_numbers<'a>(meta: &'a Metadata, visit: &mut impl FnMut(&'a Number)) {
     for v in meta.values() {
         visit_meta_value_number(v, visit);
     }
@@ -525,7 +521,7 @@ fn visit_meta_numbers<'a>(meta: &'a Metadata, visit: &mut impl FnMut(&'a Decimal
 
 /// Per-`MetaValue` number extractor. See `visit_meta_value_currency` for the
 /// no-`_ => {}`-catch-all rationale.
-fn visit_meta_value_number<'a>(v: &'a MetaValue, visit: &mut impl FnMut(&'a Decimal)) {
+fn visit_meta_value_number<'a>(v: &'a MetaValue, visit: &mut impl FnMut(&'a Number)) {
     match v {
         MetaValue::Number(n) => visit(n),
         MetaValue::Amount(a) => visit(&a.number),
@@ -538,7 +534,6 @@ fn visit_meta_value_number<'a>(v: &'a MetaValue, visit: &mut impl FnMut(&'a Deci
         | MetaValue::Link(_)
         | MetaValue::Date(_)
         | MetaValue::Bool(_)
-        | MetaValue::Int(_)
         | MetaValue::None => {}
     }
 }
@@ -550,7 +545,7 @@ mod tests {
         Amount, Balance, Close, Commodity, CostSpec, Custom, Document, MetaValue, Metadata,
         NaiveDate, Note, Open, Pad, Posting, Price, Spanned, Transaction,
     };
-    use rust_decimal_macros::dec;
+    use rustledger_core::dec;
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         crate::naive_date(y, m, d).unwrap()
@@ -618,7 +613,7 @@ mod tests {
             Directive::Balance(Balance {
                 date: date(2024, 1, 3),
                 account: "Assets:Cash".into(),
-                amount: Amount::new(dec!(100), "USD"),
+                amount: Box::new(Amount::new(dec!(100), "USD")),
                 tolerance: None,
                 meta: Default::default(),
             }),
@@ -713,7 +708,7 @@ mod tests {
             Directive::Balance(Balance {
                 date: date(2024, 1, 3),
                 account: "Assets:X".into(),
-                amount: Amount::new(dec!(0), "USD"),
+                amount: Box::new(Amount::new(dec!(0), "USD")),
                 tolerance: None,
                 meta: Default::default(),
             }),

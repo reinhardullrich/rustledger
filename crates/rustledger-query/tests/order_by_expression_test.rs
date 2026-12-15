@@ -20,7 +20,7 @@
 //! `col0`, so the lookup missed for a different reason -- the query has never
 //! worked.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{Amount, Directive, NaiveDate, Open, Posting, Transaction};
 use rustledger_query::{Executor, Value, parse};
 

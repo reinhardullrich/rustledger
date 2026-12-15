@@ -2,7 +2,7 @@
 //!
 //! Tests cover parsing, execution, aggregation, filtering, and real-world query scenarios.
 
-use rust_decimal_macros::dec;
+use rustledger_core::dec;
 use rustledger_core::{
     Amount, Close, Commodity, CostSpec, Directive, Document, Event, Inventory, NaiveDate, Note,
     Open, Posting, PriceAnnotation, Transaction,
@@ -102,7 +102,7 @@ fn make_test_directives() -> Vec<Directive> {
 fn implicit_price(
     date: NaiveDate,
     base: &str,
-    number: rust_decimal::Decimal,
+    number: rustledger_core::Number,
     quote: &str,
 ) -> Directive {
     Directive::Price(rustledger_core::Price::new(
@@ -292,9 +292,9 @@ fn test_length_counts_chars_not_bytes() {
     let directives = make_test_directives();
     // LENGTH must count Unicode characters, not UTF-8 bytes (matches beanquery).
     let result = execute_query(r#"SELECT length("Café")"#, &directives);
-    assert_eq!(result.rows[0][0], Value::Integer(4));
+    assert_eq!(result.rows[0][0], Value::Number(4.into()));
     let result = execute_query(r#"SELECT length("Coffee ☕ unicode")"#, &directives);
-    assert_eq!(result.rows[0][0], Value::Integer(16));
+    assert_eq!(result.rows[0][0], Value::Number(16.into()));
 }
 
 #[test]
@@ -313,7 +313,7 @@ fn test_string_funcs_in_aggregate_context_use_char_semantics() {
     ];
     // "Café ☕" is 6 chars (more bytes); length must count chars.
     let result = execute_query("SELECT length(max(narration))", &directives);
-    assert_eq!(result.rows[0][0], Value::Integer(6));
+    assert_eq!(result.rows[0][0], Value::Number(6.into()));
     // substr arg3 is the END index: [1:4] of "Café ☕" = "afé" (length-semantics
     // would have returned "afé " with the trailing space).
     let result = execute_query("SELECT substr(max(narration), 1, 4)", &directives);
@@ -443,7 +443,7 @@ fn test_group_by_function_alias() {
     assert_eq!(result.columns[1], "cnt");
     // All rows should have integer year values
     for row in &result.rows {
-        assert!(matches!(row[0], Value::Integer(_)));
+        assert!(matches!(row[0], Value::Number(_)));
     }
 }
 
@@ -457,8 +457,8 @@ fn test_group_by_month_alias() {
     assert!(!result.is_empty());
     // Month values should be 1-12
     for row in &result.rows {
-        if let Value::Integer(m) = &row[0] {
-            assert!((1..=12).contains(m));
+        if let Value::Number(m) = &row[0] {
+            assert!((dec!(1)..=dec!(12)).contains(m));
         } else {
             panic!("Expected integer month");
         }
@@ -544,8 +544,8 @@ fn test_execute_year_function() {
 
     // All years should be 2024
     for row in &result.rows {
-        if let Value::Integer(year) = &row[0] {
-            assert_eq!(*year, 2024);
+        if let Value::Number(year) = &row[0] {
+            assert_eq!(*year, dec!(2024));
         }
     }
 }
@@ -559,8 +559,8 @@ fn test_execute_month_function() {
 
     // All months should be 1 (January)
     for row in &result.rows {
-        if let Value::Integer(month) = &row[0] {
-            assert_eq!(*month, 1);
+        if let Value::Number(month) = &row[0] {
+            assert_eq!(*month, dec!(1));
         }
     }
 }
@@ -575,9 +575,9 @@ fn test_execute_account_functions() {
 }
 
 /// Regression test for issue #938: `ROOT(account, n)` was rejecting integer
-/// literals because the parser produced `Value::Number(Decimal)` for all
+/// literals because the parser produced `Value::Number(Number)` for all
 /// numeric literals, while `eval_root` strictly required `Value::Integer`.
-/// Fixed by teaching the parser to emit `Literal::Integer` for whole-number
+/// Fixed by teaching the parser to emit `Literal::Number` for whole-number
 /// literals.
 #[test]
 fn test_root_with_segment_count() {
@@ -624,7 +624,7 @@ fn test_root_rejects_negative_segment_count() {
 /// Regression test for POSSIGN with literal integer arguments. Before the
 /// #938 fix, `POSSIGN(100, 'Income:Salary')` reached only the `Value::Number`
 /// arm because literals were always parsed as Number. After the fix, the
-/// arg becomes `Value::Integer(100)` and would have failed without the
+/// arg becomes `Value::Number(100.into())` and would have failed without the
 /// matching arm added in `eval_possign`.
 #[test]
 fn test_possign_with_integer_literal_arg() {
@@ -632,11 +632,11 @@ fn test_possign_with_integer_literal_arg() {
 
     // Income (credit-normal) → sign is negated
     let result = execute_query("SELECT POSSIGN(100, 'Income:Salary')", &directives);
-    assert!(matches!(result.rows[0][0], Value::Number(n) if n == dec!(-100)));
+    assert!(matches!(result.rows[0][0].clone(), Value::Number(n) if n == dec!(-100)));
 
     // Assets (debit-normal) → sign preserved
     let result = execute_query("SELECT POSSIGN(100, 'Assets:Bank:Checking')", &directives);
-    assert!(matches!(result.rows[0][0], Value::Number(n) if n == dec!(100)));
+    assert!(matches!(result.rows[0][0].clone(), Value::Number(n) if n == dec!(100)));
 }
 
 /// Side-effect of the #938 fix: SUBSTR previously could not be invoked with
@@ -867,12 +867,12 @@ fn test_average_account_sum_position_merges_to_single_pool() {
     fn buy(account: &str, qty: i64, price: i64) -> Posting {
         Posting::new(
             account,
-            Amount::new(rust_decimal::Decimal::from(qty), "AAPL"),
+            Amount::new(rustledger_core::Number::from(qty), "AAPL"),
         )
         .with_cost(
             CostSpec::empty()
                 .with_number(rustledger_core::CostNumber::PerUnit {
-                    value: rust_decimal::Decimal::from(price),
+                    value: rustledger_core::Number::from(price),
                 })
                 .with_currency("USD"),
         )
@@ -1293,10 +1293,10 @@ fn test_journal_at_cost_balance_keeps_mixed_cost_currencies() {
         Value::Inventory(inv) => inv,
         other => panic!("expected Inventory, got {other:?}"),
     };
-    let mut by_currency: std::collections::HashMap<&str, rust_decimal::Decimal> =
+    let mut by_currency: std::collections::HashMap<&str, rustledger_core::Number> =
         std::collections::HashMap::new();
     for p in last_balance.positions() {
-        by_currency.insert(p.units.currency.as_str(), p.units.number);
+        by_currency.insert(p.units.currency.as_str(), p.units.number.clone());
     }
     assert_eq!(by_currency.get("USD"), Some(&dec!(1500)));
     assert_eq!(by_currency.get("EUR"), Some(&dec!(650)));
@@ -1551,7 +1551,7 @@ fn test_account_balance_is_per_account() {
             && a == "Assets:Bank:Checking"
             && let Value::Inventory(inv) = &row[2]
         {
-            last_checking_balance = Some(inv.position_list()[0].units.number);
+            last_checking_balance = Some(inv.position_list()[0].units.number.clone());
         }
     }
     // After all 5 Checking postings (5000, -150, -45, -1000, -80): final = 3725.
@@ -1985,8 +1985,8 @@ fn test_having_basic() {
     // Should only return accounts with count >= 2
     assert!(!result.is_empty());
     for row in &result.rows {
-        if let Value::Integer(cnt) = &row[1] {
-            assert!(*cnt >= 2, "expected count >= 2, got {cnt}");
+        if let Value::Number(cnt) = &row[1] {
+            assert!(*cnt >= dec!(2), "expected count >= 2, got {cnt}");
         }
     }
 }
@@ -2001,8 +2001,8 @@ fn test_having_with_count() {
 
     // Should only return accounts with more than 1 posting
     for row in &result.rows {
-        if let Value::Integer(cnt) = &row[1] {
-            assert!(*cnt > 1, "expected count > 1, got {cnt}");
+        if let Value::Number(cnt) = &row[1] {
+            assert!(*cnt > dec!(1), "expected count > 1, got {cnt}");
         }
     }
 }
@@ -2337,22 +2337,22 @@ fn test_execute_window_row_number() {
     assert!(!result.is_empty());
 
     // Row numbers should be sequential
-    let row_nums: Vec<i64> = result
+    let row_nums: Vec<rustledger_core::Number> = result
         .rows
         .iter()
         .filter_map(|row| {
-            if let Value::Integer(n) = &row[2] {
-                Some(*n)
+            if let Value::Number(n) = &row[2] {
+                Some(n.clone())
             } else {
                 None
             }
         })
         .collect();
 
-    for (i, &rn) in row_nums.iter().enumerate() {
+    for (i, rn) in row_nums.iter().enumerate() {
         assert_eq!(
-            rn,
-            (i + 1) as i64,
+            *rn,
+            (i + 1).into(),
             "expected row_number {}, got {rn}",
             i + 1
         );
@@ -2546,10 +2546,9 @@ fn test_insert_values() {
 
     assert_eq!(result.rows.len(), 2);
     assert_eq!(result.rows[0][0], Value::String("Checking".to_string()));
-    // Whole-number literals parse as Integer (see issue #938).
-    assert_eq!(result.rows[0][1], Value::Integer(100));
+    assert_eq!(result.rows[0][1], Value::Number(100.into()));
     assert_eq!(result.rows[1][0], Value::String("Savings".to_string()));
-    assert_eq!(result.rows[1][1], Value::Integer(500));
+    assert_eq!(result.rows[1][1], Value::Number(500.into()));
 }
 
 #[test]
@@ -2625,10 +2624,9 @@ fn test_select_from_table_with_order_limit() {
     let result = executor.execute(&select_query).expect("should execute");
 
     assert_eq!(result.rows.len(), 3);
-    // Whole-number literals parse as Integer (see issue #938).
-    assert_eq!(result.rows[0][0], Value::Integer(5));
-    assert_eq!(result.rows[1][0], Value::Integer(4));
-    assert_eq!(result.rows[2][0], Value::Integer(3));
+    assert_eq!(result.rows[0][0], Value::Number(5.into()));
+    assert_eq!(result.rows[1][0], Value::Number(4.into()));
+    assert_eq!(result.rows[2][0], Value::Number(3.into()));
 }
 
 #[test]
@@ -2802,7 +2800,7 @@ fn test_interval_decimal_count_error() {
     let directives = make_test_directives();
     let mut executor = Executor::new(&directives);
 
-    // Decimal count should fail - must be an integer
+    // Number count should fail - must be an integer
     let query = parse("SELECT interval(3.5, 'day')").expect("should parse");
     let result = executor.execute(&query);
 
@@ -2931,8 +2929,8 @@ fn test_select_from_table_filter() {
         .expect("should execute");
 
     assert_eq!(result.len(), 2);
-    assert_eq!(result.rows[0][0], Value::Integer(10));
-    assert_eq!(result.rows[1][0], Value::Integer(20));
+    assert_eq!(result.rows[0][0], Value::Number(10.into()));
+    assert_eq!(result.rows[1][0], Value::Number(20.into()));
 }
 
 #[test]
@@ -3491,8 +3489,8 @@ fn test_division_behavior() {
     // Division should work and return single row
     assert_eq!(result.len(), 1);
     // Result should be 5
-    if let Value::Integer(val) = &result.rows[0][0] {
-        assert_eq!(*val, 5);
+    if let Value::Number(val) = &result.rows[0][0] {
+        assert_eq!(*val, dec!(5));
     } else if let Value::Number(val) = &result.rows[0][0] {
         assert_eq!(*val, dec!(5));
     }
@@ -3559,8 +3557,8 @@ fn test_aggregate_count_on_ledger() {
 
     // COUNT(*) counts all postings matching filter
     let result = execute_query(r#"SELECT COUNT(*) WHERE account ~ "Expenses""#, &directives);
-    if let Value::Integer(count) = &result.rows[0][0] {
-        assert_eq!(*count, 3); // 2 Food + 1 Transport
+    if let Value::Number(count) = &result.rows[0][0] {
+        assert_eq!(*count, dec!(3)); // 2 Food + 1 Transport
     }
 }
 
@@ -3612,8 +3610,8 @@ fn test_aggregate_filtered() {
     // Should have 1 row with aggregate results
     assert_eq!(result.len(), 1);
     // COUNT should be 2 (two Food transactions)
-    if let Value::Integer(count) = &result.rows[0][1] {
-        assert_eq!(*count, 2);
+    if let Value::Number(count) = &result.rows[0][1] {
+        assert_eq!(*count, dec!(2));
     }
 }
 
@@ -3650,8 +3648,8 @@ fn test_group_by_with_having_ledger() {
     // Assets:Bank:Checking has multiple postings
     assert!(!result.is_empty());
     for row in &result.rows {
-        if let Value::Integer(cnt) = &row[1] {
-            assert!(*cnt > 1);
+        if let Value::Number(cnt) = &row[1] {
+            assert!(*cnt > dec!(1));
         }
     }
 }
@@ -3674,8 +3672,8 @@ fn test_window_rank_with_ties() {
     // We have 4 postings to Assets accounts (Checking gets multiple)
     assert!(result.len() >= 2);
     // First posting should have rank 1
-    if let Value::Integer(rank) = &result.rows[0][1] {
-        assert_eq!(*rank, 1);
+    if let Value::Number(rank) = &result.rows[0][1] {
+        assert_eq!(*rank, dec!(1));
     }
 }
 
@@ -3691,8 +3689,8 @@ fn test_window_dense_rank_with_ties() {
     // We have Expenses:Food and Expenses:Transport
     assert!(result.len() >= 2);
     // All Food postings should have same dense_rank
-    if let Value::Integer(rank) = &result.rows[0][1] {
-        assert!(*rank >= 1);
+    if let Value::Number(rank) = &result.rows[0][1] {
+        assert!(*rank >= dec!(1));
     }
 }
 
@@ -3708,8 +3706,8 @@ fn test_window_row_number_on_ledger() {
     assert!(result.len() >= 3);
     // Row numbers should be sequential
     for (i, row) in result.rows.iter().enumerate() {
-        if let Value::Integer(rn) = &row[2] {
-            assert_eq!(*rn, (i + 1) as i64, "Row number should be sequential");
+        if let Value::Number(rn) = &row[2] {
+            assert_eq!(*rn, (i + 1).into(), "Row number should be sequential");
         }
     }
 }
@@ -3750,8 +3748,8 @@ fn test_string_length_ledger() {
     assert!(!result.is_empty());
     // All lengths should be positive
     for row in &result.rows {
-        if let Value::Integer(len) = &row[1] {
-            assert!(*len > 0);
+        if let Value::Number(len) = &row[1] {
+            assert!(*len > dec!(0));
         }
     }
 }
@@ -3887,14 +3885,14 @@ fn test_between_clause() {
     let result = executor.execute(&select_query).expect("should execute");
 
     assert_eq!(result.len(), 3);
-    if let Value::Integer(v) = &result.rows[0][0] {
-        assert_eq!(*v, 5);
+    if let Value::Number(v) = &result.rows[0][0] {
+        assert_eq!(*v, dec!(5));
     }
-    if let Value::Integer(v) = &result.rows[1][0] {
-        assert_eq!(*v, 10);
+    if let Value::Number(v) = &result.rows[1][0] {
+        assert_eq!(*v, dec!(10));
     }
-    if let Value::Integer(v) = &result.rows[2][0] {
-        assert_eq!(*v, 15);
+    if let Value::Number(v) = &result.rows[2][0] {
+        assert_eq!(*v, dec!(15));
     }
 }
 
@@ -4263,8 +4261,8 @@ fn test_in_operator_numeric_set() {
 
     for row in &result.rows {
         let year = match &row[0] {
-            Value::Integer(y) => *y,
-            other => panic!("Expected Integer for year, got {other:?}"),
+            Value::Number(y) => y.to_i64().unwrap(),
+            other => panic!("Expected Number for year, got {other:?}"),
         };
         assert!(
             year == 2023 || year == 2024,
@@ -4325,8 +4323,8 @@ fn test_not_in_operator_numeric_set() {
 
     for row in &result.rows {
         let year = match &row[0] {
-            Value::Integer(y) => *y,
-            other => panic!("Expected Integer for year, got {other:?}"),
+            Value::Number(y) => y.to_i64().unwrap(),
+            other => panic!("Expected Number for year, got {other:?}"),
         };
         assert_eq!(year, 2025, "Expected only 2025 postings");
     }
@@ -5168,9 +5166,9 @@ fn test_string_length_on_set() {
 
     // At least some transactions have tags
     if !result.is_empty()
-        && let Value::Integer(n) = &result.rows[0][0]
+        && let Value::Number(n) = &result.rows[0][0]
     {
-        assert!(*n > 0);
+        assert!(*n > dec!(0));
     }
 }
 
@@ -5321,8 +5319,8 @@ fn test_aggregation_having_with_alias() {
 
     // Only accounts with more than 1 posting
     for row in &result.rows {
-        if let Value::Integer(n) = &row[1] {
-            assert!(*n > 1);
+        if let Value::Number(n) = &row[1] {
+            assert!(*n > dec!(1));
         }
     }
 }
@@ -5380,11 +5378,17 @@ fn make_large_directives() -> Vec<Directive> {
         let txn = Transaction::new(date(2024, 1, day), format!("Transaction {i}"))
             .with_synthesized_posting(Posting::new(
                 "Expenses:Test",
-                Amount::new(dec!(10) + rust_decimal::Decimal::from(i64::from(i)), "USD"),
+                Amount::new(
+                    dec!(10) + rustledger_core::Number::from(i64::from(i)),
+                    "USD",
+                ),
             ))
             .with_synthesized_posting(Posting::new(
                 "Assets:Bank",
-                Amount::new(dec!(-10) - rust_decimal::Decimal::from(i64::from(i)), "USD"),
+                Amount::new(
+                    dec!(-10) - rustledger_core::Number::from(i64::from(i)),
+                    "USD",
+                ),
             ));
         directives.push(Directive::Transaction(txn));
     }
@@ -5451,7 +5455,7 @@ fn test_parallel_execution_matches_sequential() {
     );
 
     assert_eq!(result.len(), 1);
-    // SUM(number) returns a Number (Decimal), not an Amount
+    // SUM(number) returns a Number (Number), not an Amount
     match &result.rows[0][0] {
         Value::Number(n) => {
             assert_eq!(*n, dec!(134895), "parallel SUM should equal expected total");
@@ -6063,7 +6067,7 @@ fn test_prices_table_excludes_transaction_derived_implicit_prices() {
     assert_eq!(result.len(), 1);
     assert_eq!(
         result.rows[0][0],
-        Value::Integer(0),
+        Value::Number(0.into()),
         "#prices must be empty when no Price directive is declared, even if \
          transactions carry cost annotations (bean-query compat — issue #1048)"
     );
@@ -7013,8 +7017,10 @@ fn user_metadata_cannot_shadow_the_lineno_column() {
     let file_id = source_map.add_file("ledger.beancount".into(), source.into());
 
     let mut note = Note::new(date(2024, 1, 3), "Assets:Cash", "n");
-    note.meta
-        .insert("lineno".to_string(), rustledger_core::MetaValue::Int(999));
+    note.meta.insert(
+        "lineno".to_string(),
+        rustledger_core::MetaValue::Number((999).into()),
+    );
     let dirs = [Directive::Note(note)];
     let spanned: Vec<Spanned<rustledger_core::Directive>> = dirs
         .iter()
@@ -7032,7 +7038,7 @@ fn user_metadata_cannot_shadow_the_lineno_column() {
         .expect("query should execute");
     assert_eq!(
         col.rows[0][0],
-        Value::Integer(3),
+        Value::Number(3.into()),
         "the lineno column must be the note's real line (3), taken from the \
          source location and not from metadata"
     );
@@ -7043,7 +7049,7 @@ fn user_metadata_cannot_shadow_the_lineno_column() {
     match &meta.rows[0][0] {
         Value::Object(map) => assert_eq!(
             map.get("lineno"),
-            Some(&Value::Integer(999)),
+            Some(&Value::Number(999.into())),
             "the user's value must win inside `meta`, as bean-query does"
         ),
         other => panic!("#entries.meta should be a map, got {other:?}"),
@@ -8049,7 +8055,7 @@ fn test_entries_table_id_column() {
 
     // IDs should be sequential integers starting from 0
     for (i, row) in result.rows.iter().enumerate() {
-        assert_eq!(row[0], Value::Integer(i as i64));
+        assert_eq!(row[0], Value::Number((i as i64).into()));
     }
 }
 
@@ -8607,7 +8613,7 @@ fn test_postings_table_type_and_id_columns() {
     let result = execute_query("SELECT type, id FROM #postings LIMIT 1", &directives);
     assert_eq!(result.rows[0][0], Value::String("transaction".to_string()));
     // id is an integer index
-    assert!(matches!(result.rows[0][1], Value::Integer(_)));
+    assert!(matches!(result.rows[0][1], Value::Number(_)));
 }
 
 #[test]
@@ -8617,9 +8623,9 @@ fn test_postings_table_date_parts() {
         "SELECT year, month, day FROM #postings WHERE narration = 'Groceries' LIMIT 1",
         &directives,
     );
-    assert_eq!(result.rows[0][0], Value::Integer(2024));
-    assert_eq!(result.rows[0][1], Value::Integer(1));
-    assert_eq!(result.rows[0][2], Value::Integer(15));
+    assert_eq!(result.rows[0][0], Value::Number(2024.into()));
+    assert_eq!(result.rows[0][1], Value::Number(1.into()));
+    assert_eq!(result.rows[0][2], Value::Number(15.into()));
 }
 
 #[test]
@@ -9688,11 +9694,11 @@ fn test_pure_aggregate_no_implicit_group_by() {
     // Should return 1 row with the total count
     assert_eq!(result.len(), 1, "Pure aggregate should return 1 row");
 
-    if let Value::Integer(n) = &result.rows[0][0] {
+    if let Value::Number(n) = &result.rows[0][0] {
         // 4 postings total (2 from grocery, 2 from stock purchase)
-        assert_eq!(*n, 4, "Should count all 4 postings");
+        assert_eq!(*n, dec!(4), "Should count all 4 postings");
     } else {
-        panic!("Expected Integer for count(*)");
+        panic!("Expected Number for count(*)");
     }
 }
 
@@ -10076,12 +10082,12 @@ fn test_issue_593_cost_preserves_sign_for_sells() {
     assert_eq!(sum_result.rows.len(), 1);
     // SUM can return either Amount or Inventory with single position
     let sum_value = match &sum_result.rows[0][0] {
-        Value::Amount(a) => a.number,
+        Value::Amount(a) => a.number.clone(),
         Value::Inventory(inv) => {
             let positions = inv.position_list();
             assert_eq!(positions.len(), 1, "Expected single position in inventory");
             assert_eq!(positions[0].units.currency.as_ref(), "EUR");
-            positions[0].units.number
+            positions[0].units.number.clone()
         }
         other => panic!("Expected Amount or Inventory, got {other:?}"),
     };
@@ -10100,12 +10106,12 @@ fn test_issue_593_cost_preserves_sign_for_sells() {
 
     assert_eq!(cost_sum_result.rows.len(), 1);
     let cost_sum_value = match &cost_sum_result.rows[0][0] {
-        Value::Amount(a) => a.number,
+        Value::Amount(a) => a.number.clone(),
         Value::Inventory(inv) => {
             let positions = inv.position_list();
             assert_eq!(positions.len(), 1, "Expected single position in inventory");
             assert_eq!(positions[0].units.currency.as_ref(), "EUR");
-            positions[0].units.number
+            positions[0].units.number.clone()
         }
         other => panic!("Expected Amount or Inventory, got {other:?}"),
     };
@@ -10249,12 +10255,12 @@ fn test_issue_593_value_uses_latest_implicit_price() {
     assert_eq!(sum_result.rows.len(), 1);
     // SUM can return either Amount or Inventory with single position
     let sum_value = match &sum_result.rows[0][0] {
-        Value::Amount(a) => a.number,
+        Value::Amount(a) => a.number.clone(),
         Value::Inventory(inv) => {
             let positions = inv.position_list();
             assert_eq!(positions.len(), 1, "Expected single position in inventory");
             assert_eq!(positions[0].units.currency.as_ref(), "EUR");
-            positions[0].units.number
+            positions[0].units.number.clone()
         }
         other => panic!("Expected Amount or Inventory, got {other:?}"),
     };
@@ -11278,7 +11284,7 @@ fn test_null_comparison_excludes_rows() {
     let count = |q: &str| -> i64 {
         let r = execute_query(q, &dirs);
         match r.rows.first().and_then(|row| row.first()) {
-            Some(Value::Integer(n)) => *n,
+            Some(Value::Number(n)) => n.to_i64().unwrap(),
             other => panic!("expected an integer count, got {other:?}"),
         }
     };
@@ -11395,12 +11401,11 @@ fn test_round_negative_precision() {
         let result = execute_query(&format!("SELECT {q}"), &directives);
         assert_eq!(result.rows[0][0], Value::Number(expected), "for {q}");
     }
-    // Integer arguments round too (beanquery round(1234,-2)=1200), staying
-    // integers; non-negative precision is a no-op.
+    // A negative precision rounds whole values to the left of the decimal point.
     let result = execute_query("SELECT round(1234, -2)", &directives);
-    assert_eq!(result.rows[0][0], Value::Integer(1200));
+    assert_eq!(result.rows[0][0], Value::Number(1200.into()));
     let result = execute_query("SELECT round(1234, 2)", &directives);
-    assert_eq!(result.rows[0][0], Value::Integer(1234));
+    assert_eq!(result.rows[0][0], Value::Number(1234.into()));
 }
 
 #[test]
@@ -11430,17 +11435,17 @@ fn test_boolean_and_null_literals_in_expressions() {
     // TRUE/FALSE/NULL must parse as literals in expression position; the bare
     // column parser used to shadow them, yielding "column not found".
     let total = match &execute_query("SELECT count(*)", &directives).rows[0][0] {
-        Value::Integer(n) => *n,
+        Value::Number(n) => n.to_i64().unwrap(),
         v => panic!("expected integer count, got {v:?}"),
     };
     assert_eq!(
         execute_query("SELECT count(*) WHERE TRUE", &directives).rows[0][0],
-        Value::Integer(total),
+        Value::Number(total.into()),
         "WHERE TRUE should match all rows"
     );
     assert_eq!(
         execute_query("SELECT count(*) WHERE FALSE", &directives).rows[0][0],
-        Value::Integer(0),
+        Value::Number(0.into()),
         "WHERE FALSE should match no rows"
     );
     assert!(matches!(
@@ -11528,7 +11533,7 @@ fn test_pivot_by_first_column_is_the_row_key() {
 /// and including it: the buy counted, the sales as `book` classified them.
 #[test]
 fn account_balance_reads_a_same_transaction_short_as_booked() {
-    let lot = |n: rust_decimal::Decimal, cost: rust_decimal::Decimal| {
+    let lot = |n: rustledger_core::Number, cost: rustledger_core::Number| {
         Posting::new("Assets:Brokerage", Amount::new(n, "AAPL")).with_cost(
             CostSpec::empty()
                 .with_number(rustledger_core::CostNumber::PerUnit { value: cost })
@@ -11561,7 +11566,7 @@ fn account_balance_reads_a_same_transaction_short_as_booked() {
         r#"SELECT account_balance WHERE account = "Assets:Brokerage""#,
         &directives,
     );
-    let rows: Vec<Vec<(rust_decimal::Decimal, Option<rust_decimal::Decimal>)>> = result
+    let rows: Vec<Vec<(rustledger_core::Number, Option<rustledger_core::Number>)>> = result
         .rows
         .iter()
         .map(|row| {
@@ -11571,7 +11576,12 @@ fn account_balance_reads_a_same_transaction_short_as_booked() {
             let mut lots: Vec<_> = inv
                 .position_list()
                 .iter()
-                .map(|p| (p.units.number, p.cost.as_ref().map(|c| c.number)))
+                .map(|p| {
+                    (
+                        p.units.number.clone(),
+                        p.cost.as_ref().map(|c| c.number.clone()),
+                    )
+                })
                 .collect();
             lots.sort();
             lots

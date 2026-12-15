@@ -6,8 +6,8 @@
 //! Reference: spec/tla/ValidationCorrect.tla
 
 use proptest::prelude::*;
-use rust_decimal::Decimal;
 use rustledger_core::NaiveDate;
+use rustledger_core::Number;
 use rustledger_core::Spanned;
 use rustledger_core::{Amount, Balance, Directive, IncompleteAmount, Open, Posting, Transaction};
 use rustledger_validate::ErrorCode;
@@ -37,7 +37,7 @@ fn account_strategy() -> impl Strategy<Value = String> {
 }
 
 /// Helper to create a complete amount for postings
-fn complete(number: Decimal, currency: &str) -> Option<IncompleteAmount> {
+fn complete(number: Number, currency: &str) -> Option<IncompleteAmount> {
     Some(IncompleteAmount::Complete(Amount::new(number, currency)))
 }
 
@@ -50,9 +50,6 @@ proptest! {
 
     /// TLA+ ValidationCorrect ErrorMeansFirstMismatch:
     /// If a balance assertion error is reported, the expected and actual differ
-    ///
-    /// Note: With beancount's 2x tolerance multiplier for balance assertions,
-    /// integer amounts have tolerance = 0.5 * 2 = 1.0, so difference must be > 1.
     #[test]
     fn prop_balance_error_means_mismatch(
         open_date in date_strategy(),
@@ -67,10 +64,7 @@ proptest! {
             balance_date
         };
 
-        // Ensure difference exceeds the 2x tolerance for integer amounts.
-        // For integers (scale=0), tolerance = 0.5 * 2 = 1.0, so diff must be > 1.
-        let diff = (actual_balance - wrong_expected).abs();
-        prop_assume!(diff > 1);
+        prop_assume!(actual_balance != wrong_expected);
 
         let account = "Assets:Bank:Checking".to_string();
 
@@ -93,7 +87,7 @@ proptest! {
                 postings: vec![
                     Spanned::synthesized(Posting {
                         account: account.clone().into(),
-                        units: complete(Decimal::from(actual_balance), "USD"),
+                        units: complete(Number::from(actual_balance), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -103,7 +97,7 @@ proptest! {
                     }),
                     Spanned::synthesized(Posting {
                         account: "Equity:Opening".into(),
-                        units: complete(Decimal::from(-actual_balance), "USD"),
+                        units: complete(Number::from(-actual_balance), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -115,7 +109,7 @@ proptest! {
                 meta: Default::default(),
             }),
             // Balance assertion with wrong expected
-            Directive::Balance(Balance::new(balance_date, account, Amount::new(Decimal::from(wrong_expected), "USD"))),
+            Directive::Balance(Balance::new(balance_date, account, Amount::new(Number::from(wrong_expected), "USD"))),
         ];
 
         let errors = validate(&directives);
@@ -166,7 +160,7 @@ proptest! {
                 postings: vec![
                     Spanned::synthesized(Posting {
                         account: account.clone().into(),
-                        units: complete(Decimal::from(balance_amount), "USD"),
+                        units: complete(Number::from(balance_amount), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -176,7 +170,7 @@ proptest! {
                     }),
                     Spanned::synthesized(Posting {
                         account: "Equity:Opening".into(),
-                        units: complete(Decimal::from(-balance_amount), "USD"),
+                        units: complete(Number::from(-balance_amount), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -188,7 +182,7 @@ proptest! {
                 meta: Default::default(),
             }),
             // Balance assertion with correct expected
-            Directive::Balance(Balance::new(balance_date, account, Amount::new(Decimal::from(balance_amount), "USD"))),
+            Directive::Balance(Balance::new(balance_date, account, Amount::new(Number::from(balance_amount), "USD"))),
         ];
 
         let errors = validate(&directives);
@@ -235,7 +229,7 @@ proptest! {
                 postings: vec![
                     Spanned::synthesized(Posting {
                         account: account.clone().into(),
-                        units: complete(Decimal::from(*deposit), "USD"),
+                        units: complete(Number::from(*deposit), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -245,7 +239,7 @@ proptest! {
                     }),
                     Spanned::synthesized(Posting {
                         account: "Income:Salary".into(),
-                        units: complete(Decimal::from(-*deposit), "USD"),
+                        units: complete(Number::from(-*deposit), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -260,7 +254,7 @@ proptest! {
 
         // Add balance assertion at end
         let balance_date = open_date.checked_add(jiff::ToSpan::days(deposits.len() as i64 + 2)).unwrap();
-        directives.push(Directive::Balance(Balance::new(balance_date, account, Amount::new(Decimal::from(total), "USD"))));
+        directives.push(Directive::Balance(Balance::new(balance_date, account, Amount::new(Number::from(total), "USD"))));
 
         let errors = validate(&directives);
 
@@ -299,7 +293,7 @@ proptest! {
                 postings: vec![
                     Spanned::synthesized(Posting {
                         account: account.clone().into(),
-                        units: complete(Decimal::from(100), "USD"),
+                        units: complete(Number::from(100), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -309,7 +303,7 @@ proptest! {
                     }),
                     Spanned::synthesized(Posting {
                         account: "Equity:Opening".into(),
-                        units: complete(Decimal::from(-100), "USD"),
+                        units: complete(Number::from(-100), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -407,7 +401,7 @@ proptest! {
                 postings: vec![
                     Spanned::synthesized(Posting {
                         account: account.into(),
-                        units: complete(Decimal::from(balance_amount), "USD"),
+                        units: complete(Number::from(balance_amount), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -417,7 +411,7 @@ proptest! {
                     }),
                     Spanned::synthesized(Posting {
                         account: "Equity:Opening".into(),
-                        units: complete(Decimal::from(-balance_amount), "USD"),
+                        units: complete(Number::from(-balance_amount), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -450,25 +444,17 @@ proptest! {
         }
     }
 
-    /// TLA+ ValidationCorrect: Tolerance bounds are respected.
-    ///
-    /// Balance assertions within tolerance should pass.
-    /// Balance assertions outside tolerance should fail.
+    /// A balance assertion succeeds exactly when the two amounts are equal.
     #[test]
-    fn prop_tolerance_bounds_respected(
+    fn prop_balance_requires_equality_at_every_scale(
         open_date in date_strategy(),
         actual_balance in 100i64..1000,
     ) {
         let balance_date = open_date .checked_add(jiff::ToSpan::days(1)).unwrap();
         let account = "Assets:Bank:Checking".to_string();
 
-        // Use decimal amounts to get smaller tolerance
-        let actual_dec = Decimal::new(actual_balance, 2); // e.g., 1.00 to 10.00
-        let within_tol = actual_dec + Decimal::new(1, 3); // +0.001 (within 0.005 * 2 = 0.01)
-        let outside_tol = actual_dec + Decimal::new(2, 2); // +0.02 (outside tolerance)
-
-        // Test within tolerance
-        let directives_within = vec![
+        let actual_dec = Number::new(actual_balance, 2);
+        let mut directives = vec![
             Directive::Open(Open {
                 date: open_date,
                 account: account.clone().into(),
@@ -485,7 +471,7 @@ proptest! {
                 postings: vec![
                     Spanned::synthesized(Posting {
                         account: account.clone().into(),
-                        units: Some(IncompleteAmount::Complete(Amount::new(actual_dec, "USD"))),
+                        units: Some(IncompleteAmount::Complete(Amount::new(actual_dec.clone(), "USD"))),
                         cost: None,
                         price: None,
                         flag: None,
@@ -495,7 +481,7 @@ proptest! {
                     }),
                     Spanned::synthesized(Posting {
                         account: "Equity:Opening".into(),
-                        units: Some(IncompleteAmount::Complete(Amount::new(-actual_dec, "USD"))),
+                        units: Some(IncompleteAmount::Complete(Amount::new(-actual_dec.clone(), "USD"))),
                         cost: None,
                         price: None,
                         flag: None,
@@ -506,68 +492,16 @@ proptest! {
                 ],
                 meta: Default::default(),
             }),
-            Directive::Balance(Balance::new(balance_date, account.clone(), Amount::new(within_tol, "USD"))),
         ];
-
-        let errors_within = validate(&directives_within);
-        let has_error_within = errors_within.iter().any(|e| e.code == ErrorCode::BalanceAssertionFailed);
-
-        prop_assert!(
-            !has_error_within,
-            "Balance within tolerance should pass: actual={}, expected={}",
-            actual_dec, within_tol
-        );
-
-        // Test outside tolerance
-        let directives_outside = vec![
-            Directive::Open(Open {
-                date: open_date,
-                account: account.clone().into(),
-                currencies: vec!["USD".into()],
-                booking: None,
-                meta: Default::default(),
-            }),
-            Directive::Transaction(Transaction {
-                date: open_date,
-                flag: '*',
-                payee: None,
-                narration: "Initial deposit".into(),
-                extras: rustledger_core::TransactionExtras::new(),
-                postings: vec![
-                    Spanned::synthesized(Posting {
-                        account: account.clone().into(),
-                        units: Some(IncompleteAmount::Complete(Amount::new(actual_dec, "USD"))),
-                        cost: None,
-                        price: None,
-                        flag: None,
-                        meta: Default::default(),
-                        comments: rustledger_core::PostingComments::new(),
-                        booking: Default::default(),
-                    }),
-                    Spanned::synthesized(Posting {
-                        account: "Equity:Opening".into(),
-                        units: Some(IncompleteAmount::Complete(Amount::new(-actual_dec, "USD"))),
-                        cost: None,
-                        price: None,
-                        flag: None,
-                        meta: Default::default(),
-                        comments: rustledger_core::PostingComments::new(),
-                        booking: Default::default(),
-                    }),
-                ],
-                meta: Default::default(),
-            }),
-            Directive::Balance(Balance::new(balance_date, account, Amount::new(outside_tol, "USD"))),
-        ];
-
-        let errors_outside = validate(&directives_outside);
-        let has_error_outside = errors_outside.iter().any(|e| e.code == ErrorCode::BalanceAssertionFailed);
-
-        prop_assert!(
-            has_error_outside,
-            "Balance outside tolerance should fail: actual={}, expected={}",
-            actual_dec, outside_tol
-        );
+        let tiny = Number::ONE / Number::from(3) / Number::from(1000000000);
+        for diff in [Number::ZERO, Number::new(1,3), Number::new(-2,2), tiny.clone(), -tiny] {
+            let expected = actual_dec.clone() + diff.clone();
+            directives.push(Directive::Balance(Balance::new(balance_date,account.clone(),Amount::new(expected.clone(),"USD"))));
+            let errors=validate(&directives);
+            let mismatch=errors.iter().any(|e| e.code == ErrorCode::BalanceAssertionFailed);
+            prop_assert_eq!(mismatch,!diff.is_zero(),"actual={}, expected={}",actual_dec,expected);
+            directives.pop();
+        }
     }
 
     /// TLA+ ValidationCorrect: First error detected is accurate.
@@ -583,7 +517,6 @@ proptest! {
         let account2 = "Assets:Bank:Savings".to_string();
         let balance_date = open_date .checked_add(jiff::ToSpan::days(1)).unwrap();
 
-        // Wrong expected values (differ by more than tolerance)
         let wrong_expected1 = actual_balance + 100;
         let wrong_expected2 = actual_balance + 200;
 
@@ -611,7 +544,7 @@ proptest! {
                 postings: vec![
                     Spanned::synthesized(Posting {
                         account: account1.clone().into(),
-                        units: complete(Decimal::from(actual_balance), "USD"),
+                        units: complete(Number::from(actual_balance), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -621,7 +554,7 @@ proptest! {
                     }),
                     Spanned::synthesized(Posting {
                         account: account2.clone().into(),
-                        units: complete(Decimal::from(actual_balance), "USD"),
+                        units: complete(Number::from(actual_balance), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -631,7 +564,7 @@ proptest! {
                     }),
                     Spanned::synthesized(Posting {
                         account: "Equity:Opening".into(),
-                        units: complete(Decimal::from(-actual_balance * 2), "USD"),
+                        units: complete(Number::from(-actual_balance * 2), "USD"),
                         cost: None,
                         price: None,
                         flag: None,
@@ -642,8 +575,8 @@ proptest! {
                 ],
                 meta: Default::default(),
             }),
-            Directive::Balance(Balance::new(balance_date, account1, Amount::new(Decimal::from(wrong_expected1), "USD"))),
-            Directive::Balance(Balance::new(balance_date, account2, Amount::new(Decimal::from(wrong_expected2), "USD"))),
+            Directive::Balance(Balance::new(balance_date, account1, Amount::new(Number::from(wrong_expected1), "USD"))),
+            Directive::Balance(Balance::new(balance_date, account2, Amount::new(Number::from(wrong_expected2), "USD"))),
         ];
 
         let errors = validate(&directives);

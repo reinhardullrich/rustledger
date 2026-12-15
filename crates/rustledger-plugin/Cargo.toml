@@ -43,11 +43,7 @@ serde_json.workspace = true
 rmp-serde.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
-rust_decimal.workspace = true
 rustc-hash.workspace = true
-# Python-precision quotients in plugin messages (already in the tree through
-# rustledger-core).
-bigdecimal = "0.4"
 jiff.workspace = true
 regex.workspace = true
 # NFKC-normalizes discovered document directory names, as beancount's
@@ -63,7 +59,6 @@ dirs = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
-rust_decimal_macros.workspace = true
 wat.workspace = true
 proptest.workspace = true
 rustledger-proptest.workspace = true

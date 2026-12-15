@@ -23,7 +23,8 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use rust_decimal::Decimal;
+#[cfg(test)]
+use rustledger_core::Number;
 use rustledger_ops::transfer::{
     LocatedDirective, TransferConfig, TransferMatch, find_transfers_in_ledger,
 };
@@ -68,10 +69,6 @@ pub struct Args {
     /// Maximum number of days between matched transactions.
     #[arg(long, default_value_t = 3)]
     pub date_window: i64,
-
-    /// Amount tolerance for matching (in the transaction currency).
-    #[arg(long, default_value = "0")]
-    pub amount_tolerance: String,
 
     /// Write `^xfer-YYYYMMDD-<hash>` links to source files instead of just
     /// previewing them.
@@ -124,11 +121,8 @@ pub fn run_with_writer<W: std::io::Write>(
     err: &mut dyn std::io::Write,
 ) -> Result<ExitCode> {
     let messages = &mut Messages::new(err, warnings);
-    let tolerance = Decimal::from_str_exact(&args.amount_tolerance)
-        .with_context(|| format!("invalid --amount-tolerance: {}", args.amount_tolerance))?;
     let config = TransferConfig {
         date_window_days: args.date_window,
-        amount_tolerance: tolerance,
     };
 
     // Load every input file separately so we can attach the file's path to
@@ -477,7 +471,7 @@ mod tests {
             to_account: Some("Assets:Savings".into()),
             to_filename: Some(to_file.into()),
             to_lineno: Some(to_line),
-            amount: Decimal::new(50000, 2),
+            amount: Number::new(50000, 2),
             currency: "USD".into(),
             confidence: 0.95,
             date: date.into(),
@@ -582,7 +576,6 @@ mod tests {
             files: vec![checking.clone(), savings.clone()],
             min_confidence: 0.8,
             date_window: 3,
-            amount_tolerance: "0.01".to_string(),
             apply: true,
             format: OutputFormat::Json,
         };
@@ -647,7 +640,6 @@ mod tests {
             files: vec![a.clone(), b],
             min_confidence: 0.8,
             date_window: 3,
-            amount_tolerance: "0.01".to_string(),
             apply: false,
             format: OutputFormat::Json,
         };
@@ -684,7 +676,6 @@ mod tests {
             files: a.files.clone(),
             min_confidence: a.min_confidence,
             date_window: a.date_window,
-            amount_tolerance: a.amount_tolerance.clone(),
             apply: a.apply,
             format: a.format,
         }
@@ -709,7 +700,6 @@ mod tests {
             files: vec![f.clone()],
             min_confidence: 0.7, // permissive so we'd see the match if it existed
             date_window: 3,
-            amount_tolerance: "0.01".to_string(),
             apply: true,
             format: OutputFormat::Json,
         };
@@ -746,7 +736,6 @@ mod tests {
             files: vec![checking.clone(), savings.clone()],
             min_confidence: 0.8,
             date_window: 3,
-            amount_tolerance: "0.01".to_string(),
             apply: true,
             format: OutputFormat::Json,
         };
