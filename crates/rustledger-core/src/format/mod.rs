@@ -10,16 +10,18 @@ mod helpers;
 mod transaction;
 
 pub use align::{Alignment, FormatLine, render_lines, resolve_alignment};
-pub(crate) use amount::{format_amount_with, format_cost_spec, format_price_annotation};
+pub use amount::format_amount_with;
+pub(crate) use amount::{format_cost_spec, format_price_annotation};
 use directives::{
     format_balance_lines, format_close_lines, format_commodity_lines, format_custom_lines,
     format_document_lines, format_event_lines, format_note_lines, format_open_lines,
     format_pad_lines, format_price_lines, format_query_lines,
 };
+pub(crate) use helpers::push_custom_values;
 pub use helpers::{
-    escape_csv, escape_json, escape_string, is_display_unsafe, is_lone_capital, push_escaped_csv,
+    escape_csv, escape_json, escape_string, format_meta_value, is_display_unsafe, is_lone_capital,
+    push_escaped_csv,
 };
-pub(crate) use helpers::{format_meta_value, push_custom_values};
 pub(crate) use transaction::{format_incomplete_amount, format_transaction_lines};
 pub use transaction::{format_posting_line, posting_format_line};
 
