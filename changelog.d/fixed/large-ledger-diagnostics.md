@@ -1,0 +1,1 @@
+- The editor now validates files above 500 KiB and shows their balance results. Missing includes now name the path from the journal on both disk and virtual filesystems. Duplicate and cyclic include messages use journal-relative paths where possible.

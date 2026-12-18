@@ -149,8 +149,7 @@ fn test_unread_inventories_at_cost_accounts_are_kept() {
 
 /// A ledger with plugins configured skips as one without: booking's engine
 /// is dropped before the regular plugins run, so no plugin can read it.
-/// `implicit_prices` still adds the price of the priced posting, and
-/// `check_closing` still asserts the closed account is empty.
+/// Both proposed changes must be rejected even when booking skips inventories.
 #[test]
 fn test_unread_inventories_with_plugins_configured() {
     let file = write(
@@ -183,12 +182,22 @@ plugin "beancount.plugins.check_closing"
             _ => None,
         })
         .collect();
-    assert_eq!(prices, vec![("EUR".to_string(), dec!(1.10))]);
-    // `check_closing` inserted a zero assertion the day after, which fails
-    // on the 1.00 USD the validator's inventory holds.
+
+    assert!(prices.is_empty());
     let errors = codes(&ledger);
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].1.contains("Expenses:Fees"), "{errors:?}");
+    assert_eq!(
+        errors
+            .iter()
+            .map(|(code, _)| code.as_str())
+            .collect::<Vec<_>>(),
+        ["PLUGIN_WRITE", "PLUGIN_WRITE"]
+    );
+    for name in ["implicit_prices", "check_closing"] {
+        assert!(
+            errors.iter().any(|(_, message)| message.contains(name)),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]

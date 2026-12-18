@@ -156,23 +156,20 @@ pub fn query(source: &str, query_str: &str) -> Result<JsValue, JsError> {
 
     let load = load_and_book(source);
 
-    // Refuse only by the rule the file-based query surfaces share (#2861,
-    // #2882): a parse error or a booking failure. Any other load error, a
-    // plugin's error or an include the text cannot resolve, is reported beside
-    // the rows, as bean-query answers over it; before #2882 every
-    // severity-error refused here (`has_fatal`), a plugin's included.
-    if load.query_blocked {
-        let result = QueryResult {
+    let mut warnings = load.reported_query_errors();
+    let before = warnings.len();
+    warnings.extend(
+        run_validation(&load)
+            .into_iter()
+            .filter(crate::helpers::blocks_financial_output),
+    );
+    if load.query_blocked || warnings.len() != before {
+        return to_js(&QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
-            errors: load.reported_query_errors(),
-        };
-        return to_js(&result);
+            errors: warnings,
+        });
     }
-
-    // Carry the load's errors and warnings through every result path so
-    // callers still see them alongside (or instead of) query output.
-    let warnings = load.reported_query_errors();
 
     // Parse the query
     let query = match parse_query(query_str) {
@@ -333,42 +330,11 @@ pub fn expand_pads(source: &str) -> Result<JsValue, JsError> {
     to_js(&result)
 }
 
-/// Materialize a plugin's `ops` against its input wrapper list,
-/// producing the resulting flat wrapper list. Used by WASM entry
-/// points that need to round-trip a plugin's output back to
-/// `Vec<Directive>` for JSON serialization.
-#[cfg(feature = "plugins")]
-pub fn materialize_plugin_ops(
-    input: &[rustledger_plugin::types::DirectiveWrapper],
-    output: &rustledger_plugin::types::PluginOutput,
-) -> Vec<rustledger_plugin::types::DirectiveWrapper> {
-    let mut out = Vec::with_capacity(output.ops.len());
-    for op in &output.ops {
-        match op {
-            rustledger_plugin::PluginOp::Keep(i) => {
-                if let Some(w) = input.get(*i) {
-                    out.push(w.clone());
-                }
-            }
-            rustledger_plugin::PluginOp::Modify(_, w) | rustledger_plugin::PluginOp::Insert(w) => {
-                out.push(w.clone());
-            }
-            rustledger_plugin::PluginOp::Delete(_) => {}
-        }
-    }
-    out
-}
-
 /// Run a single named plugin against a Beancount source and return
 /// the resulting directives as JSON.
 #[cfg(feature = "plugins")]
 #[wasm_bindgen(js_name = "runPlugin")]
 pub fn run_plugin(source: &str, plugin_name: &str) -> Result<JsValue, JsError> {
-    use rustledger_plugin::{
-        NativePluginRegistry, PluginInput, PluginOptions, directives_to_wrappers,
-        wrappers_to_directives,
-    };
-
     let load = load_and_book(source);
 
     // Return early only on actual errors (parse/booking); warnings must not
@@ -381,60 +347,7 @@ pub fn run_plugin(source: &str, plugin_name: &str) -> Result<JsValue, JsError> {
         return to_js(&result);
     }
 
-    // Carry non-fatal load warnings through every result path.
-    let warnings = load.reported_errors();
-
-    // Find and run the plugin
-    let registry = NativePluginRegistry::global();
-    // External API runs plugins on already-booked input — synth
-    // plugins are a loader-internal concern and would re-emit Opens
-    // for accounts the booking pass already opened.
-    let Some(plugin) = registry.find_regular(plugin_name) else {
-        let mut errors = warnings;
-        errors.push(Error::new(format!("Unknown plugin: {plugin_name}")));
-        let result = PluginResult {
-            directives: Vec::new(),
-            errors,
-        };
-        return to_js(&result);
-    };
-
-    // Convert directives to plugin format and run
-    let wrappers = directives_to_wrappers(&load.directives);
-    let input = PluginInput {
-        directives: wrappers,
-        options: PluginOptions::default(),
-        config: None,
-    };
-
-    let input_dirs = input.directives.clone();
-    let output = plugin.process(input);
-
-    // Materialize ops back to wrappers, then convert.
-    let materialized_wrappers = materialize_plugin_ops(&input_dirs, &output);
-    let output_directives = match wrappers_to_directives(&materialized_wrappers) {
-        Ok(dirs) => dirs,
-        Err(e) => {
-            let mut errors = warnings;
-            errors.push(Error::new(format!("Conversion error: {e}")));
-            let result = PluginResult {
-                directives: Vec::new(),
-                errors,
-            };
-            return to_js(&result);
-        }
-    };
-
-    let mut errors = warnings;
-    errors.extend(output.errors.iter().map(|e| match e.severity {
-        rustledger_plugin::PluginErrorSeverity::Warning => Error::warning(e.message.clone()),
-        rustledger_plugin::PluginErrorSeverity::Error => Error::new(e.message.clone()),
-    }));
-    let result = PluginResult {
-        directives: output_directives.iter().map(directive_to_json).collect(),
-        errors,
-    };
-    to_js(&result)
+    crate::parsed_ledger::execute_plugin(&load.directives, plugin_name, load.reported_errors())
 }
 
 /// List available native plugins.
@@ -533,7 +446,7 @@ pub fn bql_completions(partial_query: &str, cursor_pos: usize) -> Result<JsValue
 /// ```
 #[wasm_bindgen(js_name = "parseMultiFile")]
 pub fn parse_multi_file(files: JsValue, entry_point: &str) -> Result<JsValue, JsError> {
-    use rustledger_loader::{LoadOptions, Loader, VirtualFileSystem, process};
+    use rustledger_loader::{LoadOptions, Loader, VirtualFileSystem, process_for_diagnostics};
 
     // Parse the JavaScript object to a HashMap
     let file_map: HashMap<String, String> = serde_wasm_bindgen::from_value(files)
@@ -590,7 +503,7 @@ pub fn parse_multi_file(files: JsValue, entry_point: &str) -> Result<JsValue, Js
             validate: false,
             ..Default::default()
         };
-        match process(load_result, &process_options) {
+        match process_for_diagnostics(load_result, &process_options) {
             Ok(ledger) => {
                 errors.extend(
                     ledger
@@ -638,7 +551,7 @@ pub fn validate_with_filesystem(
     fs: Box<dyn rustledger_loader::FileSystem>,
     entry_point: &str,
 ) -> ValidationResult {
-    use rustledger_loader::{LoadOptions, Loader, process};
+    use rustledger_loader::{LoadOptions, Loader, process_for_diagnostics};
 
     let mut loader = Loader::new().with_filesystem(fs);
 
@@ -686,7 +599,7 @@ pub fn validate_with_filesystem(
         ..Default::default()
     };
 
-    let ledger = match process(load_result, &options) {
+    let ledger = match process_for_diagnostics(load_result, &options) {
         Ok(ledger) => ledger,
         Err(e) => {
             errors.push(Error::new(format!("Processing error: {e}")));
@@ -760,7 +673,7 @@ pub fn validate_file_map(
 ///
 /// - `readFile(path) => string | null`: required. `null` means "no such
 ///   file", which the loader reports as a missing include against the file
-///   that asked for it, and a query answers over. A throw means the same,
+///   that asked for it. It blocks financial queries. A throw means the same,
 ///   unless the thrown error carries a `code` other than `ENOENT`, as Node's
 ///   `fs` errors do (`EACCES`, `EISDIR`, ...): then the file exists but could
 ///   not be read, which stops a query, as it stops `rledger query` (#2861). A
@@ -827,7 +740,7 @@ fn query_with_filesystem(
     query_str: &str,
 ) -> Result<JsValue, JsError> {
     use rustledger_booking::merge_with_padding_spanned;
-    use rustledger_loader::{LoadOptions, Loader, process};
+    use rustledger_loader::{LoadOptions, Loader, process_for_diagnostics};
     use rustledger_query::executor::LedgerContext;
     use rustledger_query::{Executor, parse as parse_query};
     let mut loader = Loader::new().with_filesystem(fs);
@@ -845,13 +758,7 @@ fn query_with_filesystem(
         }
     };
 
-    // Report every load error, but refuse on one that blocks queries (a
-    // parse error; the in-memory filesystem cannot fail a read or a
-    // decryption otherwise): the rule the file-based query surfaces share
-    // (`LoadError::blocks_queries`, #2861). An include of a missing file, an
-    // include cycle, a duplicate include or an empty glob is reported beside
-    // the rows, as `bean-query` and `rledger query` report it.
-    //
+    // Apply the shared refusal rule to incomplete inputs as well as parse errors.
     // The parse errors are taken out and reported one by one, and the load
     // goes on to `process` whatever failed to parse (#2949), as in
     // `Ledger::from_file_map`, so a refusal over a parse error lists the
@@ -877,7 +784,7 @@ fn query_with_filesystem(
         ..Default::default()
     };
 
-    let mut ledger = match process(load_result, &options) {
+    let mut ledger = match process_for_diagnostics(load_result, &options) {
         Ok(ledger) => ledger,
         Err(e) => {
             let mut errors = parse_errors;
@@ -976,10 +883,7 @@ fn query_with_filesystem(
 ///
 /// Similar to `query`, but accepts multiple files with include resolution.
 ///
-/// Answers unless a file failed to parse or a transaction failed to book,
-/// reporting every load error (an include of a missing file, an include
-/// cycle, ...) beside the rows: the rule the file-based query surfaces share
-/// (`LoadError::blocks_queries`, #2861).
+/// Incomplete inputs and blocking accounting errors return diagnostics only.
 ///
 /// Note: Glob patterns in `include` directives are not supported in multi-file mode
 /// since there is no real filesystem to enumerate. Use explicit file paths instead.

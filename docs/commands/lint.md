@@ -169,12 +169,13 @@ accepts the same options; there a run that cannot answer is an envelope with
 
 ## linked-transit
 
-Checks transfers that go out through a transit account and come back in a
-second transaction, linked by a shared `^link`:
+Use this check for manual transfers recorded as two transactions with a
+shared `^link`. Use a clearing account of your own. The engine reserves
+`Assets:Transit` for [timed transfers](../guides/timed-transfers.md).
 
 ```bash
 rledger lint linked-transit main.beancount --link-prefix xfer- \
-  --account Assets:Transit --format json
+  --account Assets:Clearing --format json
 ```
 
 | Option | Description |
@@ -194,6 +195,10 @@ in one status:
 | `mismatch` | Two comparable legs that differ; the reason says how: `account: A vs B`, `currency: ...`, `zero transit amount: ...`, `direction: ... (same sign)` or `amount: 100.00 USD vs -90.00 USD` |
 | `missing` | Only one leg goes through a transit account |
 | `ambiguous` | Not something the lint can compare safely: a fee or other extra posting, a price or cost, several scoped links on one transaction, more than two legs, an error on a leg, or a transaction a plugin inserted |
+
+A timed transfer can generate a departure and a receipt from one source
+entry. The lint counts those legs separately, even when both point to the
+same line. Costs, fees and other complex cases still require review.
 
 The text output lists the links that did not match, then a count line
 (`312 matched, 2 mismatch, 1 missing, 0 ambiguous`). The JSON has every

@@ -25,11 +25,8 @@ diagnostic vector for the file — and renders one of:
   the full list and the rationale for excluded codes (E1001, parse
   errors, plugin errors at the line — those describe a different
   failure and surface independently).
-- `Balance: X USD` (neutral, no symbol) in any of three user-facing
-  conditions:
+- `Balance: X USD` (neutral, no symbol) in either of these cases
   - Cold start, before the first `publish_diagnostics` for the file.
-  - Validation was skipped this turn (file > 500 KB, see
-    `validation_would_run`; a parse error does not skip it).
   - A non-balance non-HINT diagnostic (e.g., `E1001 AccountNotOpen`
     ERROR, `FutureDate` WARNING) anchors
     on the balance directive's line — the diagnostic explains a
@@ -38,18 +35,20 @@ diagnostic vector for the file — and renders one of:
   In every neutral case the lens declines to claim a verdict it
   cannot back up.
 
-  Internally, the first two conditions are folded into
-  `verdict_diagnostics = None` by `handle_code_lens` before
-  `balance_lens_title` sees them — the title function itself only
-  distinguishes `None` (neutral) from `Some(diags)` with the three
-  diag-content branches (balance code → ⚠, non-balance/non-HINT → 
-  neutral, nothing → ✓). HINT-severity diagnostics are intentionally
-  ignored: code-action hints routinely anchor on directives and would
-  otherwise produce neutral noise on every code-action-eligible line.
+  The lens reads the cached diagnostics. It ignores code-action hints
+  that share a line with a balance directive.
 
-The validator runs the full pipeline (synth-plugins → Early → book →
-regular-plugins → Late), producing the same verdict `rledger check`
-does. It runs immediately on `didOpen` and on watched-file changes.
+Validation runs for every buffer size. After a parse error, the server
+still checks the entries it could parse. For several open files in one
+ledger, the server validates the combined edits once per pass.
+
+The editor passes the combined raw entries to the same loader as
+`rledger check`. The loader normalizes timestamps, checks execution ties,
+expands transfers and books lots before completing validation. Fatal timeline
+errors point to the source entry. The editor keeps the include graph so
+unsaved edits can resolve the error. Only native plugins run in the editor.
+
+Validation runs immediately on `didOpen` and on watched-file changes.
 `didChange` passes are debounced (#2940): the edit is applied at once,
 but the pass runs only after the document has gone 200 ms without
 another change, so a burst of edits costs one pass, computed from the

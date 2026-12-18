@@ -805,6 +805,7 @@ mod tests {
             cost_basis: money(basis, "USD"),
             proceeds: money(proceeds, "USD"),
             sale_date: sale,
+            acquired_at: None,
             acquired_date: acquired,
             short_sale,
         }
@@ -1221,6 +1222,7 @@ mod tests {
             cost_basis: money(270, "EUR"),
             proceeds: money(450, "USD"), // different currency than the basis
             sale_date: d(2024, 1, 1),
+            acquired_at: None,
             acquired_date: Some(d(2020, 1, 1)),
             short_sale: false,
         };

@@ -104,7 +104,9 @@ fn test_load_total_cost_lot_matching_survives_implicit_prices() {
         .iter()
         .map(|e| (e.code.clone(), e.message.clone()))
         .collect();
-    assert_eq!(found, Vec::new());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "PLUGIN_WRITE");
+    assert_eq!(transactions(&ledger).len(), 2);
     let prices: Vec<String> = ledger
         .directives
         .iter()
@@ -113,10 +115,7 @@ fn test_load_total_cost_lot_matching_survives_implicit_prices() {
             _ => None,
         })
         .collect();
-    assert!(
-        prices.contains(&"HOOL 110.00 USD".to_string()),
-        "{prices:?}"
-    );
+    assert!(prices.is_empty());
 }
 
 /// Set in an included file, it is ignored like every option that changes how
@@ -169,7 +168,9 @@ fn test_load_total_cost_lot_matching_survives_a_modifying_plugin() {
         .iter()
         .map(|e| (e.code.clone(), e.message.clone()))
         .collect();
-    assert_eq!(found, Vec::new());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "PLUGIN_WRITE");
+    assert_eq!(transactions(&ledger).len(), 2);
     let renamed = ledger.directives.iter().any(|d| match &d.value {
         Directive::Transaction(t) => t
             .postings
@@ -177,7 +178,13 @@ fn test_load_total_cost_lot_matching_survives_a_modifying_plugin() {
             .any(|p| p.account.as_str() == "Income:Capital-Gains:Gains"),
         _ => false,
     });
-    assert!(renamed, "the plugin's modification was kept");
+    assert!(!renamed);
+    assert!(
+        transactions(&ledger)[1]
+            .postings
+            .iter()
+            .any(|p| p.account.as_str() == "Income:Capital-Gains")
+    );
 }
 
 // ===== Upstream's whole-ledger tests (the proposer's `tjm/total_cost`) =====

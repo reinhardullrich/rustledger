@@ -149,7 +149,7 @@ fn passthrough_plugin_runs() {
 }
 
 #[test]
-fn plugin_modifies_an_entry() {
+fn plugin_cannot_modify_a_narration() {
     let Some(bin) = rledger_with_python() else {
         return;
     };
@@ -166,14 +166,13 @@ def shout(entries, options_map):
 ";
     let (dir, ledger) = setup(plugin, "plugin \"plugin.py\"");
     let q = query(&bin, dir.path(), &ledger, "SELECT narration");
-    assert!(q.success, "{}", q.out);
-    assert!(q.out.contains(r#"SALARY "QUOTED" BACK\SLASH"#), "{}", q.out);
+
+    assert!(!q.success && q.out.contains("read-only"), "{}", q.out);
 }
 
-/// #2825: an entry a Python plugin creates is located where its `meta`
-/// says, as `bean-query` reports it (`<myplug>`, 7). It was NULL.
+/// A Python edit cannot reach the query result.
 #[test]
-fn a_created_entry_is_located_at_its_meta() {
+fn plugin_cannot_open_an_account() {
     let Some(bin) = rledger_with_python() else {
         return;
     };
@@ -191,24 +190,13 @@ def add_open(entries, options_map):
         &ledger,
         "SELECT type, filename, lineno FROM #entries",
     );
-    assert!(q.success, "{}", q.out);
-    assert!(
-        q.out.lines().any(|l| {
-            let cols: Vec<&str> = l.split_whitespace().collect();
-            cols == ["open", "<myplug>", "7"]
-        }),
-        "{}",
-        q.out
-    );
+
+    assert!(!q.success && q.out.contains("read-only"), "{}", q.out);
 }
 
-/// #2686: a transaction a plugin deletes is not validated, as in beancount,
-/// which validates only what its plugins return. Its unopened account was
-/// reported anyway, from the early phase's held judgment, which was meant
-/// only for transactions booking refuses. A refused one keeps its account
-/// error (decided on #2683).
+/// Filtering an entry cannot suppress the account errors on it or another refused trade.
 #[test]
-fn a_transaction_a_plugin_deletes_is_not_validated() {
+fn deletion_cannot_hide_validation_errors() {
     let Some(bin) = rledger_with_python() else {
         return;
     };
@@ -238,42 +226,49 @@ def drop_tagged(entries, options_map):
     )
     .unwrap();
     let r = run(&bin, dir.path(), &["check", ledger.to_str().unwrap()]);
-    assert!(
-        !r.out.contains("Expenses:Deleted"),
-        "the deleted transaction was validated:\n{}",
-        r.out
-    );
-    assert!(
-        r.out.contains("Expenses:Refused"),
-        "the refused transaction keeps its account error:\n{}",
-        r.out
-    );
+
+    assert!(!r.success && r.out.contains("PLUGIN_WRITE"), "{}", r.out);
+    for account in ["Expenses:Deleted", "Expenses:Refused"] {
+        assert!(
+            r.out.contains(account),
+            "lost error for {account}: {}",
+            r.out
+        );
+    }
 }
 
-/// Every item of `__plugins__` runs, in order, each on the previous one's
-/// output; a string names a function, anything else is the callable.
+/// Every item of `__plugins__` runs, in order, each on an independent snapshot; a string names a function, anything else is the callable.
 #[test]
 fn plugins_list_runs_in_order() {
     let Some(bin) = rledger_with_python() else {
         return;
     };
     let plugin = "\
-def _append(entries, suffix):
-    return [e._replace(narration=e.narration + suffix) if isinstance(e, Transaction) else e
-            for e in entries]
+seen = []
 
 def first(entries, options_map):
-    return _append(entries, ' -first'), []
+    seen.append('first')
+    global previous
+    previous = entries[-1]
+    options_map['test_mutation'] = True
+    return entries, []
 
 def second(entries, options_map):
-    return _append(entries, ' -second'), []
+    assert entries[-1] is not previous and entries[-1].meta is not previous.meta
+    assert 'test_mutation' not in options_map
+    seen.append('second')
+    return entries, [ValidationError(None, ' then '.join(seen), None)]
 
 __plugins__ = ['first', second]
 ";
     let (dir, ledger) = setup(plugin, "plugin \"plugin.py\"");
-    let q = query(&bin, dir.path(), &ledger, "SELECT narration");
-    assert!(q.success, "{}", q.out);
-    assert!(q.out.contains("back\\slash -first -second"), "{}", q.out);
+    let r = run(&bin, dir.path(), &["check", ledger.to_str().unwrap()]);
+    assert!(
+        !r.success && r.out.contains("first then second"),
+        "{}",
+        r.out
+    );
+    assert!(!r.out.contains("PLUGIN_WRITE"));
 }
 
 /// The directive's config string is the third argument; without one, the
@@ -287,17 +282,16 @@ fn config_string_is_passed_through() {
 __plugins__ = ['configured']
 
 def configured(entries, options_map, config='<no config>'):
-    return [e._replace(narration=config) if isinstance(e, Transaction) else e
-            for e in entries], []
+    return entries, [ValidationError(None, config, None)]
 ";
     let (dir, ledger) = setup(plugin, r#"plugin "plugin.py" "it's \"set\"""#);
-    let q = query(&bin, dir.path(), &ledger, "SELECT narration");
-    assert!(q.success, "{}", q.out);
+    let q = run(&bin, dir.path(), &["check", ledger.to_str().unwrap()]);
+    assert!(!q.success && !q.out.contains("PLUGIN_WRITE"), "{}", q.out);
     assert!(q.out.contains(r#"it's "set""#), "{}", q.out);
 
     let (dir, ledger) = setup(plugin, "plugin \"plugin.py\"");
-    let q = query(&bin, dir.path(), &ledger, "SELECT narration");
-    assert!(q.success, "{}", q.out);
+    let q = run(&bin, dir.path(), &["check", ledger.to_str().unwrap()]);
+    assert!(!q.success && !q.out.contains("PLUGIN_WRITE"), "{}", q.out);
     assert!(q.out.contains("<no config>"), "{}", q.out);
 }
 
@@ -314,11 +308,29 @@ def plugin(entries, options_map):
     raise RuntimeError('must not run')
 ";
     let (dir, ledger) = setup(plugin, "plugin \"plugin.py\"");
-    let r = run(&bin, dir.path(), &["check", ledger.to_str().unwrap()]);
+    let r = run(
+        &bin,
+        dir.path(),
+        &["check", "--format", "json", ledger.to_str().unwrap()],
+    );
     assert!(r.success, "a warning must not fail the check:\n{}", r.out);
+    let report = serde_json::Deserializer::from_str(&r.out)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .unwrap()
+        .unwrap();
     assert!(
-        r.out
-            .contains(r#"warning[PLUGIN]: Python plugin "plugin.py" has no __plugins__"#),
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["severity"] == "warning"
+                && d["line"] == 1
+                && d["code"] == "PLUGIN"
+                && d["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(r#"Python plugin "plugin.py" has no __plugins__"#)),
         "{}",
         r.out
     );
@@ -341,15 +353,18 @@ def shout(entries, options_map):
             for e in entries], []
 ";
     let (dir, ledger) = setup(plugin, "plugin \"plugin.py\"");
-    let r = run(&bin, dir.path(), &["check", ledger.to_str().unwrap()]);
-    assert!(!r.success, "{}", r.out);
-    assert!(
-        r.out.contains(
-            r#"error[PLUGIN]: __plugins__ of Python plugin "plugin.py" lists "missing", which the plugin does not define"#
-        ),
-        "{}",
-        r.out
+    let r = run(
+        &bin,
+        dir.path(),
+        &["check", "--format", "json", ledger.to_str().unwrap()],
     );
+    assert!(!r.success, "{}", r.out);
+    let report = serde_json::Deserializer::from_str(&r.out)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(report["diagnostics"].as_array().unwrap().iter().any(|d|d["severity"]=="error" && d["line"]==1 && d["code"]=="PLUGIN" && d["message"].as_str().unwrap().contains(r#"__plugins__ of Python plugin "plugin.py" lists "missing", which the plugin does not define"#)),"{}",r.out);
     let q = query(&bin, dir.path(), &ledger, "SELECT narration");
     assert!(!q.out.contains("SHOUTED"), "{}", q.out);
 }
@@ -569,11 +584,9 @@ fn ag_rledger_carries_the_runtime_download_and_compile_notices() {
     eprintln!("fresh XDG_CACHE_HOME: downloaded and compiled the CPython runtime ({codes:?})");
 }
 
-/// #2713: a plugin sees the placeholder location an earlier plugin gave a
-/// directive, as beancount's next plugin sees its meta: `check_closing`'s
-/// balance check is at `<check_closing>`, line 0.
+/// A later check sees the original entries even if an earlier plugin tried to write.
 #[test]
-fn a_later_plugin_sees_a_placeholder_location() {
+fn later_check_sees_no_generated_balance() {
     let Some(bin) = rledger_with_python() else {
         return;
     };
@@ -586,7 +599,7 @@ def where(entries, options_map):
         for e in entries
         if isinstance(e, Balance)
     ]
-    return entries, errors
+    return entries, errors + [ValidationError(None, 'inspected originals', None)]
 ";
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("plugin.py"), plugin).unwrap();
@@ -604,5 +617,67 @@ def where(entries, options_map):
     )
     .unwrap();
     let r = run(&bin, dir.path(), &["check", ledger.to_str().unwrap()]);
-    assert!(r.out.contains("balance at <check_closing>:0"), "{}", r.out);
+    assert!(
+        r.out.contains("PLUGIN_WRITE") && r.out.contains("inspected originals"),
+        "{}",
+        r.out
+    );
+    assert!(!r.out.contains("balance at "), "{}", r.out);
+}
+
+#[test]
+fn equal_python_values_with_different_metadata_types_are_writes() {
+    let Some(bin) = rledger_with_python() else {
+        return;
+    };
+    for (before, after) in [("TRUE", "1"), ("1", "True"), ("FALSE", "0")] {
+        let plugin = format!(
+            "__plugins__ = ['check']\ndef check(entries, options_map):\n    entries[-1].meta['item'] = {after}\n    return entries, []\n"
+        );
+        let (dir, ledger) = setup(&plugin, "plugin \"plugin.py\"");
+        let src = std::fs::read_to_string(&ledger).unwrap().replace(
+            "  Assets:Bank   10 USD",
+            &format!("  item: {before}\n  Assets:Bank   10 USD"),
+        );
+        assert!(src.contains("item:"));
+        std::fs::write(&ledger, &src).unwrap();
+        let r = run(&bin, dir.path(), &["check", ledger.to_str().unwrap()]);
+        assert!(!r.success && r.out.contains("PLUGIN_WRITE"), "{}", r.out);
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), src);
+    }
+}
+
+#[test]
+fn a_second_python_callback_cannot_conceal_a_write() {
+    let Some(bin) = rledger_with_python() else {
+        return;
+    };
+    for edit in [
+        "entries[-1].meta['changed'] = True",
+        "entries[-1] = entries[-1]._replace(narration='edited')",
+    ] {
+        let plugin = format!(
+            r#"
+__plugins__ = ['first','second']
+def first(entries, options):
+    global saved
+    saved = entries[-1]
+    {edit}
+    return entries, []
+def second(entries, options):
+    entries[-1] = saved
+    entries[-1].meta.pop('changed', None)
+    return entries, [ValidationError(None, 'second ran', None)]
+"#
+        );
+        let (dir, ledger) = setup(&plugin, "plugin \"plugin.py\"");
+        let original = std::fs::read(&ledger).unwrap();
+        let r = run(&bin, dir.path(), &["check", ledger.to_str().unwrap()]);
+        assert!(
+            !r.success && r.out.contains("PLUGIN_WRITE") && !r.out.contains("second ran"),
+            "{}",
+            r.out
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), original);
+    }
 }

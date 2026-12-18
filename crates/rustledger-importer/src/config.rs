@@ -45,6 +45,8 @@ pub struct CsvConfig {
     pub date_column: ColumnSpec,
     /// The date format (strftime-style).
     pub date_format: String,
+    /// IANA source zone for local clock readings without an explicit offset.
+    pub timezone: Option<String>,
     /// The column name or index for the narration/description.
     pub narration_column: Option<ColumnSpec>,
     /// The column name or index for the payee.
@@ -126,6 +128,7 @@ impl Default for CsvConfig {
         Self {
             date_column: ColumnSpec::Name("Date".to_string()),
             date_format: "%Y-%m-%d".to_string(),
+            timezone: None,
             narration_column: Some(ColumnSpec::Name("Description".to_string())),
             payee_column: None,
             amount_column: Some(ColumnSpec::Name("Amount".to_string())),
@@ -608,6 +611,13 @@ impl CsvConfigBuilder {
     /// Set the date column by index.
     pub fn date_column_index(mut self, index: usize) -> Self {
         self.config.date_column = ColumnSpec::Index(index);
+        self
+    }
+
+    /// Interpret offset-free local times in this source zone.
+    #[must_use]
+    pub fn timezone(mut self, zone: impl Into<String>) -> Self {
+        self.config.timezone = Some(zone.into());
         self
     }
 

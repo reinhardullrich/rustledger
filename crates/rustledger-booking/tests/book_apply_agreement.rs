@@ -35,6 +35,7 @@ fn date(d: u32) -> NaiveDate {
 
 fn per_unit(cost: u32) -> CostSpec {
     CostSpec {
+        origin: None,
         number: Some(CostNumber::PerUnit {
             value: Number::from(cost),
         }),
@@ -47,6 +48,7 @@ fn per_unit(cost: u32) -> CostSpec {
 
 const fn empty_spec() -> CostSpec {
     CostSpec {
+        origin: None,
         number: None,
         currency: None,
         date: None,

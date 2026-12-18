@@ -5,6 +5,11 @@ description: How to add native Rust plugins to rustledger
 
 # Contributing Native Plugins
 
+**Local fork policy.** Ledger extensions can report findings only. Return
+each input once, unchanged and in order. Examples that generate or modify
+directives describe upstream behavior. This fork rejects those operations.
+See [read-only extensions](../reference/plugins.md).
+
 This guide explains how to add new native Rust plugins to rustledger itself.
 
 ::: tip For Custom Plugins

@@ -94,11 +94,9 @@ fn plugins_only_receive_exact_comparison_settings() {
     assert!(!encoded.to_string().contains("tolerance"));
 }
 
-/// A plugin that sets the mark itself loses it too: `split_expenses` marks
-/// the postings it adds, which reached the ledger, and `PRINT` could not
-/// re-parse them.
+/// Refused split postings cannot introduce interpolation marks.
 #[test]
-fn a_plugins_own_marks_are_removed() {
+fn refused_plugin_marks_never_enter_book() {
     let ledger = load_source(
         "plugin \"split_expenses\" \"Martin Caroline\"\n\
          2024-01-01 open Assets:Cash\n2024-01-01 open Expenses:Food\n\
@@ -114,20 +112,14 @@ fn a_plugins_own_marks_are_removed() {
         })
         .flat_map(|t| t.postings.iter().map(|p| p.account.to_string()))
         .collect();
-    assert!(
-        accounts.iter().any(|a| a.ends_with(":Caroline")),
-        "split_expenses ran: {accounts:?} {:?}",
-        messages(&ledger)
-    );
-    assert!(marked(&ledger).is_empty(), "{:?}", marked(&ledger));
+
+    assert_eq!(accounts, ["Expenses:Food", "Assets:Cash"]);
+    assert_eq!(ledger.errors.len(), 1);
+    assert_eq!(ledger.errors[0].code, "PLUGIN_WRITE");
+    assert!(marked(&ledger).is_empty());
 }
 
-/// Without a plugin booking marks nothing, so the load skips the pass that
-/// removes the marks (`FastPath::AutomaticMetaSkip`); the ledger must carry
-/// none all the same. Also when the plugins `--auto` runs change the
-/// stream (`auto_accounts` inserts the opens), which takes the removal pass
-/// again, and when a checking plugin leaves the stream as booking marked it
-/// (`sellgains_reads_the_interpolation_mark`, above, holds that one).
+/// No marks survive an ordinary load or a rejected automatic open.
 #[test]
 fn test_unmarked_ledger_carries_no_mark() {
     let source = "2024-01-01 open Assets:Cash\n2024-01-01 open Expenses:Food\n\
@@ -149,13 +141,19 @@ fn test_unmarked_ledger_carries_no_mark() {
         ..LoadOptions::default()
     };
     let ledger = load(&path, &options).expect("the ledger loads");
-    assert_eq!(messages(&ledger), Vec::<&str>::new());
-    assert!(
+    assert_eq!(
         ledger
+            .errors
+            .iter()
+            .map(|e| e.code.as_str())
+            .collect::<Vec<_>>(),
+        ["PLUGIN_WRITE", "E1001", "E1001"]
+    );
+    assert!(
+        !ledger
             .directives
             .iter()
-            .any(|d| matches!(d.value, Directive::Open(_))),
-        "auto_accounts ran"
+            .any(|d| matches!(d.value, Directive::Open(_)))
     );
     assert!(marked(&ledger).is_empty(), "{:?}", marked(&ledger));
 }

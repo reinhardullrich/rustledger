@@ -46,7 +46,9 @@ use exports::rustledger::ledger::ledger::{
 use exports::rustledger::ledger::util::{Guest as UtilGuest, TypesInfo};
 
 /// The Component-Model api-version this build implements.
-/// 6.0 exposes exact usage fractions on budget rows and totals.
+/// 9.0 carries check declarations and configuration through typed replay.
+/// 8.0 preserves metadata types and reports conversion errors atomically.
+/// 7.0 exposes exact usage fractions on budget rows and totals.
 /// 5.0: `ledger-options`
 /// gains `use-total-cost-lot-matching`, the ledger's experimental option of that
 /// name (beancount#1055), and the free `builder` / `format` functions that take
@@ -90,7 +92,7 @@ use exports::rustledger::ledger::util::{Guest as UtilGuest, TypesInfo};
 /// encrypted (`.gpg`/`.asc`) ledgers can be decrypted by the host (#1667);
 /// 3.1 added the `diff` field on `balance-dir` (#1663); 3.0 was the breaking
 /// `expand-pads` parameter on `load`/`load-file` (#1628).
-const API_VERSION: &str = "6.0";
+const API_VERSION: &str = "9.0";
 
 struct Component;
 
@@ -175,15 +177,15 @@ impl GuestSession for LedgerSession {
         self.state.query(&query)
     }
 
-    fn filter(&self, begin_date: String, end_date: String) -> Vec<Directive> {
+    fn filter(&self, begin_date: String, end_date: String) -> Result<Vec<Directive>, String> {
         self.state.filter(&begin_date, &end_date)
     }
 
-    fn clamp(&self, begin_date: String, end_date: String) -> Vec<Directive> {
+    fn clamp(&self, begin_date: String, end_date: String) -> Result<Vec<Directive>, String> {
         self.state.clamp(&begin_date, &end_date)
     }
 
-    fn dedup(&self, candidates: Vec<Directive>) -> Vec<bool> {
+    fn dedup(&self, candidates: Vec<Directive>) -> Result<Vec<bool>, String> {
         self.state.dedup(&candidates)
     }
 
@@ -227,7 +229,11 @@ impl BuilderGuest for Component {
     ) -> Result<Vec<Directive>, String> {
         convert::create_batch(&entries, use_total_cost_lot_matching)
     }
-    fn filter(entries: Vec<Directive>, begin_date: String, end_date: String) -> Vec<Directive> {
+    fn filter(
+        entries: Vec<Directive>,
+        begin_date: String,
+        end_date: String,
+    ) -> Result<Vec<Directive>, String> {
         convert::filter(entries, &begin_date, &end_date)
     }
     fn clamp(
@@ -235,7 +241,7 @@ impl BuilderGuest for Component {
         begin_date: String,
         end_date: String,
         use_total_cost_lot_matching: bool,
-    ) -> Vec<Directive> {
+    ) -> Result<Vec<Directive>, String> {
         convert::clamp(entries, &begin_date, &end_date, use_total_cost_lot_matching)
     }
     fn query_entries(

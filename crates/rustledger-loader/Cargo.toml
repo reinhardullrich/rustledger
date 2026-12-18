@@ -43,6 +43,7 @@ glob.workspace = true
 rkyv = { workspace = true, optional = true }
 # Content hashes: the cache key, and `source_edit`'s "unchanged since loaded" check.
 blake3.workspace = true
+serde_json.workspace = true
 bytemuck = { workspace = true, optional = true }
 rustc-hash.workspace = true
 rayon.workspace = true
@@ -56,8 +57,6 @@ rustledger-validate = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
-# The parse-error parity example (`examples/parse_error_lines.rs`) prints JSON.
-serde_json.workspace = true
 jiff.workspace = true
 # Counting global allocator for `tests/option_number_allocation.rs`.
 dhat.workspace = true

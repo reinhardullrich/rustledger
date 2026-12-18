@@ -15,11 +15,10 @@
 // Each side must report exactly `diagnostics`, so a change on either side
 // trips its own test against this one list.
 //
-// A diagnostic with no location (`file`, `line` and `column` are `None`, such
-// as a plugin that could not be resolved) is printed by `rledger check` at the
-// entry file's line 1, column 1, its JSON's stand-in for "no location"; the
-// FFI reports no file, no line and no column. Every option diagnostic has its
-// option's location (#2925).
+// A plugin without its own source location points at its declaration.
+// Keep that declaration below line one to distinguish the real location
+// from the CLI fallback for a diagnostic with no source.
+//
 //
 // The option cases also close an account with a balance, the advisory-only E1004
 // that `rledger check` leaves out (bean-check does not flag it): no surface
@@ -249,7 +248,7 @@ pub const CHECK_PARITY_CASES: &[CheckParityCase] = &[
         name: "unresolved-plugin",
         files: &[(
             "main.beancount",
-            "plugin \"no_such_plugin\"\n\
+            "\n\n\n\n\n\n\nplugin \"no_such_plugin\"\n\
              \n\
              2024-01-02 * \"x\"\n  \
                Assets:A  10 USD\n  \
@@ -260,16 +259,16 @@ pub const CHECK_PARITY_CASES: &[CheckParityCase] = &[
             ExpectedDiagnostic {
                 code: "E8001",
                 severity: "error",
-                file: None,
-                line: None,
-                column: None,
+                file: Some("main.beancount"),
+                line: Some(8),
+                column: Some(1),
                 message: "Plugin not found: \"no_such_plugin\"",
             },
             ExpectedDiagnostic {
                 code: "E1001",
                 severity: "error",
                 file: Some("main.beancount"),
-                line: Some(3),
+                line: Some(10),
                 column: Some(1),
                 message: "Account Assets:A was never opened",
             },
@@ -277,7 +276,7 @@ pub const CHECK_PARITY_CASES: &[CheckParityCase] = &[
                 code: "E1001",
                 severity: "error",
                 file: Some("main.beancount"),
-                line: Some(3),
+                line: Some(10),
                 column: Some(1),
                 message: "Account Income:X was never opened",
             },

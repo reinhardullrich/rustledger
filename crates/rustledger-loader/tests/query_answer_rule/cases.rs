@@ -19,10 +19,8 @@
 //
 // Each surface runs `QUERY_RULE_QUERY` and must return exactly `rows` (or
 // refuse, for `None`), with `error` among the errors it reports. The expected
-// values are bean-query 0.2.0's, except where noted: bean-query answers over a
-// parse error and a booking error, dropping the entry, and every rledger
-// surface deliberately refuses there (#1908, #1987); and bean-query does not
-// confine includes, so the confined case is rledger's own.
+// values deliberately refuse incomplete inputs, cycles and invalid
+// accounting even where bean-query returns partial rows.
 
 /// Which surfaces a case applies to, by whether they confine includes to the
 /// entry file's directory tree.
@@ -60,10 +58,7 @@ pub struct QueryRuleCase {
     pub disk_only: bool,
     /// Whether the source-text surfaces run the case too, the entry file's
     /// text passed as the source: only a case whose ledger is that one file
-    /// and includes nothing. Source text has no files beside it to include:
-    /// the FFI lists an `include` there unresolved and reports nothing, and
-    /// WASM reports it as a missing file, so the include cases' answers are
-    /// the file surfaces' alone.
+    /// and includes nothing. File resolution is covered separately.
     pub source_text: bool,
 }
 
@@ -127,7 +122,7 @@ pub const QUERY_RULE_CASES: &[QueryRuleCase] = &[
             "main.beancount",
             with_include!("include \"nope.beancount\""),
         )],
-        rows: Some(&["pay"]),
+        rows: None,
         error: Some("nope.beancount"),
         confinement: Confinement::Any,
         disk_only: false,
@@ -141,7 +136,7 @@ pub const QUERY_RULE_CASES: &[QueryRuleCase] = &[
             ("main.beancount", with_include!("include \"a.beancount\"")),
             ("a.beancount", "include \"main.beancount\"\n"),
         ],
-        rows: Some(&["pay"]),
+        rows: None,
         error: Some("Duplicate filename parsed"),
         confinement: Confinement::Any,
         disk_only: false,
@@ -173,7 +168,7 @@ pub const QUERY_RULE_CASES: &[QueryRuleCase] = &[
             "main.beancount",
             with_include!("include \"none/*.beancount\""),
         )],
-        rows: Some(&["pay"]),
+        rows: None,
         error: Some("none/*.beancount"),
         confinement: Confinement::Any,
         disk_only: false,
@@ -197,8 +192,7 @@ pub const QUERY_RULE_CASES: &[QueryRuleCase] = &[
         disk_only: false,
         source_text: false,
     },
-    // rledger's own: confined, the include is reported and left unread, and
-    // the query answers without it. (bean-query does not confine.)
+    // A denied input cannot be omitted from a financial snapshot.
     QueryRuleCase {
         name: "include outside the root, confined",
         entry: "root/main.beancount",
@@ -209,7 +203,7 @@ pub const QUERY_RULE_CASES: &[QueryRuleCase] = &[
             ),
             ("other.beancount", TXN),
         ],
-        rows: Some(&["pay"]),
+        rows: None,
         error: Some("path traversal"),
         confinement: Confinement::ConfinedOnly,
         disk_only: false,
@@ -362,7 +356,10 @@ pub const QUERY_RULE_CASES: &[QueryRuleCase] = &[
         entry: "main.beancount",
         files: &[(
             "main.beancount",
-            concat!("option \"booking_method\" \"fifo\"\noption \"booking_method\" \"FIFO\"\n", base_ledger!()),
+            concat!(
+                "option \"booking_method\" \"fifo\"\noption \"booking_method\" \"FIFO\"\n",
+                base_ledger!()
+            ),
         )],
         rows: Some(&["pay"]),
         error: None,
@@ -395,7 +392,10 @@ pub const QUERY_RULE_CASES: &[QueryRuleCase] = &[
         entry: "main.beancount",
         files: &[(
             "main.beancount",
-            concat!("option \"booking_method\" \"FIFO\"\noption \"booking_method\" \"fifo\"\n", base_ledger!()),
+            concat!(
+                "option \"booking_method\" \"FIFO\"\noption \"booking_method\" \"fifo\"\n",
+                base_ledger!()
+            ),
         )],
         rows: Some(&["pay"]),
         error: None,
@@ -409,7 +409,10 @@ pub const QUERY_RULE_CASES: &[QueryRuleCase] = &[
         entry: "main.beancount",
         files: &[(
             "main.beancount",
-            concat!("option \"booking_method\" \"FIFO\"\noption \"booking_method\" \"bogus\"\n", base_ledger!()),
+            concat!(
+                "option \"booking_method\" \"FIFO\"\noption \"booking_method\" \"bogus\"\n",
+                base_ledger!()
+            ),
         )],
         rows: None,
         error: Some("booking_method"),

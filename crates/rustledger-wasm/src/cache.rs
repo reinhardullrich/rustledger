@@ -896,7 +896,21 @@ use crate::types::{Error, LedgerOptions};
 /// v187: Balance boxes its amount and cached options carry explicit display scales.
 /// v188: Keep raw processing and report formatting for journal export.
 /// v189 preserves written fractional places across numeric compaction.
-pub const CACHE_VERSION: u32 = 189;
+/// v190 supports timestamped entries and execution order.
+/// v191 follows the typed execution layout.
+/// v192 rebooks corrected fills and checks transfer funding at booking.
+/// v193 includes calendar execution keys and rebooked automatic lots.
+/// v194 parses zone annotations and retains inferred postings for rebooking.
+/// v195 retains acquisition-date provenance and checks reductions of shorts.
+/// v196 retains numbered selectors and validates transfer funding by lot type.
+/// v197 invalidates cached query permissions and transfer results from before exact validation.
+/// v198 rebooks inferred withdrawals and same-instant transfers across price quotes.
+/// v199 stores the stated-total matching rule and invalidates earlier transfer and lot decisions.
+/// v200 retains summary options and configured checks when printing a cached ledger.
+/// v201 requires complete inputs, valid lot costs and receipt-aware ordering for elisions.
+/// v202 rechecks account mappings, saved costs, lot ownership and calendar funding.
+/// v203 rejects conflicting account lifecycles and invalid replay data.
+pub const CACHE_VERSION: u32 = 203;
 
 /// The `rustledger-loader` cache version this one was last reconciled with.
 ///
@@ -928,7 +942,7 @@ pub const CACHE_VERSION: u32 = 189;
 /// than in the test module so a reader of this file meets the contract next
 /// to `CACHE_VERSION`, which is the thing they came to change.
 #[cfg(test)]
-const LOADER_CACHE_VERSION_PIN: u32 = 103;
+const LOADER_CACHE_VERSION_PIN: u32 = 109;
 
 /// Magic bytes for [`ParsedLedgerPayload`] cache blobs.
 pub const MAGIC_PARSED: &[u8; 8] = b"WLPARSED";
@@ -1210,7 +1224,11 @@ mod tests {
         // Moved for loader v94 (this file's v180): an `open`'s booking
         // method archives as a string-table index. (`Balance`'s boxed
         // tolerance archives as the same inline decimal, so it moves nothing.)
-        const DIRECTIVE_LAYOUT_HASH: u64 = 0x9289_c210_3d54_3868;
+        // Loader v105 / v191 adds execution to transaction extras and
+        // origin to cost specs. The fixture has both tags and a cost.
+        // Loader v106 / v193 allows either a calendar day or an instant
+        // inside the execution key in transaction extras and lot origins.
+        const DIRECTIVE_LAYOUT_HASH: u64 = 0xaf87_afd1_441d_e975;
 
         // One of every `Directive` variant, in declaration order.
         let src = "\
@@ -1335,7 +1353,8 @@ mod tests {
         //
         // Moved for loader v93 (this file's v179): the narrower `Span` and the
         // boxed rare fields, as in `directive_archived_form_is_pinned`.
-        const PROCESSED_LAYOUT_HASH: u64 = 0x3066_bd34_2b79_1142;
+        // v194 preserves the inferred opening balance in the processed transaction.
+        const PROCESSED_LAYOUT_HASH: u64 = 0x7f34_e3c6_0b97_052f;
 
         let src = "\
 2024-01-01 open Assets:Bank USD\n\
@@ -1356,9 +1375,6 @@ mod tests {
 2024-01-06 balance Assets:Bank  15.00 USD\n";
 
         let processed = crate::helpers::load_and_book(src);
-        for d in &processed.directives {
-            eprintln!("PROBE {} {:?}", d.type_name(), d.date());
-        }
         assert!(
             processed.directives.len() >= 6,
             "fixture must survive the pipeline, else the digest pins an early \
@@ -1398,9 +1414,12 @@ mod tests {
         let payload = LedgerPayload {
             directives: Vec::new(),
             options: LedgerOptions {
+                use_total_cost_lot_matching: true,
                 display_precision: Vec::new(),
                 render_commas: false,
                 raw_plugins: None,
+                settings: Vec::new(),
+                checks: Vec::new(),
                 operating_currencies: vec!["USD".to_string()],
                 title: Some("Test".to_string()),
             },
@@ -1463,8 +1482,16 @@ option "operating_currency" "USD"
 
 2024-01-01 open Assets:Bank USD
 2024-01-01 open Expenses:Food USD
+2024-01-01 open Assets:Broker BTC "FIFO"
+
+2024-01-02T03:04:05.000000001Z * "Purchase"
+  event_id: "fill-1"
+  Assets:Broker 1 BTC {10 USD}
+  Assets:Bank -10 USD
 
 2024-01-15 * "Coffee"
+  event_id: "day-2"
+  execution_sequence: 2
   Expenses:Food  5.00 USD
   Assets:Bank   -5.00 USD
 "#;
@@ -1487,6 +1514,36 @@ option "operating_currency" "USD"
         let restored = deserialize_parsed(&bytes).expect("deserialize");
         assert_eq!(restored.directives.len(), processed.directives.len());
         assert_eq!(restored.options.title.as_deref(), Some("Test"));
+        let day = restored
+            .directives
+            .iter()
+            .find_map(|d| match d {
+                Directive::Transaction(tx) => {
+                    tx.execution().filter(|k| k.event_id() == Some("day-2"))
+                }
+                _ => None,
+            })
+            .expect("sequenced calendar entry in cache");
+        assert_eq!(day.moment().unwrap().to_string(), "2024-01-15");
+        assert_eq!(day.sequence(), Some("2"));
+        let fill = restored
+            .directives
+            .iter()
+            .find_map(|d| match d {
+                Directive::Transaction(tx) if tx.execution().is_some() => Some(tx),
+                _ => None,
+            })
+            .expect("timed transaction in cache");
+        let key = fill.execution().unwrap();
+        assert_eq!(key.event_id(), Some("fill-1"));
+        assert_eq!(
+            key.moment().unwrap().to_string(),
+            "2024-01-02T03:04:05.000000001Z"
+        );
+        assert_eq!(
+            fill.postings[0].cost.as_ref().unwrap().origin.as_deref(),
+            Some(&rustledger_core::LotOrigin::Fill(key.clone(), 0))
+        );
     }
 
     /// A payload holding `MetaValue`s (8-byte aligned) decodes wherever the
@@ -1593,12 +1650,12 @@ option "operating_currency" "USD"
             query_refused: false,
         })
         .unwrap();
-        bytes[8..12].copy_from_slice(&(CACHE_VERSION + 1).to_le_bytes());
-        assert!(
-            deserialize_ledger(&bytes)
-                .unwrap_err()
-                .contains("version mismatch")
-        );
+        // Version 197 can contain wrong FIFO gains at a tied instant.
+        for version in [197, 198, 199, 200, 201, 202, CACHE_VERSION + 1] {
+            bytes[8..12].copy_from_slice(&version.to_le_bytes());
+            let err = deserialize_ledger(&bytes).unwrap_err();
+            assert!(err.contains("version mismatch") && err.contains("Re-parse the ledger"));
+        }
     }
 
     #[test]

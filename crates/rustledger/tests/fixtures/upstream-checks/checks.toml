@@ -40,17 +40,23 @@ python_message = "Renamed to 'tolerance_multiplier'."
 
 [[check]]
 id = "plugin:beancount.plugins.auto"
-status = "covered"
-rledger = "auto_accounts then implicit_prices (`rustledger_plugin::plugin_parts`)"
+status = "deviation"
+compat = "docs/reference/compatibility.md#read-only-ledger-plugins"
+rledger = "PLUGIN_WRITE on the declaration when the plugin proposes edits"
 case = "plugin-auto"
-lines = []
+code = "PLUGIN_WRITE"
+rledger_lines = [1]
+python_lines = []
 
 [[check]]
 id = "plugin:beancount.plugins.auto_accounts"
-status = "covered"
-rledger = "auto_accounts plugin"
+status = "deviation"
+compat = "docs/reference/compatibility.md#read-only-ledger-plugins"
+rledger = "PLUGIN_WRITE on the declaration when the plugin proposes edits"
 case = "plugin-auto-accounts"
-lines = []
+code = "PLUGIN_WRITE"
+rledger_lines = [1]
+python_lines = []
 
 [[check]]
 id = "plugin:beancount.plugins.check_average_cost"
@@ -63,11 +69,13 @@ python_message = "too far from the average cost"
 
 [[check]]
 id = "plugin:beancount.plugins.check_closing"
-status = "covered"
-rledger = "E2001: check_closing plugin (synthesizes a zero balance assertion)"
+status = "deviation"
+compat = "docs/reference/compatibility.md#read-only-ledger-plugins"
+rledger = "PLUGIN_WRITE on the declaration when the plugin proposes edits"
 case = "plugin-check-closing"
-code = "E2001"
-lines = [0]
+code = "PLUGIN_WRITE"
+rledger_lines = [1]
+python_lines = [0]
 python_message = "Balance failed"
 
 [[check]]
@@ -83,20 +91,24 @@ note = "beancount reports plugin configuration and commodity errors at <plugin>:
 
 [[check]]
 id = "plugin:beancount.plugins.check_drained"
-status = "covered"
-rledger = "E2001: check_drained plugin (synthesizes zero balance assertions)"
+status = "deviation"
+compat = "docs/reference/compatibility.md#read-only-ledger-plugins"
+rledger = "PLUGIN_WRITE on the declaration when the plugin proposes edits"
 case = "plugin-check-drained"
-code = "E2001"
-lines = [7]
+code = "PLUGIN_WRITE"
+rledger_lines = [1]
+python_lines = [7]
 python_message = "Balance failed"
 
 [[check]]
 id = "plugin:beancount.plugins.close_tree"
-status = "covered"
-rledger = "E1003: close_tree plugin"
+status = "deviation"
+compat = "docs/reference/compatibility.md#read-only-ledger-plugins"
+rledger = "PLUGIN_WRITE on the declaration when the plugin proposes edits"
 case = "plugin-close-tree"
-code = "E1003"
-lines = [6]
+code = "PLUGIN_WRITE"
+rledger_lines = [1]
+python_lines = [6]
 python_message = "inactive account"
 
 [[check]]
@@ -119,20 +131,24 @@ python_message = "Missing attribute"
 
 [[check]]
 id = "plugin:beancount.plugins.currency_accounts"
-status = "covered"
-rledger = "E2001: currency_accounts plugin"
+status = "deviation"
+compat = "docs/reference/compatibility.md#read-only-ledger-plugins"
+rledger = "PLUGIN_WRITE on the declaration when the plugin proposes edits"
 case = "plugin-currency-accounts"
-code = "E2001"
-lines = [7]
+code = "PLUGIN_WRITE"
+rledger_lines = [1]
+python_lines = [7]
 python_message = "Balance failed"
 
 [[check]]
 id = "plugin:beancount.plugins.implicit_prices"
-status = "covered"
-rledger = "PLUGIN: implicit_prices plugin"
+status = "deviation"
+compat = "docs/reference/compatibility.md#read-only-ledger-plugins"
+rledger = "PLUGIN_WRITE on the declaration when the plugin proposes edits"
 case = "plugin-implicit-prices"
-code = "PLUGIN"
-lines = [5]
+code = "PLUGIN_WRITE"
+rledger_lines = [1]
+python_lines = [5]
 python_message = "Disagreeing price entries"
 
 [[check]]

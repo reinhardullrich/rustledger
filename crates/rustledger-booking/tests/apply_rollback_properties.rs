@@ -31,6 +31,7 @@ fn date(d: u32) -> NaiveDate {
 
 fn per_unit(cost: u32, day: u32) -> CostSpec {
     CostSpec {
+        origin: None,
         number: Some(CostNumber::PerUnit {
             value: Number::from(cost),
         }),
@@ -149,6 +150,7 @@ proptest! {
                         Amount::new(-Number::from(*units), CURRENCY),
                     );
                     p.cost = Some(Box::new(CostSpec {
+                        origin:None,
                         number: None,
                         currency: None,
                         date: None,
@@ -178,6 +180,7 @@ proptest! {
             Amount::new(Number::from(-100_000), ANCHOR),
         );
         doomed.cost = Some(Box::new(CostSpec {
+            origin:None,
             number: None,
             currency: None,
             date: None,

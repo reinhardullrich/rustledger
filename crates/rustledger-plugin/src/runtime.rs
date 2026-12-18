@@ -31,31 +31,7 @@ use anyhow::{Context, Result};
 use wasmtime::{Engine, Linker, Module};
 
 use crate::sandbox;
-use crate::types::{DirectiveWrapper, PluginInput, PluginOp, PluginOutput};
-
-/// Materialize a plugin's `ops` against its input directive list,
-/// producing the resulting flat list of wrappers.
-///
-/// Used by `execute_all` to chain plugin outputs back into the next
-/// plugin's input. The loader uses a more elaborate version
-/// (`apply_plugin_ops` in `rustledger-loader`) that also validates the
-/// ops protocol invariants and preserves source spans; here we just
-/// need the materialized list.
-fn materialize_ops(input: &[DirectiveWrapper], output: &PluginOutput) -> Vec<DirectiveWrapper> {
-    let mut out = Vec::with_capacity(output.ops.len());
-    for op in &output.ops {
-        match op {
-            PluginOp::Keep(i) => {
-                if let Some(w) = input.get(*i) {
-                    out.push(w.clone());
-                }
-            }
-            PluginOp::Modify(_, w) | PluginOp::Insert(w) => out.push(w.clone()),
-            PluginOp::Delete(_) => {}
-        }
-    }
-    out
-}
+use crate::types::{PluginInput, PluginOutput};
 
 /// Configuration for the plugin runtime.
 ///
@@ -448,41 +424,19 @@ impl PluginManager {
         plugin.execute(input, &self.config)
     }
 
-    /// Execute all loaded plugins in sequence.
-    ///
-    /// Note: because the ops protocol references the **plugin's** input
-    /// indices and `execute_all` chains plugins by materializing each
-    /// stage's ops before feeding the next, the final ops returned
-    /// here describe the result relative to the original input as a
-    /// **rebuild**: every output directive is encoded as
-    /// [`PluginOp::Insert`] and every original input is encoded as
-    /// [`PluginOp::Delete`]. Loader callers don't go through this
-    /// path — they apply ops one plugin at a time — so this simplifies
-    /// the multi-plugin WASM-runtime case to "here's the resulting
-    /// directive list" without losing the protocol's invariants.
-    pub fn execute_all(&self, mut input: PluginInput) -> Result<PluginOutput> {
-        let mut all_errors = Vec::new();
-        let n_original = input.directives.len();
-
+    /// Run each extension against the same immutable ledger snapshot.
+    pub fn execute_all(&self, input: PluginInput) -> Result<PluginOutput> {
+        let mut result = PluginOutput::passthrough(input.directives.len());
         for plugin in &self.plugins {
             let output = plugin.execute(&input, &self.config)?;
-            // Materialize this plugin's ops to feed the next plugin.
-            input.directives = materialize_ops(&input.directives, &output);
-            all_errors.extend(output.errors);
+            result.errors.extend(output.errors);
+            if let Err(message) = crate::validate_read_only(input.directives.len(), &output.ops) {
+                result
+                    .errors
+                    .push(crate::PluginError::error(message).mark_failed());
+            }
         }
-
-        // Rebuild-style ops: Delete every original input, Insert every
-        // final directive. Order: deletes first so the protocol
-        // invariant (each input index appears once) is satisfied.
-        let mut ops: Vec<PluginOp> = (0..n_original).map(PluginOp::Delete).collect();
-        for w in input.directives {
-            ops.push(PluginOp::Insert(w));
-        }
-
-        Ok(PluginOutput {
-            ops,
-            errors: all_errors,
-        })
+        Ok(result)
     }
 
     /// Get the number of loaded plugins.
@@ -698,29 +652,19 @@ impl WatchingPluginManager {
         self.execute(*index, input)
     }
 
-    /// Execute all loaded plugins in sequence.
-    ///
-    /// See [`PluginManager::execute_all`] for the rebuild-style
-    /// (Delete-all-Insert-all) op encoding rationale.
-    pub fn execute_all(&self, mut input: PluginInput) -> Result<PluginOutput> {
-        let mut all_errors = Vec::new();
-        let n_original = input.directives.len();
-
+    /// Run each extension against the same immutable ledger snapshot.
+    pub fn execute_all(&self, input: PluginInput) -> Result<PluginOutput> {
+        let mut result = PluginOutput::passthrough(input.directives.len());
         for tracked in &self.plugins {
             let output = tracked.plugin.execute(&input, &self.config)?;
-            input.directives = materialize_ops(&input.directives, &output);
-            all_errors.extend(output.errors);
+            result.errors.extend(output.errors);
+            if let Err(message) = crate::validate_read_only(input.directives.len(), &output.ops) {
+                result
+                    .errors
+                    .push(crate::PluginError::error(message).mark_failed());
+            }
         }
-
-        let mut ops: Vec<PluginOp> = (0..n_original).map(PluginOp::Delete).collect();
-        for w in input.directives {
-            ops.push(PluginOp::Insert(w));
-        }
-
-        Ok(PluginOutput {
-            ops,
-            errors: all_errors,
-        })
+        Ok(result)
     }
 
     /// Get the number of loaded plugins.

@@ -69,6 +69,17 @@ pub enum BookingError {
         account: rustledger_core::Account,
     },
 
+    /// An uncosted reduction would bypass the account's tracked lots.
+    #[error(
+        "uncosted withdrawal or short cover of {currency} in {account} with costed lots. Specify {{}} for automatic selection, or allow_uncosted: TRUE on an intentional uncosted posting"
+    )]
+    UncostedWithdrawal {
+        /// The account with tracked lots.
+        account: rustledger_core::Account,
+        /// The units being withdrawn.
+        currency: rustledger_core::Currency,
+    },
+
     /// A reduction is priced in another currency than its cost (#2571).
     ///
     /// The price says what the units fetched in one currency and the lot what
@@ -167,6 +178,7 @@ impl BookingError {
         match self {
             Self::Inventory(e) => Some(&e.account),
             Self::NotBooked { account }
+            | Self::UncostedWithdrawal { account, .. }
             | Self::CostPriceCurrencyMismatch { account, .. }
             | Self::NoLotInInferredCostCurrency { account, .. } => Some(account),
             Self::Interpolation(e) => e.account(),
@@ -328,6 +340,8 @@ pub struct CapitalGain {
     /// Acquisition date of the lot, when the lot carried one (the holding-period
     /// start for short vs long term classification).
     pub acquired_date: Option<rustledger_core::NaiveDate>,
+    /// Original acquisition instant when known, for reporting in another zone.
+    pub acquired_at: Option<rustledger_core::Moment>,
     /// True when this disposal CLOSES A SHORT position (the matched lot had
     /// negative units): the lot's cost is the price the units were sold at when
     /// the short was opened, so `proceeds`/`cost_basis` are assigned accordingly.
@@ -753,14 +767,23 @@ impl BookingEngine {
     where
         I: IntoIterator<Item = &'a rustledger_core::Directive>,
     {
+        let mut accounts = rustledger_core::AccountTable::default();
         for directive in directives {
-            if let rustledger_core::Directive::Open(open) = directive
-                && let Some(method_str) = &open.booking
-                && let Ok(method) = method_str.parse::<BookingMethod>()
-            {
-                self.set_account_method(open.account.clone(), method);
+            if let rustledger_core::Directive::Open(open) = directive {
+                let _ =
+                    rustledger_core::AccountState::open(&mut accounts, open, self.booking_method);
             }
         }
+        self.register_accounts(accounts);
+    }
+
+    /// Use the same accepted declarations as the transfer checks.
+    pub fn register_accounts(&mut self, accounts: rustledger_core::AccountTable) {
+        self.account_methods.extend(
+            accounts
+                .into_iter()
+                .map(|(name, state)| (name, state.booking)),
+        );
     }
 
     /// Resolve the booking method for an account, falling back to the
@@ -776,6 +799,30 @@ impl BookingEngine {
     #[must_use]
     pub fn inventory(&self, account: &rustledger_core::Account) -> Option<&Inventory> {
         self.held(account)
+    }
+
+    // Check before mutating any account, including on the simple posting path.
+    fn check_uncosted_reductions(&self, txn: &Transaction) -> Result<(), BookingError> {
+        for p in &txn.postings {
+            if p.cost.is_none()
+                && let Some(units) = p.amount()
+                && !units.number.is_zero()
+                && !self.skips(&p.account)
+                && self.inventory(&p.account).is_some_and(|inv| {
+                    inv.is_reduced_by(units, rustledger_core::ReductionScope::CostBearingOnly)
+                })
+                && !matches!(
+                    p.meta.get("allow_uncosted"),
+                    Some(rustledger_core::MetaValue::Bool(true))
+                )
+            {
+                return Err(BookingError::UncostedWithdrawal {
+                    account: p.account.clone(),
+                    currency: units.currency.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// A snapshot of an account's inventory that costs a refcount bump.
@@ -891,6 +938,7 @@ impl BookingEngine {
     /// written without a currency is not resolved here; the booking entry
     /// points ([`Self::book_interpolate_apply`]) resolve it first.
     pub fn book(&self, txn: &Transaction) -> Result<BookedTransaction, BookingError> {
+        self.check_uncosted_reductions(txn)?;
         if !txn.postings.iter().any(|p| p.cost.is_some()) {
             return self.book_with(txn, &crate::interpolate::ElidedCosts::default());
         }
@@ -1231,6 +1279,7 @@ impl BookingEngine {
                             )
                         })?;
                         Some(CostSpec {
+                            origin: cost_spec.origin.clone(),
                             number: Some(rustledger_core::CostNumber::PerUnitFromTotal(booked)),
                             currency: cost_spec.currency.clone(),
                             // Date deliberately NOT defaulted to txn.date
@@ -1559,6 +1608,19 @@ impl BookingEngine {
                             merged = true;
                         }
                         {
+                            // Only a reduction uses a numbered cost as a selector.
+                            // Transfers already saved the selector before expansion.
+                            if let Some(written) = posting.cost.as_deref()
+                                && written.number.is_some()
+                                && !txn.meta.contains_key("transfer_key")
+                                && !txn.meta.contains_key("transfer_via")
+                                && written.save_selector(&mut result.postings[idx].value.meta)
+                            {
+                                result.postings[idx].value.meta.insert(
+                                    "inferred_lot",
+                                    rustledger_core::MetaValue::Number(Number::from(idx)),
+                                );
+                            }
                             // Check if multiple lots were matched
                             if booking_result.matched.len() > 1 {
                                 // Expand single posting into multiple postings
@@ -1567,7 +1629,7 @@ impl BookingEngine {
                                     split_posting_price(posting.price.as_deref(), &units.number);
                                 let mut expanded = Vec::with_capacity(booking_result.matched.len());
                                 for matched_pos in &booking_result.matched {
-                                    let mut new_posting = posting.clone();
+                                    let mut new_posting = result.postings[idx].clone();
                                     // Set units to the matched portion with NEGATED sign
                                     // (matched_pos.units has the inventory sign, but we need
                                     // the reduction sign which is opposite)
@@ -1584,6 +1646,7 @@ impl BookingEngine {
                                     // Set cost from the matched lot
                                     if let Some(cost) = &matched_pos.cost {
                                         new_posting.cost = Some(Box::new(CostSpec {
+                                            origin: cost.origin.clone(),
                                             number: Some(rustledger_core::CostNumber::PerUnit {
                                                 value: cost.number.clone(),
                                             }),
@@ -1671,6 +1734,15 @@ impl BookingEngine {
                                         rustledger_core::CostNumber::PerUnitFromTotal,
                                     );
                                 result.postings[idx].cost = Some(Box::new(CostSpec {
+                                    origin: if method == BookingMethod::Average
+                                        && matches!(
+                                            cost_spec.origin.as_deref(),
+                                            Some(rustledger_core::LotOrigin::Pooled)
+                                        ) {
+                                        cost_spec.origin.clone()
+                                    } else {
+                                        matched_cost.origin
+                                    },
                                     number: Some(booked_number),
                                     currency: Some(matched_cost.currency),
                                     date: matched_cost.date,
@@ -1736,6 +1808,10 @@ impl BookingEngine {
                                         units: lot_units,
                                         lot_value: Amount::new(lot_value, &cost.currency),
                                         acquired_date: cost.date,
+                                        acquired_at: cost
+                                            .origin
+                                            .as_deref()
+                                            .and_then(rustledger_core::LotOrigin::moment),
                                         short_sale,
                                     });
                                     continue;
@@ -1767,6 +1843,10 @@ impl BookingEngine {
                                     proceeds,
                                     sale_date: txn.date,
                                     acquired_date: cost.date,
+                                    acquired_at: cost
+                                        .origin
+                                        .as_deref()
+                                        .and_then(rustledger_core::LotOrigin::moment),
                                     short_sale,
                                 });
                             }
@@ -1819,6 +1899,7 @@ impl BookingEngine {
                             )
                         })?;
                         result.postings[idx].cost = Some(Box::new(CostSpec {
+                            origin: cost_spec.origin.clone(),
                             number: Some(rustledger_core::CostNumber::PerUnitFromTotal(booked)),
                             currency: Some(currency.clone()),
                             // Fill in transaction date if no date specified
@@ -1854,6 +1935,7 @@ impl BookingEngine {
                     // Only update if we actually inferred something
                     if inferred_currency.is_some() || inferred_date.is_some() {
                         result.postings[idx].cost = Some(Box::new(CostSpec {
+                            origin: cost_spec.origin.clone(),
                             number: cost_spec.number.clone(),
                             currency: inferred_currency.or_else(|| cost_spec.currency.clone()),
                             date: inferred_date.or(cost_spec.date),
@@ -1861,6 +1943,47 @@ impl BookingEngine {
                             merge: cost_spec.merge,
                         }));
                     }
+                }
+                if !is_reduction
+                    && !cost_spec.merge
+                    && let Some(cost) = result.postings[idx].cost.as_mut()
+                    && cost.number.is_some()
+                    && cost.origin.is_none()
+                {
+                    if let Some(key) = txn.execution()
+                        && cost_spec.date.is_none_or(|date| txn.is_execution_day(date))
+                    {
+                        cost.date = Some(txn.date);
+                        cost.origin = Some(Box::new(rustledger_core::LotOrigin::Fill(
+                            key.clone(),
+                            idx as u64,
+                        )));
+                    }
+                    // PRINT makes inferred dates look explicit. Retain the source
+                    // date as well when the UTC day differs from the written day.
+                    if let Some(day) = cost.date {
+                        let meta = &mut result.postings[idx].value.meta;
+                        match cost_spec.date {
+                            None => {
+                                meta.insert("inferred_date", rustledger_core::MetaValue::Date(day));
+                            }
+                            Some(source) if source != day => {
+                                meta.insert(
+                                    "source_cost_date",
+                                    rustledger_core::MetaValue::Date(source),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(cost) = result.postings[idx].cost.as_mut()
+                    && matches!(
+                        cost.origin.as_deref(),
+                        Some(rustledger_core::LotOrigin::Pooled)
+                    )
+                {
+                    cost.date = None;
                 }
                 // A posting this expanded into one per lot is replaced below
                 // by postings that carry `Reduce` themselves.
@@ -2411,6 +2534,7 @@ impl BookingEngine {
     /// release silently over-stated the holding. Reporting it is what lets a
     /// caller decide, which is the whole point of the precondition.
     pub fn apply(&mut self, txn: &Transaction) -> Result<(), BookingError> {
+        self.check_uncosted_reductions(txn)?;
         // A reduction can fail even after earlier postings changed the accounts.
         // Keep the undo log for those transactions. Exact additions always fit.
         // A reduction touches one or two lots; the undo log is proportional to
@@ -2658,6 +2782,7 @@ impl BookingEngine {
     /// ([`Self::debug_assert_apply_agrees`]); `tests/simple_fast_path.rs`
     /// holds the two against each other in release builds.
     fn apply_simple(&mut self, txn: &Transaction) -> Result<(), BookingError> {
+        self.check_uncosted_reductions(txn)?;
         debug_assert!(
             !self.rollback_needed(txn),
             "is_simple admitted a transaction apply would treat as reducing: {txn:?}"
@@ -3167,7 +3292,9 @@ impl BookingEngine {
         // directly, skip the clone, and return no gains (an empty `Vec` does not
         // allocate).
         if !txn.postings.iter().any(|p| p.cost.is_some()) {
-            return Ok((crate::interpolate(txn)?, Vec::new()));
+            let result = crate::interpolate(txn)?;
+            self.check_uncosted_reductions(&result.transaction)?;
+            return Ok((result, Vec::new()));
         }
         // First book (fill in costs + compute gains), then interpolate amounts.
         let mut booked = self.book_with(txn, &cost_currencies)?;
@@ -3178,6 +3305,7 @@ impl BookingEngine {
             mark_unsolved_costs(&mut booked.transaction);
         }
         let result = crate::interpolate(&booked.transaction)?;
+        self.check_uncosted_reductions(&result.transaction)?;
         // Sales without a sale price, as `book_interpolate_apply` classifies
         // them (#3358). One it cannot attribute is left out here: this entry
         // point has no place to report it, and the booking pipeline does.
@@ -3798,7 +3926,12 @@ pub fn book(directives: &[Directive], method: BookingMethod) -> LedgerBookResult
     // file position)` — is already encoded in the input's positional order,
     // and a stable sort keeps that as the tiebreak.
     let mut order: Vec<usize> = (0..directives.len()).collect();
-    order.sort_by_key(|&i| rustledger_core::booking_sort_key(&directives[i]));
+    order.sort_by_cached_key(|&i| {
+        (
+            rustledger_core::booking_sort_key(&directives[i]),
+            rustledger_core::execution_key(&directives[i]),
+        )
+    });
 
     // Book in booking order, recording each transaction's outcome against
     // its original index so the result can be reassembled in input order.
@@ -4148,6 +4281,7 @@ mod tests {
         let lot = |n: i64, cost: i64, day: Option<u32>| {
             let mut p = Posting::new("Assets:Stock", Amount::new(Number::from(n), "X"));
             p.cost = Some(Box::new(CostSpec {
+                origin: None,
                 number: Some(rustledger_core::CostNumber::PerUnit {
                     value: Number::from(cost),
                 }),
@@ -4649,6 +4783,7 @@ mod tests {
 
     fn tc_total_cost(total: Number, on: Option<NaiveDate>) -> CostSpec {
         CostSpec {
+            origin: None,
             number: Some(rustledger_core::CostNumber::Total { value: total }),
             currency: Some("USD".into()),
             date: on,
@@ -4659,6 +4794,7 @@ mod tests {
 
     fn tc_per_unit_cost(value: Number) -> CostSpec {
         CostSpec {
+            origin: None,
             number: Some(rustledger_core::CostNumber::PerUnit { value }),
             currency: Some("USD".into()),
             date: None,
@@ -6015,7 +6151,24 @@ mod tests {
                     .with_price(PriceAnnotation::unit(Amount::new(dec!(1.60), "EUR"))),
             )
             .with_synthesized_posting(Posting::new("Assets:Bank", Amount::new(dec!(40), "EUR")));
-        engine.apply(&sell).expect("fixture fits in Number");
+        assert!(matches!(
+            engine.book(&sell),
+            Err(BookingError::UncostedWithdrawal { .. })
+        ));
+        assert!(matches!(
+            engine.book_and_interpolate(&sell),
+            Err(BookingError::UncostedWithdrawal { .. })
+        ));
+        assert!(matches!(
+            engine.apply(&sell),
+            Err(BookingError::UncostedWithdrawal { .. })
+        ));
+        let mut sell = sell;
+        sell.postings[0]
+            .value
+            .meta
+            .insert("allow_uncosted", rustledger_core::MetaValue::Bool(true));
+        engine.apply(&sell).expect("explicit uncosted withdrawal");
         let buy2 = Transaction::new(date(2024, 1, 20), "Buy 50 more HOOG")
             .with_synthesized_posting(
                 Posting::new("Assets:Stocks", Amount::new(dec!(50), "HOOG")).with_cost(

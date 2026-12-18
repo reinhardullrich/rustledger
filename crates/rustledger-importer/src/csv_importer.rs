@@ -135,6 +135,7 @@ impl CsvImporter {
         // wrong rows.
         let mut id_rows: HashMap<String, Vec<usize>> = HashMap::default();
 
+        let mut occurrences = HashMap::<blake3::Hash, usize>::default();
         for result in reader.records().skip(csv_config.skip_rows) {
             row_num += 1;
             let record = match result {
@@ -153,7 +154,29 @@ impl CsvImporter {
                 &header_map,
                 engine,
             ) {
-                Ok(Some(txn)) => {
+                Ok(Some(mut txn)) => {
+                    if txn.meta.contains_key("source_time") {
+                        // Persist identity in the journal. Distinguish identical
+                        // fills in a batch without relying on the absolute row.
+                        let mut hash = blake3::Hasher::new();
+                        hash.update(config.account.as_bytes());
+                        for cell in &record {
+                            hash.update(&(cell.len() as u64).to_le_bytes());
+                            hash.update(cell.as_bytes());
+                        }
+                        let hash = hash.finalize();
+                        let count = occurrences.entry(hash).or_default();
+                        *count += 1;
+                        txn.meta.insert(
+                            "event_id",
+                            rustledger_core::MetaValue::String(format!("csv-{hash}-{count}")),
+                        );
+                        txn.refresh_execution().map_err(anyhow::Error::msg)?;
+                    }
+                    if txn.meta.contains_key("source_time") && !txn.meta.contains_key("executed_at")
+                    {
+                        warnings.push(format!("Row {row_num}: no source timezone. Keeping the original calendar date and unresolved local time"));
+                    }
                     if csv_config.transaction_id_column.is_some()
                         && let Some(link) = txn.links().iter().find(|l| {
                             l.as_str()
@@ -320,14 +343,84 @@ impl CsvImporter {
             return Ok(None);
         }
 
-        let date = jiff::fmt::strtime::parse(&csv_config.date_format, date_str.trim())
-            .and_then(|tm| tm.to_date())
-            .with_context(|| {
-                format!(
-                    "failed to parse date '{}' with format '{}'",
-                    date_str, csv_config.date_format
-                )
-            })?;
+        // A Unix count is already UTC. Never infer its unit from its width.
+        let scale: i128 = match csv_config.date_format.as_str() {
+            "%s" | "unix-s" => 1_000_000_000,
+            "unix-ms" => 1_000_000,
+            "unix-us" => 1_000,
+            "unix-ns" => 1,
+            _ => 0,
+        };
+        let (moment, source_date, source_zone, has_clock) = if scale != 0 {
+            let ns = date_str
+                .trim()
+                .parse::<i128>()
+                .context("expected integer Unix timestamp")?
+                .checked_mul(scale)
+                .context("Unix timestamp out of range")?;
+            let at = rustledger_core::Moment::Instant(jiff::Timestamp::from_nanosecond(ns)?);
+            (at, at.utc_date(), Some("UTC".to_owned()), true)
+        } else {
+            let clock = jiff::fmt::strtime::parse(&csv_config.date_format, date_str.trim())
+                .with_context(|| {
+                    format!(
+                        "failed to parse date '{}' with format '{}'",
+                        date_str, csv_config.date_format
+                    )
+                })?;
+            // Jiff clamps a leap second to 59. Locate the actual seconds
+            // field, since "60" can also occur in a year or fractional part.
+            if clock.second() == Some(59) && date_str.contains("60") {
+                let input = date_str.trim();
+                let fmt = &csv_config.date_format;
+                for (i, _) in fmt.match_indices(['S', 'T']) {
+                    if let Ok((prefix, end)) =
+                        jiff::fmt::strtime::BrokenDownTime::parse_prefix(&fmt[..=i], input)
+                        && prefix.second().is_some()
+                    {
+                        anyhow::ensure!(
+                            !input[..end].ends_with("60"),
+                            "unsupported leap second. Supply a resolved instant"
+                        );
+                        break;
+                    }
+                }
+            }
+            let source_date = clock
+                .to_date()
+                .context("invalid date for configured format")?;
+            // An IANA name in the row is evidence for this execution. The
+            // configured source zone is a default only for unzoned rows.
+            let row_zone = clock.iana_time_zone();
+            let source_zone = row_zone.or(csv_config.timezone.as_deref());
+            let moment = if clock.hour().is_none() {
+                rustledger_core::Moment::Date(source_date)
+            } else if let Some(offset) = clock.offset() {
+                let at = clock.to_timestamp()?;
+                if let Some(name) = row_zone {
+                    anyhow::ensure!(
+                        jiff::tz::TimeZone::get(name)?.to_offset(at) == offset,
+                        "source offset disagrees with {name}"
+                    );
+                }
+                rustledger_core::Moment::Instant(at)
+            } else if let Some(name) = source_zone {
+                let zone = jiff::tz::TimeZone::get(name)?;
+                rustledger_core::Moment::from_local(clock.to_datetime()?, &zone).with_context(
+                    || format!("cannot resolve {date_str:?} in {name}, supply an explicit offset"),
+                )?
+            } else {
+                rustledger_core::Moment::Date(source_date)
+            };
+            let evidence = source_zone.filter(|_| row_zone.is_some() || clock.offset().is_none());
+            (
+                moment,
+                source_date,
+                evidence.map(str::to_owned),
+                clock.hour().is_some(),
+            )
+        };
+        let date = moment.utc_date();
 
         // Get narration
         let narration = csv_config
@@ -425,6 +518,20 @@ impl CsvImporter {
 
         if let Some(p) = payee {
             txn = txn.with_payee(p);
+        }
+
+        if has_clock {
+            use rustledger_core::MetaValue;
+            txn.meta
+                .insert("source_time", MetaValue::String(date_str.to_string()));
+            txn.meta.insert("source_date", MetaValue::Date(source_date));
+            if let Some(zone) = source_zone {
+                txn.meta.insert("source_zone", MetaValue::String(zone));
+            }
+            if let rustledger_core::Moment::Instant(t) = moment {
+                txn.meta
+                    .insert("executed_at", MetaValue::String(t.to_string()));
+            }
         }
 
         if let Some(sd) = &csv_config.secondary_date {
@@ -814,6 +921,71 @@ mod tests {
         assert_eq!(result.warnings.len(), 5);
         assert!(result.warnings.iter().all(|w| w.contains("currency")));
         assert!(result.warnings[0].contains("USD") && result.warnings[0].contains("EUR"));
+    }
+
+    #[test]
+    fn csv_does_not_silently_change_seconds() {
+        for (fmt, time) in [("%H:%M:%S", "23:59:"), ("%T", "23:59:"), ("%H%M%S", "2359")] {
+            let cfg = ImporterConfig::csv()
+                .account("Assets:Cash")
+                .currency("EUR")
+                .date_column("Date")
+                .narration_column("Description")
+                .amount_column("Amount")
+                .date_format(format!("%Y-%m-%d {fmt}%z"))
+                .build()
+                .unwrap();
+            let csv = format!(
+                "Date,Description,Amount\n2060-01-01 {time}60+0000,A,1\n2060-01-01 {time}59+0000,B,2\n"
+            );
+            let result = CsvImporter.extract_string(&csv, &cfg).unwrap();
+            assert_eq!(result.directives.len(), 1, "{result:?}");
+            assert!(result.warnings[0].contains("leap second"));
+        }
+    }
+
+    #[test]
+    fn csv_preserves_source_clock_and_requires_an_unambiguous_zone() {
+        let builder = || {
+            ImporterConfig::csv()
+                .account("Assets:Cash")
+                .currency("EUR")
+                .date_column("Date")
+                .narration_column("Description")
+                .amount_column("Amount")
+                .date_format("%Y-%m-%d %H:%M:%S")
+        };
+        let csv = "Date,Description,Amount\n2026-01-01 00:30:00,A,1\n2026-03-29 02:30:00,B,2\n2026-10-25 02:30:00,C,3\n";
+        let result = CsvImporter
+            .extract_string(csv, &builder().timezone("Europe/Vienna").build().unwrap())
+            .unwrap();
+        assert_eq!(result.directives.len(), 1, "{:?}", result.warnings);
+        assert_eq!(result.warnings.len(), 2);
+        let d = &result.directives[0];
+        assert_eq!(d.moment().unwrap().to_string(), "2025-12-31T23:30:00Z");
+        assert_eq!(d.date().to_string(), "2025-12-31");
+        assert!(d.meta().contains_key("source_time") && d.meta().contains_key("source_zone"));
+        let unknown = CsvImporter
+            .extract_string(csv, &builder().build().unwrap())
+            .unwrap();
+        assert_eq!(unknown.warnings.len(), 3);
+        assert_eq!(
+            unknown.directives[0].moment().unwrap().to_string(),
+            "2026-01-01"
+        );
+        assert!(unknown.directives[0].meta().contains_key("source_time"));
+        let explicit=CsvImporter.extract_string(
+            "Date,Description,Amount\n2026-10-25 02:30:00+0200,B,2\n2026-10-25 02:30:00+0100,C,3\n",
+            &builder().date_format("%Y-%m-%d %H:%M:%S%z").build().unwrap()).unwrap();
+        assert_eq!(explicit.directives.len(), 2, "{:?}", explicit.warnings);
+        assert_eq!(
+            explicit.directives[0].moment().unwrap().to_string(),
+            "2026-10-25T00:30:00Z"
+        );
+        assert_eq!(
+            explicit.directives[1].moment().unwrap().to_string(),
+            "2026-10-25T01:30:00Z"
+        );
     }
 
     #[test]
@@ -1790,6 +1962,7 @@ not-a-date,Coffee,-5.00
         let csv_config = CsvConfig {
             date_column: ColumnSpec::Name("Date".to_string()),
             date_format: "%Y-%m-%d".to_string(),
+            timezone: None,
             narration_column: Some(ColumnSpec::Name("Description".to_string())),
             payee_column: None,
             amount_column: None,

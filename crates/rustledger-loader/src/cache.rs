@@ -1030,7 +1030,13 @@ const CACHE_MAGIC: &[u8; 8] = b"RLEDGER\0";
 /// v101: Removed obsolete tolerance and interpolation options.
 /// v102: Balance archives its amount behind a pointer.
 /// v103 preserves written fractional places across numeric compaction.
-pub const CACHE_VERSION: u32 = 103;
+/// v104 supports timestamped entries and execution order.
+/// v105 stores typed execution information and lot origins.
+/// v106 supports ordered date-only executions.
+/// v107 parses bracketed timezones on directive headers.
+/// v108 rebooks inferred acquisition dates and checks all transfer accounts.
+/// v109 restores numbered selectors and recomputes automatic transit openings.
+pub const CACHE_VERSION: u32 = 109;
 
 /// Cache header stored at the start of cache files.
 #[derive(Debug, Clone)]
@@ -2405,8 +2411,8 @@ mod tests {
         // arrays still hold.
         // v96 and v97 change parser output only.
         // v102 changes only Balance. These encodings are unchanged.
-        // v103 preserves the input scale. The wire encoding is unchanged.
-        const FIXTURE_VERSION: u32 = 103;
+        // v105 through v109 leave this component unchanged.
+        const FIXTURE_VERSION: u32 = 109;
         assert_eq!(
             CACHE_VERSION, FIXTURE_VERSION,
             "CACHE_VERSION advanced past the fixture version; regenerate \
@@ -2602,8 +2608,8 @@ mod tests {
         // is unchanged.
         // v96 and v97 change parser output only.
         // v102 changes only Balance. These encodings are unchanged.
-        // v103 preserves the input scale. The wire encoding is unchanged.
-        const FIXTURE_VERSION: u32 = 103;
+        // v105 through v109 leave this component unchanged.
+        const FIXTURE_VERSION: u32 = 109;
         const META_VALUE_LAYOUT_HASH: &str =
             "ac8a55cf23bcc6e90772798cf4c6c87ae75535e0d735bddbed54bcd5537e3077";
         assert_eq!(

@@ -1,6 +1,6 @@
 //! Account lifecycle validation.
 
-use rustledger_core::{BookingMethod, Close, Inventory, Open};
+use rustledger_core::{Close, Inventory, Open};
 
 use crate::error::{ErrorCode, ValidationError};
 use crate::{AccountState, LedgerState};
@@ -34,39 +34,21 @@ pub fn validate_open(
     }
 
     // Check if already open
-    if let Some(existing) = state.accounts.get(&open.account) {
+    if let Err(opened) = AccountState::open(
+        &mut state.accounts,
+        open,
+        state.options.default_booking_method,
+    ) {
         errors.push(ValidationError::new(
             ErrorCode::AccountAlreadyOpen,
             format!(
                 "Account {} is already open (opened on {})",
-                open.account, existing.opened
+                open.account, opened
             ),
             open.date,
         ));
         return;
     }
-
-    // Fall back to the file-level default booking method (set from
-    // `option "booking_method"`) rather than `BookingMethod::default()`
-    // (STRICT). Without this, opening `2000-01-01 open Assets:Foo` under
-    // `option "booking_method" "NONE"` would still validate against
-    // STRICT semantics and re-raise the lot-matching errors the booker
-    // just skipped — see issue #1182.
-    let booking = open
-        .booking
-        .as_ref()
-        .and_then(|b| b.parse::<BookingMethod>().ok())
-        .unwrap_or(state.options.default_booking_method);
-
-    state.accounts.insert(
-        open.account.clone(),
-        AccountState {
-            opened: open.date,
-            closed: None,
-            currencies: open.currencies.iter().cloned().collect(),
-            booking,
-        },
-    );
 
     state
         .inventories
@@ -88,14 +70,12 @@ pub fn validate_open(
 pub fn validate_close(state: &mut LedgerState, close: &Close, errors: &mut Vec<ValidationError>) {
     match state.accounts.get_mut(&close.account) {
         Some(account_state) => {
-            if account_state.closed.is_some() {
+            if !account_state.close(close.date) {
                 errors.push(ValidationError::new(
                     ErrorCode::AccountClosed,
                     format!("Account {} already closed", close.account),
                     close.date,
                 ));
-            } else {
-                account_state.closed = Some(close.date);
             }
         }
         None => push_account_not_open(state, &close.account, close.date, "Account", errors),

@@ -1,0 +1,1 @@
+- **Transfer booking and diagnostics** now respect immediate receipts before same-instant sales and preserve explicit empty lot selectors on export. The editor uses the shared loader, JSON checks locate timeline errors, and linked-transit lint distinguishes both generated legs. Misplaced transfer metadata is rejected and missing receipts are reported in stable order.

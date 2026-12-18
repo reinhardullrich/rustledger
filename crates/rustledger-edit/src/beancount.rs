@@ -193,9 +193,10 @@ impl Grammar for Beancount {
                 }
                 let mut text = self.render(entry, eol)?;
                 if !source[..span.end].ends_with('\n') {
-                    // The entry ended the file without a line break; so
-                    // does its replacement.
-                    text.truncate(text.len() - eol.len());
+                    let end = text.len() - eol.len();
+                    if !needs_terminator(&text[..end]) {
+                        text.truncate(end);
+                    }
                 }
                 Ok(TextEdit::replace(span, text))
             }
@@ -227,13 +228,17 @@ impl Grammar for Beancount {
                 let mut start = line_start(source, key_start);
                 let end = offset(meta.syntax().text_range().end());
                 if !source[..end].ends_with('\n') {
-                    // The last line of the file, without a line break: take
-                    // the break before it instead, so no blank line is left.
-                    start -= if source[..start].ends_with("\r\n") {
-                        2
-                    } else {
-                        1
-                    };
+                    // Preserve a missing final newline unless the preceding
+                    // token would become invalid at end of input.
+                    let end_of_entry = start
+                        - if source[..start].ends_with("\r\n") {
+                            2
+                        } else {
+                            1
+                        };
+                    if !needs_terminator(&source[span.start..end_of_entry]) {
+                        start = end_of_entry;
+                    }
                 }
                 Ok(TextEdit::delete(start..end))
             }
@@ -393,6 +398,14 @@ fn insert_at_end(source: &str, at: usize, text: &str, eol: &str) -> TextEdit {
         insert.push_str(eol);
     }
     TextEdit::insert(at, insert)
+}
+
+/// A lone capital, e.g. a one-letter currency, needs a following
+/// separator. Ask the parser so a comment ending in a capital does not
+/// acquire an unwanted newline.
+fn needs_terminator(entry: &str) -> bool {
+    matches!(entry.as_bytes(), [.., separator,b'A'..=b'Z'] if separator.is_ascii_whitespace())
+        && !rustledger_parser::parse(entry).errors.is_empty()
 }
 
 /// The line break that ends the entry's first line, if it has one.

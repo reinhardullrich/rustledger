@@ -1322,31 +1322,13 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_entry_a_plugin_made_refuses_only_its_statement() {
+    fn test_rejected_plugin_aborts_all_statement_edits() {
         let dir = tempfile::tempdir().unwrap();
         let main = plugin_entry_ledger(dir.path());
-        let plan = plan(&write_args(&main)).unwrap();
-        assert_eq!(
-            plan.refused(),
-            [Refused {
-                link: "stmt-card-2026-11".into(),
-                reason: "main.beancount:7: a plugin changed the transaction there, so it cannot be linked"
-                    .into(),
-            }]
-        );
-        assert_eq!(plan.linking, vec![("stmt-bank-2026-11".to_string(), 1)]);
-        let (code, out) = run_settle(&write_args(&main));
-        assert_eq!(code, ExitCode::from(NOT_SETTLED), "{out}");
-        assert!(
-            out.contains("^stmt-card-2026-11: would settle, but is not linked: main.beancount:7:"),
-            "{out}"
-        );
-        let text = fs::read_to_string(&main).unwrap();
-        assert!(text.contains("\"Pay\" ^stmt-bank-2026-11\n"), "{text}");
-        assert!(
-            !text.contains("^stmt-card-2026-11\n  Liabilities"),
-            "{text}"
-        );
+        let before = fs::read(&main).unwrap();
+        let err = plan(&write_args(&main)).err().unwrap();
+        assert!(format!("{err:#}").contains("read-only"), "{err:#}");
+        assert_eq!(fs::read(&main).unwrap(), before);
     }
 
     /// A ledger whose statement already links its entries, which still

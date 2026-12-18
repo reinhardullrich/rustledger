@@ -279,10 +279,11 @@ fn install_python_fixtures(dir: &Path) {
 fn native_directive_in_check_query_report() {
     let dir = ledger("plugin \"check_commodity\"\nplugin \"auto_tag\"");
     for (cmd, out) in all_commands(dir.path()) {
-        out.has("Missing Commodity directive for 'USD' in 'Assets:Bank'");
-        if cmd == "query" {
-            out.has("food");
+        out.failed_cleanly().has("read-only");
+        if cmd != "check" {
+            continue;
         }
+        out.has("Missing Commodity directive for 'USD' in 'Assets:Bank'");
     }
 }
 
@@ -312,9 +313,17 @@ fn native_is_preferred_for_beancount_plugin_names() {
         .has("No errors found")
         .lacks("Python");
     let dir = ledger("plugin \"beancount.plugins.check_commodity\"");
-    run(dir.path(), &["check", "ledger.beancount"])
-        .has("error[PLUGIN]: Missing Commodity directive for 'USD' in 'Assets:Bank'")
-        .lacks("Python");
+    let out = run(
+        dir.path(),
+        &["check", "--format", "json", "ledger.beancount"],
+    );
+    out.failed_cleanly().lacks("Python");
+    assert_eq!(
+        plugin_diagnostics(&out),
+        [
+            "ledger.beancount:1: error[PLUGIN]: Missing Commodity directive for 'USD' in 'Assets:Bank'"
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -327,10 +336,11 @@ fn wasm_directive_in_check_query_report() {
     let dir = ledger("plugin \"conformance.wasm\"");
     install_wasm_plugin(dir.path(), guests);
     for (cmd, out) in all_commands(dir.path()) {
-        out.has("conformance: WASM plugin ran over 5 directives");
-        if cmd == "query" {
-            out.has("conformance-wasm");
+        out.failed_cleanly().has("read-only");
+        if cmd != "check" {
+            continue;
         }
+        out.has("conformance: WASM plugin ran over 5 directives");
     }
 }
 
@@ -359,14 +369,15 @@ fn python_file_in_check_query_report() {
     install_python_fixtures(dir.path());
     let located = format!("ledger.beancount:{}", SNACK_LINE + 1);
     for (cmd, out) in all_commands(dir.path()) {
+        out.failed_cleanly().has("read-only");
+        if cmd != "check" {
+            continue;
+        }
         out.has("Transaction on 2024-01-03 has no payee");
         if cmd == "check" {
             // The error is located at its entry (the header is two lines,
             // so the transaction is on line SNACK_LINE + 1).
             out.has(&located);
-        }
-        if cmd == "query" {
-            out.has("food");
         }
     }
 }
@@ -409,26 +420,29 @@ fn python_prefix_forces_builtin_python_plugins() {
         .has(PYTHON_RAN);
 }
 
-/// The plugin diagnostics in `out`, one per line, as `file:line: severity:
-/// message` with the column dropped, sorted, so implementations can be
-/// compared line for line.
+/// Compare the structured diagnostics. Terminal output may wrap the
+/// message and include a source snippet when a declaration has a span.
 fn plugin_diagnostics(out: &Out) -> Vec<String> {
-    let mut lines: Vec<String> = out
-        .text
-        .lines()
-        .filter_map(|l| {
-            let at = l
-                .find(" error[PLUGIN]")
-                .or_else(|| l.find(" warning[PLUGIN]"))?;
-            let (location, rest) = l.split_at(at);
-            // `<dir>/ledger.beancount:3:1:` -> `ledger.beancount:3:`.
-            let location = location.rsplit(['/', '\\']).next().unwrap_or(location);
-            let location = if location.ends_with(":1:") {
-                &location[..location.len() - 2]
-            } else {
-                location
-            };
-            Some(format!("{location}{rest}"))
+    // The test runner appends stderr (including runtime notices) to stdout.
+    let report = serde_json::Deserializer::from_str(&out.text)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .expect("check output")
+        .expect("check JSON");
+    let mut lines: Vec<String> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "PLUGIN")
+        .map(|d| {
+            let file = Path::new(d["file"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy();
+            let line = d["line"].as_u64().unwrap();
+            let severity = d["severity"].as_str().unwrap();
+            let message = d["message"].as_str().unwrap();
+            format!("{file}:{line}: {severity}[PLUGIN]: {message}")
         })
         .collect();
     lines.sort();
@@ -461,12 +475,16 @@ fn native_and_python_implementations_agree() {
         (
             "check_commodity",
             "",
-            &["<unknown>: error[PLUGIN]: Missing Commodity directive for 'USD' in 'Assets:Bank'"][..],
+            &[
+                "ledger.beancount:1: error[PLUGIN]: Missing Commodity directive for 'USD' in 'Assets:Bank'",
+            ][..],
         ),
         (
             "check_commodity\" \"{'Assets:B.*': 'USD'}",
             "",
-            &["<unknown>: error[PLUGIN]: Missing Commodity directive for 'USD' in 'Expenses:Food'"],
+            &[
+                "ledger.beancount:1: error[PLUGIN]: Missing Commodity directive for 'USD' in 'Expenses:Food'",
+            ],
         ),
         (
             "leafonly",
@@ -493,13 +511,19 @@ fn native_and_python_implementations_agree() {
         };
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), format!("plugin \"beancount.plugins.{plugin}\""));
-        let native = run(dir.path(), &["check", "ledger.beancount"]);
+        let native = run(
+            dir.path(),
+            &["check", "--format", "json", "ledger.beancount"],
+        );
         assert_eq!(plugin_diagnostics(&native), expected, "{}", native.text);
         native.failed_cleanly().lacks(PYTHON_RAN);
         if python_ready() {
             let dir = tempfile::tempdir().unwrap();
             write(dir.path(), format!("plugin \"python:{plugin}\""));
-            let python = run(dir.path(), &["check", "ledger.beancount"]);
+            let python = run(
+                dir.path(),
+                &["check", "--format", "json", "ledger.beancount"],
+            );
             python.has(PYTHON_RAN);
             assert_eq!(
                 plugin_diagnostics(&python),
@@ -569,7 +593,10 @@ fn native_and_python_implementations_agree() {
             format!("plugin \"beancount.plugins.{plugin}\"\n\n{body}"),
         )
         .unwrap();
-        let out = run(dir.path(), &["check", "ledger.beancount"]);
+        let out = run(
+            dir.path(),
+            &["check", "--format", "json", "ledger.beancount"],
+        );
         assert_eq!(
             plugin_diagnostics(&out),
             expected,
@@ -674,7 +701,7 @@ fn native_plugins_without_a_python_twin_match_beancount() {
              2024-01-03 * \"buy, total cost\"\n  Assets:Stock  3 AAA {{100 USD}}\n  Assets:Cash\n\
              2024-01-04 * \"sell, total cost\"\n  Assets:Stock  -3 AAA {{200 USD}}\n  Assets:Cash\n",
             &[
-                "<unknown>: error[PLUGIN]: check_average_cost requires exact costs and accepts no tolerance",
+                "ledger.beancount:1: error[PLUGIN]: check_average_cost requires exact costs and accepts no tolerance",
             ],
         ),
         (
@@ -698,7 +725,7 @@ fn native_plugins_without_a_python_twin_match_beancount() {
             "2024-01-01 open Assets:Cash\n2024-01-01 open Assets:Stock\n\
              2024-01-02 * \"buy\"\n  Assets:Stock  10 AAA {10 USD}\n  Assets:Cash\n\
              2024-01-02 * \"buy at another price\"\n  Assets:Stock  5 AAA {11 USD}\n  Assets:Cash\n",
-            &["ledger.beancount:6: error[PLUGIN]: Disagreeing price entries"],
+            &[],
         ),
         (
             // The average is of what the account holds, each sale at its own
@@ -828,10 +855,10 @@ fn native_plugins_without_a_python_twin_match_beancount() {
              2024-01-05 price AAA 12 USD\n2024-01-05 price AAA 13 USD\n\
              2024-01-07 close Assets:Cash:Sub\n",
             &[
-                "<unknown>: error[PLUGIN]: Missing Commodity directive for 'AAA' in 'Assets:Cash:Sub'",
                 "ledger.beancount:12: error[PLUGIN]: Currency 'AAA' is used both with and without cost",
                 "ledger.beancount:15: error[PLUGIN]: Invalid price vs. proceeds/gains: (26 USD) vs. (27.00 USD); difference: (-1.00 USD)",
                 "ledger.beancount:19: error[PLUGIN]: Disagreeing price entries",
+                "ledger.beancount:1: error[PLUGIN]: Missing Commodity directive for 'AAA' in 'Assets:Cash:Sub'",
                 "ledger.beancount:4: error[PLUGIN]: Non-leaf account 'Assets:Cash' has postings on it",
                 "ledger.beancount:7: error[PLUGIN]: Unused account 'Assets:Unused'",
             ],
@@ -846,19 +873,17 @@ fn native_plugins_without_a_python_twin_match_beancount() {
             format!("plugin \"beancount.plugins.{plugin}\"\n\n{body}"),
         )
         .unwrap();
-        let out = run(dir.path(), &["check", "ledger.beancount"]);
+        let out = run(
+            dir.path(),
+            &["check", "--format", "json", "ledger.beancount"],
+        );
         // Every case reports an error, so `check` fails, as bean-check does.
         if plugin_diagnostics(&out) != expected || out.code != Some(1) {
             mismatches.push(format!("{plugin}: expected {expected:#?}\n{}", out.text));
         }
-        // check_drained's balance the day after the close, failing:
-        // bean-check reports `expected 0 AAA != accumulated -1 AAA`.
-        if plugin == "pedantic"
-            && !out
-                .text
-                .contains("Balance failed for Assets:Cash:Sub: expected 0 AAA, got -1 AAA")
-        {
-            mismatches.push(format!("pedantic: no check_drained balance\n{}", out.text));
+        if plugin == "pedantic" || plugin.starts_with("implicit_prices") {
+            out.has("PLUGIN_WRITE")
+                .lacks("Balance failed for Assets:Cash:Sub");
         }
     }
 
@@ -1016,24 +1041,16 @@ fn native_plugins_without_a_python_twin_match_beancount() {
             .output()
             .expect("run rledger");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        // Drop the header, the rule under it and blank lines.
-        let mut rows: Vec<String> = stdout
-            .lines()
-            .skip(2)
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect();
-        rows.sort();
-        if rows != expected {
-            mismatches.push(format!(
-                "{plugin}: {query}: expected {expected:#?}\n{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
+        // Keep the upstream expected rows as a control for what each plugin
+        // tried to create. No accounting command may return those rows.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() || !stdout.is_empty() || !stderr.contains("read-only") {
+            mismatches.push(format!("{plugin}: expected refusal of {query} (upstream rows {expected:?})\n{stdout}{stderr}"));
         }
     }
     assert!(
         mismatches.is_empty(),
-        "{} mismatches with beancount across the 20 cases:\n{}",
+        "{} unexpected results across the 20 validation and read-only cases:\n{}",
         mismatches.len(),
         mismatches.join("\n")
     );
@@ -1116,7 +1133,10 @@ fn noduplicates_compares_every_directive_type() {
     let lines = [4, 9, 12, 14, 17, 20, 22, 25, 29, 34, 44, 48];
 
     let dir = write("plugin \"beancount.plugins.noduplicates\"");
-    let native = run(dir.path(), &["check", "ledger.beancount"]);
+    let native = run(
+        dir.path(),
+        &["check", "--format", "json", "ledger.beancount"],
+    );
     native.failed_cleanly().lacks(PYTHON_RAN);
     let native = plugin_diagnostics(&native);
     let mut reported: Vec<usize> = native
@@ -1162,7 +1182,10 @@ fn noduplicates_compares_every_directive_type() {
                  return entries, errors\n",
         )
         .unwrap();
-        let python = run(dir.path(), &["check", "ledger.beancount"]);
+        let python = run(
+            dir.path(),
+            &["check", "--format", "json", "ledger.beancount"],
+        );
         python.failed_cleanly().has(PYTHON_RAN).lacks("Traceback");
         // Python's message goes on with both entries' reprs; the locations
         // are what is compared.
@@ -1460,12 +1483,15 @@ fn wasm_plugin_time_budget() {
     let dir = ledger("plugin \"conformance.wasm\" \"burn\"");
     install_wasm_plugin(dir.path(), guests);
     // The default (30 s) stops it too, and says so.
-    run(dir.path(), &["check", "ledger.beancount"])
-        .failed_cleanly()
-        .has(&budget(30));
+    run(
+        dir.path(),
+        &["check", "--format", "json", "ledger.beancount"],
+    )
+    .failed_cleanly()
+    .has(&budget(30));
     both_budget_sources(dir.path(), 1, |flags| {
         let mut args = flags.to_vec();
-        args.extend(["check", "ledger.beancount"]);
+        args.extend(["check", "--format", "json", "ledger.beancount"]);
         run(dir.path(), &args)
     });
 }
@@ -1483,7 +1509,7 @@ fn python_plugin_time_budget() {
     .unwrap();
     both_budget_sources(dir.path(), 3, |flags| {
         let mut args = flags.to_vec();
-        args.extend(["check", "ledger.beancount"]);
+        args.extend(["check", "--format", "json", "ledger.beancount"]);
         run(dir.path(), &args)
     });
 }
@@ -1509,9 +1535,12 @@ fn wasm_plugin_memory_cap() {
     let Some(guests) = guests() else { return };
     let dir = ledger("plugin \"conformance.wasm\" \"alloc\"");
     install_wasm_plugin(dir.path(), guests);
-    run(dir.path(), &["check", "ledger.beancount"])
-        .failed_cleanly()
-        .has(OUT_OF_MEMORY);
+    run(
+        dir.path(),
+        &["check", "--format", "json", "ledger.beancount"],
+    )
+    .failed_cleanly()
+    .has(OUT_OF_MEMORY);
 }
 
 #[test]
@@ -1708,9 +1737,7 @@ fn tags_and_links_survive_a_plugin_round_trip() {
         install_wasm_plugin(dir.path(), guests);
         write("plugin \"conformance.wasm\" \"rebuild\"");
         let out = note_and_document_tags(dir.path());
-        out.has("conformance: WASM plugin ran over 7 directives")
-            .lacks("plugin execution failed");
-        assert_tags_kept(&out);
+        out.failed_cleanly().has("read-only");
     }
 
     if python_ready() {
@@ -1741,8 +1768,8 @@ fn tags_and_links_survive_a_plugin_round_trip() {
 /// A ledger setting every tolerance option, with a posting booking
 /// interpolates in each way beancount marks `__automatic__`: elided units,
 /// a bare-currency price, a bare-currency cost, an elided posting split
-/// across two currencies; one interpolated from a zero residual (pruned, as
-/// beancount prunes it) and a transaction written out in full. Titled for
+/// across two currencies, a zero residual and a fully written transaction.
+/// Rustledger keeps the inferred zero so later edits can recalculate it. Titled for
 /// the WASM guest to report what it receives.
 const INPUTS_LEDGER: &str = "\
 option \"title\" \"conformance inputs\"
@@ -1784,10 +1811,8 @@ PLUGINS
   Equity:Open  -1.00 USD
 ";
 
-/// The postings of [`INPUTS_LEDGER`] beancount marks `__automatic__`, as
-/// `narration/account`, in its order (bean-check running [`INPUTS_PY`]).
-const INTERPOLATED: &str =
-    "units/Assets:Bank, price/Assets:Eur, cost/Assets:Stock, split/Equity:Open, split/Equity:Open";
+/// Rustledger's inferred postings in journal order, including the zero residual.
+const INTERPOLATED: &str = "units/Assets:Bank, price/Assets:Eur, cost/Assets:Stock, split/Equity:Open, split/Equity:Open, zero/Equity:Open";
 
 /// Verify the retired options are absent and report interpolation marks.
 const INPUTS_PY: &str = "\
@@ -1833,6 +1858,10 @@ fn plugin_inputs_omit_tolerances_and_keep_interpolation_marks() {
         install_wasm_plugin(dir.path(), guests);
         write_inputs_ledger(dir.path(), "plugin \"conformance.wasm\"");
         for (cmd, out) in all_commands(dir.path()) {
+            if cmd != "check" {
+                out.failed_cleanly().has("read-only");
+                continue;
+            }
             out.has(&wasm_inputs_report(INTERPOLATED))
                 .lacks("plugin execution failed");
             assert_eq!(
@@ -1900,14 +1929,16 @@ fn interpolation_marks_are_gone_after_the_plugins_ran() {
     )
     .unwrap();
     print(dir.path())
-        .has("Expenses:Food:Caroline")
+        .failed_cleanly()
+        .has("read-only")
         .lacks("__automatic__");
 
     if let Some(guests) = guests() {
         install_wasm_plugin(dir.path(), guests);
         write_inputs_ledger(dir.path(), "plugin \"conformance.wasm\" \"rebuild\"");
         print(dir.path())
-            .has(&wasm_inputs_report(INTERPOLATED))
+            .failed_cleanly()
+            .has("read-only")
             .lacks("__automatic__");
     }
     if python_ready() {
@@ -2030,10 +2061,10 @@ fn python_plugin_metadata_round_trip() {
             "SELECT entry_meta('invoice'), entry_meta('seen_invoice'), entry_meta('score') + 1, meta('pm')",
         ],
     )
-    .has("INV-1")
-    .has("INV-1/p1")
-    .has("2.50")
-    .has("p1");
+    .failed_cleanly().has("read-only").lacks("INV-1/p1");
+    let path = dir.path().join("ledger.beancount");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("INV-1") && text.contains("p1") && !text.contains("seen_invoice"));
 }
 
 /// A plugin cannot use its output to exhaust host memory: stdout is
@@ -2170,7 +2201,14 @@ fn python_plugin_sleep_is_stopped_by_the_budget() {
     let start = std::time::Instant::now();
     run(
         dir.path(),
-        &["--plugin-max-time-secs", "2", "check", "ledger.beancount"],
+        &[
+            "--plugin-max-time-secs",
+            "2",
+            "check",
+            "--format",
+            "json",
+            "ledger.beancount",
+        ],
     )
     .failed_cleanly()
     .has(&budget(2))
@@ -2264,10 +2302,13 @@ fn python_plugin_crafted_output_is_rejected() {
         "b'{{\"insert\": {}}}\\n{{\"ran\": true, \"errors\": []}}\\n'",
         entry.replace("2024-01-01", "9999-99-99")
     );
-    run(python_plugin("forge", &forge(&bad_date)).path(), &["check", "ledger.beancount"])
-        .failed_cleanly()
-        .has("plugin returned an entry that is not valid (invalid date format: 9999-99-99); its changes were discarded")
-        .lacks("processing pipeline failed");
+    run(
+        python_plugin("forge", &forge(&bad_date)).path(),
+        &["check", "ledger.beancount"],
+    )
+    .failed_cleanly()
+    .has("read-only")
+    .lacks("processing pipeline failed");
 }
 
 /// Native `leafonly` counts an account as a parent when a child is only
@@ -2365,7 +2406,9 @@ fn python_plugins_back_to_back_after_a_timeout() {
     if !python_ready() {
         return;
     }
-    let dir = ledger("plugin \"nap.py\"\nplugin \"nap.py\"\nplugin \"error_plugin.py\"");
+    // Duplicate declarations run once. Use two distinct checks so the
+    // test still exercises two consecutive timeouts and a third check.
+    let dir = ledger("plugin \"nap.py\"\nplugin \"second_nap.py\"\nplugin \"error_plugin.py\"");
     install_python_fixtures(dir.path());
     std::fs::write(
         dir.path().join("nap.py"),
@@ -2375,6 +2418,7 @@ fn python_plugins_back_to_back_after_a_timeout() {
         ),
     )
     .unwrap();
+    std::fs::copy(dir.path().join("nap.py"), dir.path().join("second_nap.py")).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let start = std::time::Instant::now();
     let out = run_env(
@@ -2666,8 +2710,6 @@ fn invalid_plugin_entry_value_is_escaped() {
          os._exit(0)\n",
     );
     let out = run(dir.path(), &["check", "ledger.beancount"]);
-    out.failed_cleanly()
-        .has("plugin returned an entry that is not valid")
-        .has("\\u{1b}[2J");
+    out.failed_cleanly().has("read-only").lacks("[2J");
     no_raw_controls(&out);
 }

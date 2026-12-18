@@ -1429,7 +1429,17 @@ impl<'s> Conversion<'s> {
         // at the very end that its lexer rejects (P13, #3233). The oracle says
         // whether this file holds either, and its reference is used only if
         // it reports something.
-        let oracle_on = outermost && super::oracle::enabled();
+        // A timestamp is native Rustledger syntax. Running Beancount's
+        // recovery on such a journal would replace e.g. a duplicate field
+        // diagnostic with an error on the first valid timestamp.
+        let timed = all_starts.iter().any(|[_, at]| {
+            let bytes = source.as_bytes();
+            bytes.get(at + 10) == Some(&b'T')
+                && bytes.get(at + 4) == Some(&b'-')
+                && bytes.get(at + 7) == Some(&b'-')
+                && bytes.get(at + 13) == Some(&b':')
+        });
+        let oracle_on = outermost && !timed && super::oracle::enabled();
         let reference = if !oracle_on {
             None
         } else if !errors.is_empty() {
@@ -1460,8 +1470,8 @@ impl<'s> Conversion<'s> {
         // Make the errors agree with beancount's, computed from its grammar (the
         // error oracle): the passes above find rledger's own diagnostics, and the
         // reconciler decides which of them stand on each line, and adds the ones
-        // beancount reports that they miss. It always runs (only drift tooling
-        // turns it off, `oracle::without_reconciliation`).
+        // beancount reports that they miss. For ordinary journals drift tooling
+        // can turn it off (`oracle::without_reconciliation`).
         if oracle_on {
             errors = match &reference {
                 Some(r) => super::oracle::beancount::reconcile_errors_with(source, errors, r),
@@ -1475,6 +1485,53 @@ impl<'s> Conversion<'s> {
         let source_end = stripped.len() + bom_offset as usize;
         fixup_directive_spans(&all_starts, source_end, &converted, &mut directives);
 
+        // All parsing paths meet here. Keep the original timestamp spelling
+        // (including offset and fractional precision) for PRINT and import.
+        if timed {
+            for item in &mut directives {
+                let at = item.span.start();
+                if source.as_bytes().get(at + 10) != Some(&b'T') {
+                    continue;
+                }
+                let Some(token) = source
+                    .get(at..)
+                    .and_then(|s| s.split_ascii_whitespace().next())
+                else {
+                    continue;
+                };
+                if !token.as_bytes().first().is_some_and(u8::is_ascii_digit) || !token.contains(':')
+                {
+                    continue;
+                }
+                let meta = match &mut item.value {
+                    Directive::Transaction(tx) => Some(&mut tx.meta),
+                    Directive::Price(p) => Some(&mut p.meta),
+                    _ => None,
+                };
+                if let Some(meta) = meta
+                    && !meta.contains_key("executed_at")
+                {
+                    meta.insert("executed_at", MetaValue::String(token.to_owned()));
+                } else {
+                    errors.push(crate::ParseError::new(
+                        crate::ParseErrorKind::InvalidDateValue(
+                            "use a single timestamp on a transaction or price".into(),
+                        ),
+                        item.span,
+                    ));
+                }
+            }
+        }
+        for item in &mut directives {
+            if let Directive::Transaction(tx) = &mut item.value
+                && let Err(msg) = tx.decode_timeline()
+            {
+                errors.push(crate::ParseError::new(
+                    crate::ParseErrorKind::InvalidDateValue(msg.into()),
+                    item.span,
+                ));
+            }
+        }
         // NOT computed here: `compute_alignment` walks the tree through the red
         // ast accessors, and rowan allocates a `Box<NodeData>` per red node with
         // no recycling. Doing it eagerly charged every parse for a formatter pass
@@ -1507,7 +1564,7 @@ impl<'s> Conversion<'s> {
 /// `open` directive whose explicit booking string isn't on this
 /// list is rejected (directive dropped, `InvalidBookingMethod`
 /// error emitted) by both the legacy parser and `convert_open`.
-const VALID_BOOKING_METHODS: &[&str] = &[
+pub const VALID_BOOKING_METHODS: &[&str] = &[
     "FIFO",
     "STRICT",
     "STRICT_WITH_SIZE",
@@ -3706,6 +3763,7 @@ pub(super) fn cost_spec_from_tokens(
     };
     (
         CostSpec {
+            origin: None,
             number,
             currency,
             date,
@@ -6780,6 +6838,12 @@ fn plain_date_fields(text: &str) -> Option<(u16, u16, u16)> {
 
 /// [`parse_date_token`] for every text [`plain_date_fields`] does not read.
 fn parse_date_token_general(text: &str) -> Option<NaiveDate> {
+    if text.as_bytes().get(10) == Some(&b'T') {
+        return text
+            .parse::<rustledger_core::Moment>()
+            .ok()
+            .map(rustledger_core::Moment::utc_date);
+    }
     // Canonical "YYYY-MM-DD" whose fields `str::parse` reads but are not
     // digits only (a sign).
     if text.len() == 10

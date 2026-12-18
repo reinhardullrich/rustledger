@@ -6,18 +6,73 @@ the WASI-p1 → p2 migration ([#1384](https://github.com/rustledger/rustledger/i
 
 `wit/world.wit` is the single source of truth for the wire shape; `src/lib.rs`
 and `src/convert.rs` implement the `rustledger` world's exports. The contract
-is `rustledger:ledger@7.x`; the `package` line of `world.wit` gives the exact
-version, and its doc comments say what changed in each version. In 6.0.0 all
+is `rustledger:ledger@9.x`; the `package` line of `world.wit` gives the exact
+version. The component reports `9.0` at runtime. All
 numeric query cells use `number(string)`, including counts and whole values.
 Budget rows and totals expose usage as an optional exact string. Regenerate
 host bindings and accept decimals and fractions such as `(1 / 3)` for numeric
 strings. The two annualized return estimates still use floating point.
 
-5.0.0 added
-the ledger's experimental `use_total_cost_lot_matching` option: it is reported
-in `ledger-options`, and every free `builder` / `format` function that takes
-directives back gains a `use-total-cost-lot-matching` parameter (pass the value
-`info()` reported), so a sale booked at its stated total converts back.
+## Migrating to 9.0
+
+Regenerate bindings. Pass the ordered checks field of ledger-options back
+when creating a session from entries. Each pair holds a module name and an
+optional configuration. Raw built-ins still use raw-plugins. Use an empty list
+when no checks were declared. Replay uses the same host permissions as loading
+text. A date field accepts only a calendar date. Supply the execution instant
+separately in executed_at.
+
+A file session includes host-requested checks in its ordered configuration.
+Pass that configuration back once when rebuilding the journal. Both PRINT
+and session formatting preserve it. Each precision list accepts one entry
+per currency with at most 1,000,000 decimal places. Declared overrides and
+resolved display settings can differ.
+
+Supply every required file to the loader. Missing files, empty include globs,
+include cycles and denied paths prevent financial queries and journal export.
+A repeated include of an already loaded file reports the duplicate and
+counts its entries once. A pasted string cannot resolve other files.
+Negative costs and explicit zero quantities at a stated cost block booking.
+Use the diagnostic location to correct the input before replay.
+
+## Migrating to 8.0
+
+Regenerate bindings from `wit/world.wit`. Metadata now distinguishes text, accounts,
+currencies, tags, links and dates. The order of metadata keys is deterministic
+when rebuilding entries. Preserve the posting flag and the cost merge marker
+when converting an entry. Both date filters, both clamps and session duplicate
+checks now return a result. Handle the error before using any output.
+
+Use a Rust session for financial reports. A blocked load returns diagnostics
+and an empty entry list. Check the errors before using the result. A session
+created from an entry list validates the complete journal and books it again
+in canonical order. Use `from-entries-with-options` to preserve the account
+roots, booking method and processing rules. Filter a report on the session
+that owns the full history. A partial input may lack a required purchase or
+the other leg of a transfer.
+
+Read `session.info().errors` even when a query succeeds. An incorrect
+balance, an unopened account or a currency restriction can still need
+attention. A failed balance assertion (`E2001`) blocks returns, budgets
+and period summaries (`clamp`). Duplicate openings or closings block both
+queries and reports. The typed API rejects negative posting prices.
+Preserve generated `lot_check` metadata when correcting a purchase.
+The loader checks the derived lots before rebooking. Checks with the same
+native implementation and configuration run once, even under aliases.
+An explicit `python:` prefix selects a separate runtime.
+
+`session.format` writes the same journal options as `PRINT`.
+If the input contains generated balance adjustments, Rust verifies each
+one, keeps the original pad instructions and regenerates the adjustments
+when needed. An edited or repeated generated adjustment fails validation.
+
+Import proposals can contain blank postings. Compare them against a valid
+session, then let Rust book the approved journal before using it for reports.
+
+The `use_total_cost_lot_matching` option preserves a matching sale's stated
+total alongside the unit cost. Pass the setting from `info()` to `builder`
+and `format`. Both settings require the exact unit cost times the absolute
+quantity to equal the total. Record any rounding difference separately.
 
 ## Status
 
@@ -82,7 +137,7 @@ opening-balance/summary boundary transactions get synthetic source locations.
 
 `query-entries` runs a typed BQL query directly against an already-loaded
 directive set — the counterpart to `filter`/`clamp`. The embedder passes the
-directives it holds (e.g. a filtered view) instead of source text, so there is
+complete journal for rebooking instead of source text, so there is
 no re-parse and no re-render to beancount text. It runs with DEFAULT ledger
 options (#1766); prefer `session.from-entries-with-options` + `session.query`,
 which carries the ledger's own account roots.

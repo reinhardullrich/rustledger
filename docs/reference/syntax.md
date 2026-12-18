@@ -452,15 +452,13 @@ See [Plugins Reference](plugins.md) for available plugins.
 option "title" "Personal Finances 2024"
 option "operating_currency" "USD"
 
-plugin "beancount.plugins.auto_accounts"
-
 ; === Accounts ===
 2020-01-01 open Assets:Bank:Checking      USD
 2020-01-01 open Assets:Bank:Savings       USD
 2020-01-01 open Assets:Brokerage          USD,AAPL,VTI
 2020-01-01 open Liabilities:CreditCard    USD
-2020-01-01 open Expenses:Food
-2020-01-01 open Expenses:Transport
+2020-01-01 open Expenses:Food:Groceries
+2020-01-01 open Expenses:Transport:Gas
 2020-01-01 open Income:Salary             USD
 2020-01-01 open Equity:Opening-Balances
 

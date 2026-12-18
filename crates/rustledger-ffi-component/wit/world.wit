@@ -15,7 +15,7 @@
 // `importer` (identify / infer / extract). The host provides `host` (decrypt).
 // All exports are implemented in `crates/rustledger-ffi-component`.
 
-package rustledger:ledger@7.0.0;
+package rustledger:ledger@9.0.0;
 
 /// Shared data types, translated 1:1 from `types/output.rs`.
 interface types {
@@ -47,29 +47,29 @@ interface types {
   /// Every field optional to match the lean `PostingCost` JSON (bare `{USD}`
   /// lot matches carry no `number`).
   record cost {
+    /// Preserve the explicit lot merge on a booked posting.
+    merge: bool,
     number: option<cost-number>,
     currency: option<string>,
     date: option<string>,
     label: option<string>,
   }
 
-  /// A metadata value. The JSON DTO types this as arbitrary `serde_json::Value`,
-  /// but it is produced solely from `MetaValue`, a closed, non-recursive set:
-  /// string/account/currency/tag/link/date all render as text; number is a
-  /// string with an exact decimal or fraction. Other cases are bool, amount and absent.
+  /// Metadata keeps its journal type through load, editing and export.
   variant meta-value {
     text(string),
+    account(string),
+    currency(string),
+    tag(string),
+    link(string),
+    date(string),
     number(string),
     boolean(bool),
     amount(amount),
     null,
   }
 
-  /// A `custom` directive argument. `meta-value` collapses
-  /// string/account/currency/tag/link/date to `text`, so the original
-  /// `value-type` tag (`"account"`, `"currency"`, `"tag"`, `"link"`, `"date"`,
-  /// `"string"`, `"number"`, `"bool"`, `"amount"`, `"null"`) is carried
-  /// alongside the value to preserve the distinction the JSON-RPC surface emits.
+  /// A custom directive argument with its display type.
   record typed-value {
     value-type: string,
     value: meta-value,
@@ -252,6 +252,8 @@ interface types {
     declared-precision: list<tuple<string, u32>>,
     /// Present only in raw mode. Lists the enabled built-in plugins in order.
     raw-plugins: option<list<string>>,
+    /// Configured checks in execution order, excluding raw built-ins above.
+    checks: list<tuple<string, option<string>>>,
     render-commas: bool,
     account-rounding: option<string>,
     // 3.12.0: the account-name options below are LEAF names, as beancount's
@@ -271,18 +273,9 @@ interface types {
     account-current-conversions: option<string>,
     account-unrealized-gains: option<string>,
     conversion-currency: option<string>,
-    // 5.0.0: the ledger's experimental `use_total_cost_lot_matching` option
-    // (beancount#1055), `false` when the ledger does not set it. On a load
-    // (`load`, `load-file`, a session from source or a file) it is the
-    // ledger's own `option`, read from its top-level file, and booking has
-    // already honored it; the record only reports it. Where the component
-    // takes back directives that a ledger with the option booked (a
-    // `per-unit-from-total` cost whose total is the one the author stated,
-    // consistent with the lot's per-unit cost only at that total's
-    // precision), this field, or the `use-total-cost-lot-matching`
-    // parameter of the free `builder` / `format` functions, is the only
-    // source: entries carry no `option` lines. Pass the value `info()`
-    // reported. With it off such a cost is refused, as before 5.0.0.
+    /// The ledger's `use_total_cost_lot_matching` option, off by default.
+    /// When enabled, a matching sale retains its stated total alongside
+    /// the per-unit cost. Both settings require an exact match.
     use-total-cost-lot-matching: bool,
   }
 
@@ -452,6 +445,8 @@ interface types {
 interface ledger {
   use types.{directive, error, ledger-options, plugin, source-include, column-info, query-value};
 
+  /// When financial results are blocked, entries is empty. Inspect errors
+  /// before using this result, including after a file or batch load.
   record load-result {
     entries: list<directive>,
     errors: list<error>,
@@ -561,7 +556,7 @@ interface ledger {
     queries: list<query-result>,
   }
 
-  /// The api-version string this component implements (e.g. "6.0"). The WIT
+  /// The api-version string this component implements (e.g. "9.0"). The WIT
   /// contract is itself the versioned wire shape; this exists for runtime
   /// negotiation, replacing the `api_version` field formerly stamped onto every
   /// JSON-RPC response.
@@ -624,13 +619,9 @@ interface ledger {
   /// option, not as its plain E7002. `query-file`, `batch`, `batch-file` and
   /// `session.query` list them the same way.
   ///
-  /// It refuses, with an empty result carrying the load errors, when the
-  /// source failed to parse or a transaction failed to book, the rule
-  /// `query-file` follows (3.18.0, #2882). Every other load error, a
-  /// plugin's error or warning among them, is reported in `errors` ahead of
-  /// the rows, as `bean-query` answers over it. Before 3.18.0 any load error
-  /// refused, a plugin's warning included. An `include` in source text is
-  /// listed but not resolved, and reports no error.
+  /// Queries refuse unreadable or malformed inputs, booking failures, rejected
+  /// booking methods, plugin writes and exact arithmetic violations. Source
+  /// text lists include paths without resolving them.
   query: func(source: string, query: string) -> query-result;
   /// Like `query`, but the ledger is loaded from a file path, with its
   /// includes, so the source columns name the real files (3.16.0, #2825;
@@ -638,19 +629,7 @@ interface ledger {
   /// its includes unread). Includes are confined to the entry file's
   /// directory tree, as `load-file` confines them by default, with no
   /// opt-out here (use `session.from-file` for one): an include outside it
-  /// is a load error. It refuses, with an empty result carrying the errors,
-  /// when a file failed to parse, a file that exists could not be read or
-  /// decrypted (an include naming a directory, a locked key), or a
-  /// transaction failed to book: the rule the file-based query surfaces
-  /// share, `rledger query` included (3.17.0, #2861). Every other error is
-  /// reported in `errors` beside the rows: an include of a file that does not
-  /// exist, an include cycle, a duplicate include and an include glob
-  /// matching nothing, over which `bean-query` answers too; an include
-  /// outside the tree, which is left unread (`bean-query` does not confine,
-  /// and reads it); and a plugin's error or warning. Before 3.17.0 every load
-  /// error but a duplicate include, an include cycle and an empty glob
-  /// refused, as did a plugin error or warning. A file that cannot be read
-  /// reports `Failed to load file: ...` (was `Failed to read file ...`).
+  /// is a load error. The source query rules also apply to files.
   query-file: func(path: string, query: string) -> query-result;
 
   /// Load source once, then run several queries against it, by `query`'s
@@ -659,10 +638,7 @@ interface ledger {
   /// 3.18.0 that one error read `parse errors exist`, whatever the cause,
   /// and any load error refused). When it answers, each query's `errors`
   /// repeats the load's parse, booking and plugin errors ahead of its own,
-  /// as `query` reports them. The semantic validation errors `load.errors`
-  /// also lists (a failed balance assertion, an unopened account) are in
-  /// `load.errors` only: a query neither checks for them nor refuses over
-  /// them.
+  /// as query reports them. The full load also lists nonblocking findings.
   batch: func(source: string, queries: list<string>) -> batch-result;
   /// Like `batch`, but the ledger is loaded from a file path, as `query-file`
   /// loads it, confinement and load-error rule included (3.16.0, #2825).
@@ -691,48 +667,23 @@ interface ledger {
     constructor(source: string);
     /// Parse + book from a file path. Include-graph confinement and
     /// `allow-unrestricted-includes` / `plugins` semantics match `load-file`;
-    /// load failures are surfaced via `info().errors`, not a trap. Whether
-    /// the session's queries answer is decided by its load alone, by the
-    /// rule `query-file` follows (3.17.0, #2861): an error a `plugins` entry
-    /// raises (an unknown name among them) is reported in `errors` and does
-    /// not stop a query, as a file's own plugin's error does not.
+    /// Load errors are available through info(). A plugin write blocks reports.
     from-file: static func(path: string, allow-unrestricted-includes: bool, plugins: list<string>) -> session;
-    /// Hold an already-loaded directive set (added in 3.4.0 for the
-    /// rustfava filtered-query path — rustfava#173). The embedder pays the
-    /// directive marshaling ONCE per entry set (e.g. per filter change)
-    /// and subsequent `query`/`filter`/`clamp` calls run against the held
-    /// core directives with no per-call shuttling. Directives that fail
-    /// conversion (e.g. un-lexable accounts) are dropped, mirroring
-    /// `builder.query-entries`; the drop count is observable as
-    /// `info().entries` length vs what was sent.
-    ///
-    /// The held ledger runs with DEFAULT ledger options (the entries
-    /// carry none) — renamed account roots will not classify, so
-    /// embedders that hold the original load's options should use
-    /// `from-entries-with-options` instead (#1766). With the default
-    /// options `use-total-cost-lot-matching` is off, so an entry whose
-    /// `per-unit-from-total` cost is a stated total (5.0.0) is dropped.
+    /// Submit a complete journal for validation with default options.
+    /// Rust checks timestamps, event identities, transfer routes, funding,
+    /// lots and exact balance before it creates a financial snapshot.
+    /// Use the original session for filtered queries. A fragment may lack
+    /// the original purchases or one leg of a transfer.
     from-entries: static func(entries: list<directive>) -> session;
-    /// `from-entries` carrying the ledger's options (added in 3.7.0,
-    /// #1766). What the held options do TODAY: `query` classifies
-    /// accounts with the ledger's own `name-*` roots (BQL
-    /// `POSSIGN`/`ACCOUNT_SORTKEY` on renamed-root ledgers), and
-    /// `info()` echoes the full record, and `format` (3.8.0) renders
-    /// with the held `display-precision`. Booked-time options
-    /// (booking-method, tolerances) cannot re-apply to already-booked
-    /// entries, and `clamp` does not consume options yet (its
-    /// hardcoded summary accounts are #1806). Pass the options from the original
-    /// load's `info()`; empty `name-*` fields fall back to the
-    /// defaults (an empty root can never classify), and classification
-    /// matches roots exactly. `use-total-cost-lot-matching` (5.0.0) decides
-    /// whether an entry carrying a sale's stated total converts, here and
-    /// in this session's `dedup`. New entry-consuming capability should go
-    /// resource-first so it can consume these held options as it
-    /// grows support.
+    /// Validate and book once with the supplied account roots, booking
+    /// method and processing options. The session owns the result and
+    /// subsequent reports reuse it. Check info().errors before use.
     from-entries-with-options: static func(entries: list<directive>, options: ledger-options) -> session;
 
     /// Everything the host needs at load time: entries, errors, options,
-    /// plugins, and the resolved include graph.
+    /// plugins, and the resolved include graph. Includes validation errors
+    /// even when the session can still run queries. A supplied balance view
+    /// is checked and reduced to one set of pad instructions.
     info: func() -> load-result;
     /// The account-type root for `account`, honoring THIS ledger's
     /// `name_assets` … `name_expenses` renames.
@@ -748,16 +699,8 @@ interface ledger {
     account-type: func(account: string) -> string;
     /// Run a BQL query against the held ledger.
     ///
-    /// A session from a file refuses, with no rows and the held errors, only
-    /// when its load reported a parse error, a file that could not be read or
-    /// decrypted, or a booking failure, the rule `query-file` follows (3.17.0,
-    /// #2861); every other error, a session plugin's included, is reported in
-    /// `errors` beside the rows. Before
-    /// 3.17.0 it refused on every load error but a duplicate include, an
-    /// include cycle and an empty glob (3.16.0), and on a plugin error or
-    /// warning. A session from source text follows the same rule, a
-    /// parse error or a booking failure (3.18.0, #2882); before 3.18.0 it
-    /// refused when its load left any error.
+    /// The same load errors block queries, reports, filters and export.
+    /// Inspect info().errors for the full diagnostics.
     ///
     /// A table a `CREATE TABLE` makes stays for this session's later
     /// queries, and `INSERT INTO` adds to it (3.15.0, #2579); before, each
@@ -765,10 +708,10 @@ interface ledger {
     /// `query` / `batch` functions keep none.
     query: func(query: string) -> query-result;
     /// Keep only directives within `[begin, end)`.
-    filter: func(begin-date: string, end-date: string) -> list<directive>;
+    filter: func(begin-date: string, end-date: string) -> result<list<directive>, string>;
     /// Clamp to `[begin, end)`, synthesizing opening-balance and summary
-    /// directives at the boundaries.
-    clamp: func(begin-date: string, end-date: string) -> list<directive>;
+    /// directives at the boundaries. A failed balance assertion blocks this call.
+    clamp: func(begin-date: string, end-date: string) -> result<list<directive>, string>;
     /// Flag which candidate entries duplicate one already HELD in this
     /// session — one bool per candidate, in order (added in 3.6.0 for the
     /// import review flow). Uses the same matcher as
@@ -779,16 +722,8 @@ interface ledger {
     /// review UI and the CLI agree on what counts as a duplicate. Held
     /// transactions are a multiset: each one flags at most one candidate, so
     /// two identical candidates against one held entry flag only the first.
-    /// Changed in 3.13.0 (#2421): before it, held transactions were a set,
-    /// only the first posting's number was compared (no account or
-    /// commodity), and id links were ignored. Living on the session avoids
-    /// re-marshaling the full ledger per import, and the session's
-    /// documented conversion-drop policy (see `from-entries`) covers the
-    /// comparison set. Candidates that fail conversion, and
-    /// non-transaction candidates, are never flagged. A candidate converts
-    /// by the held options' `use-total-cost-lot-matching` (5.0.0): the
-    /// ledger's own option for a session from source or a file.
-    dedup: func(candidates: list<directive>) -> list<bool>;
+    /// Invalid candidates fail the whole call with the entry number.
+    dedup: func(candidates: list<directive>) -> result<list<bool>, string>;
     /// Render the HELD directives to canonical beancount text honoring
     /// the ledger's display precision (added in 3.8.0, #1766) — the
     /// options-aware rendering that `format.format-loaded` documents as
@@ -802,7 +737,8 @@ interface ledger {
     /// at their own scale, byte-faithful. Ledger text never carries
     /// thousands separators, so `render-commas` does not apply here (it
     /// remains a report/query rendering concern). Fallible: a held entry
-    /// that cannot be re-rendered fails the call.
+    /// that cannot be re-rendered fails the call. Includes the journal
+    /// header used by PRINT so reloading preserves the booking method.
     format: func() -> result<string, string>;
     /// Investment returns over the held ledger (WIT 3.9.0, #1847) — the
     /// `rledger report returns` engine over the boundary, so a host UI can
@@ -816,19 +752,8 @@ interface ledger {
     /// `end-date` (`YYYY-MM-DD`) is both the horizon (later flows are excluded)
     /// and the terminal-valuation date; unlike the CLI it is required, since a
     /// component has no reliable clock. Prices come from the held entries'
-    /// `price` directives and implicit transaction prices. A parse-recovered load
-    /// error does not block it — it computes over the held directives like the
-    /// CLI's `report returns` (errors surface via `info().errors`). It values NET
-    /// UNITS at market, so a cost-basis / lot error (an over-sell, an empty-cost
-    /// `{}` sale with no matching lot — the common state of imported brokerage
-    /// data) does NOT block the report: units net (possibly negative) and value at
-    /// market, like beancount + beangrow; `rledger check` remains the validator.
-    /// Fallible: returns `err(message)` on an empty/unparseable `end-date`, no
-    /// resolvable reporting currency, a boundary or terminal flow that cannot be
-    /// priced, or an elided/uninterpolated posting that leaves a scope-relevant
-    /// quantity unknown — an in-scope holding, or an external boundary leg whose
-    /// cash flow is unknown (the one shape net-units cannot value; a cost-basis/lot
-    /// error is not fatal).
+    /// price directives and implicit transaction prices. Query failures, failed
+    /// balance assertions, missing prices and invalid dates block returns.
     returns: func(investments: list<string>, income: list<string>, currency: string, end-date: string) -> result<returns-result, string>;
     /// Budgeted vs actual over the held ledger (WIT 3.10.0) — the `rledger
     /// report budget` engine over the boundary, so a host UI can render a
@@ -848,10 +773,7 @@ interface ledger {
     /// prefix restricting which rows are reported (pass "" for all), matching
     /// the CLI's `--account` and the prefix rule every other report uses.
     ///
-    /// Only budgeted accounts appear: spending with no budget is not a row,
-    /// since `query` already answers that. A parse-recovered load error does
-    /// not block it — it computes over the held directives like the CLI, and
-    /// unreadable budget directives surface in `errors` rather than failing.
+    /// Only budgeted accounts appear. Failed balance assertions block all reports.
     /// Fallible: returns `err(message)` on an empty or malformed date, or a
     /// window whose end is not after its start.
     budget: func(from-date: string, to-date: string, children: bool, account-filter: string) -> result<budget-result, string>;
@@ -872,27 +794,23 @@ interface builder {
 
   /// Construct one directive. `err` carries the validation message.
   ///
-  /// `use-total-cost-lot-matching` (5.0.0) is the ledger's option of that
-  /// name (`ledger-options.use-total-cost-lot-matching`): set it for an entry
-  /// a ledger with the option booked, so a sale's `per-unit-from-total` cost
-  /// whose total is the one the author stated is accepted. Off, such a cost
-  /// fails the call, as before 5.0.0. The same parameter on the other free
-  /// `builder` and `format` functions means the same.
+  /// Pass `ledger-options.use-total-cost-lot-matching` to the free
+  /// `builder` and `format` functions. With either value, a booked
+  /// `per-unit-from-total` cost must satisfy `per-unit * |units| = total`.
   create: func(entry: input-directive, use-total-cost-lot-matching: bool) -> result<directive, string>;
   /// Construct many; the first failure fails the whole call.
   create-batch: func(entries: list<input-directive>, use-total-cost-lot-matching: bool) -> result<list<directive>, string>;
 
   /// Keep only directives within [begin, end).
-  filter: func(entries: list<directive>, begin-date: string, end-date: string) -> list<directive>;
+  filter: func(entries: list<directive>, begin-date: string, end-date: string) -> result<list<directive>, string>;
   /// Clamp directives to [begin, end), synthesizing opening-balance and
   /// summary directives at the boundaries.
-  /// An entry that fails conversion is dropped (see `session.from-entries`);
-  /// `use-total-cost-lot-matching` as on `create` (5.0.0).
-  clamp: func(entries: list<directive>, begin-date: string, end-date: string, use-total-cost-lot-matching: bool) -> list<directive>;
+  /// An invalid entry, invalid date or failed balance assertion blocks the operation.
+  clamp: func(entries: list<directive>, begin-date: string, end-date: string, use-total-cost-lot-matching: bool) -> result<list<directive>, string>;
 
   /// Run a BQL query directly against an already-loaded directive set
   /// (#1423). The typed counterpart to `filter`/`clamp`: the embedder
-  /// passes the directives it holds (e.g. a filtered view) instead of source
+  /// passes the complete journal for validation and booking instead of source
   /// text, so there is no re-parse and no re-render to beancount.
   ///
   /// Runs with DEFAULT ledger options (#1766). Prefer
@@ -901,8 +819,7 @@ interface builder {
   /// `filter`/`clamp` siblings duplicate session methods and are
   /// retained for compatibility.
   ///
-  /// `use-total-cost-lot-matching` as on `create` (5.0.0): off, an entry
-  /// carrying a stated-total cost fails conversion and is dropped.
+  /// An invalid entry fails the whole query with its one-based index.
   query-entries: func(entries: list<directive>, query: string, use-total-cost-lot-matching: bool) -> query-result;
 }
 

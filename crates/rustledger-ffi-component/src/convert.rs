@@ -5,13 +5,7 @@
 //! shape here (no JSON DTO middle layer). Mirrors the field mapping the former
 //! JSON DTO conversion performed, emitting WIT types instead.
 //!
-//! Doing the conversion against core gives metadata full fidelity: a numeric
-//! metadata value surfaces as the typed `meta-value::number` (the DTO path
-//! stringified it to JSON, collapsing it to `meta-value::text`). The string-like
-//! `MetaValue` variants (string/account/currency/tag/link/date) still lower
-//! to `text`, matching the JSON surface; `bool`/`amount`/`none` keep their typed
-//! cases. (Custom-directive arguments additionally carry their `value-type` tag
-//! via the WIT `typed-value` record.)
+//! Metadata retains its journal type, including accounts, currencies and dates.
 
 use rustledger_core::{Directive, MetaValue, Metadata, NaiveDate};
 use rustledger_ffi_wasi as ffi;
@@ -49,6 +43,7 @@ fn cost_number_from_core(n: rustledger_core::CostNumber) -> wit::CostNumber {
 /// lot match carries no `number`), matching the lean `PostingCost` shape.
 fn cost_from_core(c: &rustledger_core::CostSpec) -> wit::Cost {
     wit::Cost {
+        merge: c.merge,
         number: c.number.clone().map(cost_number_from_core),
         currency: c.currency.as_ref().map(std::string::ToString::to_string),
         date: c.date.map(|d| d.to_string()),
@@ -56,21 +51,14 @@ fn cost_from_core(c: &rustledger_core::CostSpec) -> wit::Cost {
     }
 }
 
-/// Core `MetaValue` → WIT `meta-value`, fully typed.
-///
-/// `Number` becomes the typed `meta-value::number` (the fidelity fix vs the old
-/// JSON DTO path, which stringified it to `text`); `bool`/`amount`/`none` keep
-/// their typed cases. The string-like variants (`String`/`Account`/`Currency`/
-/// `Tag`/`Link`/`Date`/`Int`) lower to `text`, matching the JSON surface
-/// (`Int` is stringified, like the DTO did).
 fn meta_value_from_core(v: &MetaValue) -> wit::MetaValue {
     match v {
         MetaValue::String(s) => wit::MetaValue::Text(s.clone()),
-        MetaValue::Account(a) => wit::MetaValue::Text(a.to_string()),
-        MetaValue::Currency(c) => wit::MetaValue::Text(c.to_string()),
-        MetaValue::Tag(t) => wit::MetaValue::Text(t.to_string()),
-        MetaValue::Link(l) => wit::MetaValue::Text(l.to_string()),
-        MetaValue::Date(d) => wit::MetaValue::Text(d.to_string()),
+        MetaValue::Account(a) => wit::MetaValue::Account(a.to_string()),
+        MetaValue::Currency(c) => wit::MetaValue::Currency(c.to_string()),
+        MetaValue::Tag(t) => wit::MetaValue::Tag(t.to_string()),
+        MetaValue::Link(l) => wit::MetaValue::Link(l.to_string()),
+        MetaValue::Date(d) => wit::MetaValue::Date(d.to_string()),
         MetaValue::Number(n) => wit::MetaValue::Number(n.to_string()),
         MetaValue::Bool(b) => wit::MetaValue::Boolean(*b),
         MetaValue::Amount(a) => wit::MetaValue::Amount(amount_from_core(a)),
@@ -116,7 +104,7 @@ fn posting_from_core(p: &rustledger_core::Posting) -> wit::Posting {
             .and_then(|pr| pr.amount())
             .map(amount_from_core),
         flag: p.flag.map(|c| c.to_string()),
-        meta: meta_entries_from_core(&p.meta),
+        meta: meta_entries_from_core(&p.wire_metadata()),
     }
 }
 
@@ -299,6 +287,7 @@ fn options(o: ffi::LedgerOptions) -> wit::LedgerOptions {
         display_precision: pairs(o.display_precision),
         declared_precision: pairs(o.declared_precision),
         raw_plugins: o.raw_plugins,
+        checks: o.checks,
         render_commas: o.render_commas,
         account_rounding: o.account_rounding,
         account_previous_balances: o.account_previous_balances,
@@ -530,8 +519,16 @@ fn load_result(
     // consumed below.
     let (validation_errs, balance_actuals) = semantic_validation_errors(&loaded, Some(filename));
 
+    let blocked = loaded.blocks_queries()
+        || validation_errs.iter().any(|e| {
+            e.code
+                .as_deref()
+                .is_some_and(rustledger_loader::LedgerError::validation_blocks_queries)
+        });
     // Synthesized pad transactions have no source line (tagged 0).
-    let (directives, directive_lines) = if expand_pads {
+    let (directives, directive_lines) = if blocked {
+        (vec![], vec![])
+    } else if expand_pads {
         ffi::helpers::expand_pads(
             loaded.directives,
             loaded.directive_lines,
@@ -588,6 +585,7 @@ fn load_result(
 fn realized_cost(c: &rustledger_core::Cost) -> wit::Cost {
     // A booked position carries a concrete per-unit cost (mirrors #1399).
     wit::Cost {
+        merge: false,
         number: Some(wit::CostNumber::PerUnit(c.number.to_string())),
         currency: Some(c.currency.to_string()),
         date: c.date.map(|d| d.to_string()),
@@ -801,7 +799,7 @@ fn validate_result(
 
 /// `query.execute` — run a BQL query against `source`.
 pub fn query(source: &str, query_str: &str) -> out::QueryResult {
-    query_loaded(&ffi::helpers::load_source(source), query_str)
+    query_loaded(&ffi::helpers::load_query_source(source), query_str)
 }
 
 /// The ledger's effective booking method from the loaded options, the
@@ -870,6 +868,31 @@ macro_rules! summary_options {
             conversion_currency: $o.conversion_currency.as_deref(),
         }
     };
+}
+
+// Both wire representations carry the same journal fields. Keep the
+// default-elision policy in the loader alongside the native exporter.
+macro_rules! journal_settings {
+    ($o:expr) => {{
+        let mut opts = rustledger_loader::Options::default();
+        opts.title.clone_from(&$o.title);
+        opts.documents.clone_from(&$o.documents);
+        opts.account_previous_balances
+            .clone_from(&$o.account_previous_balances);
+        opts.account_previous_earnings
+            .clone_from(&$o.account_previous_earnings);
+        opts.account_previous_conversions
+            .clone_from(&$o.account_previous_conversions);
+        opts.account_current_earnings
+            .clone_from(&$o.account_current_earnings);
+        opts.account_current_conversions
+            .clone_from(&$o.account_current_conversions);
+        opts.account_unrealized_gains
+            .clone_from(&$o.account_unrealized_gains);
+        opts.account_rounding.clone_from(&$o.account_rounding);
+        opts.conversion_currency.clone_from(&$o.conversion_currency);
+        opts.journal_settings()
+    }};
 }
 
 /// Refuse when a load error blocks queries, then run one query over the
@@ -942,6 +965,7 @@ fn loaded_query_context<'a>(
         booking_method: booking_method_from(&loaded.options.booking_method),
         summary_accounts: summary_accounts_from(&summary_options!(loaded.options)),
         journal: rustledger_query::executor::JournalOptions {
+            use_total_cost_lot_matching: loaded.options.use_total_cost_lot_matching,
             display_precision: loaded
                 .options
                 .declared_precision
@@ -951,6 +975,8 @@ fn loaded_query_context<'a>(
             operating_currency: loaded.options.operating_currency.clone(),
             render_commas: loaded.options.render_commas,
             raw_plugins: loaded.options.raw_plugins.clone(),
+            checks: loaded.options.checks.clone(),
+            settings: journal_settings!(loaded.options),
         },
         balance_discrepancies: rustledger_query::executor::BalanceDiscrepancies::recomputed_from(
             &loaded.source_map,
@@ -1091,19 +1117,12 @@ fn run_query_with_tables(
 /// the batch's `load` lists that option's plain E7002 among its option
 /// diagnostics (#2929), and the refusal, which says why no query answers,
 /// follows this error in each query's own errors.
-const BATCH_REFUSED: &str = "Cannot execute query: a parse or booking error leaves the ledger incomplete, or a rejected booking_method books a method other than the one the ledger asks for; see the load errors and the errors that follow";
+const BATCH_REFUSED: &str =
+    "Cannot execute query: the ledger failed financial checks. See the load diagnostics.";
 
-/// `query.batch`: load `source` once, then run several queries against it,
-/// by [`query`]'s rule (#2882): when a load error blocks queries (a parse
-/// error, a booking failure), every query refuses with the one error naming
-/// that; otherwise pads are expanded once for all queries, and each result
-/// reports the load's errors ahead of its own, as [`query`] does (the
-/// semantic validation errors the batch's `load` lists are not among them).
-///
-/// Before #2882 any load error refused, a plugin's warning included, with
-/// `Cannot execute query: parse errors exist` whatever the cause.
+/// Book once and apply the same refusal rule to every query in the batch.
 pub fn batch(source: &str, queries: &[String]) -> out::BatchResult {
-    let loaded = ffi::helpers::load_source(source);
+    let loaded = ffi::helpers::load_query_source(source);
     let query_results: Vec<out::QueryResult> = if loaded.blocks_queries() {
         queries
             .iter()
@@ -1256,6 +1275,56 @@ impl rustledger_loader::FileSystem for HostDecryptFs {
     }
 }
 
+// Build the run list and the exported configuration together. A diagnostic
+// from a journal check need not prevent another check from inspecting the book.
+fn run_file_checks(
+    mut fl: ffi::helpers::FileLoad,
+    host: &[String],
+) -> (ffi::helpers::FileLoad, Vec<String>, bool) {
+    let opts = &mut fl.options;
+    let mut extra = Vec::new();
+    for name in host {
+        if fl.plugins.iter().any(|p| {
+            rustledger_loader::CheckIdentity::new(&p.name, p.config.as_deref())
+                == rustledger_loader::CheckIdentity::new(name, None)
+        }) {
+            continue;
+        }
+        extra.push(name.clone());
+        fl.plugins.push(ffi::Plugin {
+            name: name.clone(),
+            config: None,
+        });
+        if let Some(raw) = &mut opts.raw_plugins
+            && rustledger_core::BuiltinPlugin::from_module(name).is_some()
+        {
+            raw.push(name.clone());
+        } else {
+            opts.checks.push((name.clone(), None));
+        }
+    }
+    let mut blocked = fl.error_blocks_queries.iter().any(|&b| b);
+    if !blocked && !extra.is_empty() {
+        let names = extra.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut findings = Vec::new();
+        (fl.directives, fl.directive_lines, fl.directive_files) = ffi::helpers::apply_plugins(
+            &names,
+            fl.directives,
+            fl.directive_lines,
+            fl.directive_files,
+            &mut findings,
+            opts,
+            &fl.source_map,
+        );
+        blocked = findings
+            .iter()
+            .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE"));
+        fl.errors.extend(findings);
+    }
+    blocked |= fl.query_refusal.is_some();
+    (fl, extra, blocked)
+}
+
 pub fn load_file(
     path: &str,
     allow_unrestricted_includes: bool,
@@ -1273,33 +1342,20 @@ pub fn load_file(
     match ffi::helpers::load_file_with_fs(std::path::Path::new(path), path_security, Some(fs), true)
     {
         Ok(fl) => {
-            // Only the load's own errors gate the host's plugins, and by
-            // severity (`apply_plugins`): neither a validation finding nor an
-            // option diagnostic leaves the directives unsound (#2929).
+            let (fl, _, blocked) = run_file_checks(fl, plugins);
             let mut errors = fl.errors;
-            let opts = fl.options;
+            let (opts, plugin_dtos) = (fl.options, fl.plugins);
             let padding = fl.padding;
-            let plugin_dtos = fl.plugins;
             let loaded_files = fl.loaded_files;
-            // Run requested plugins via the same helper the JSON-RPC handler uses.
-            let plugin_names: Vec<&str> = plugins.iter().map(String::as_str).collect();
-            let (directives, directive_lines, directive_files) = ffi::helpers::apply_plugins(
-                &plugin_names,
-                fl.directives,
-                fl.directive_lines,
-                fl.directive_files,
-                &mut errors,
-                &opts,
-                &fl.source_map,
-            );
-            // The findings validate the ledger as written: the host's plugins
-            // run after the pipeline, where `rledger check --plugin` runs its
-            // inside. Then the option diagnostics, last (#2929).
+            let (directives, directive_lines, directive_files) =
+                (fl.directives, fl.directive_lines, fl.directive_files);
             errors.extend(fl.validation_errors);
             errors.extend(fl.option_errors);
             // Opt-in pad expansion for balance consumers (#1628); synthesized
             // transactions have no source location.
-            let (directives, directive_lines, directive_files) = if expand_pads {
+            let (directives, directive_lines, directive_files) = if blocked {
+                (vec![], vec![], vec![])
+            } else if expand_pads {
                 let tags: Vec<(u32, String)> =
                     directive_lines.into_iter().zip(directive_files).collect();
                 let (directives, tags) = ffi::helpers::expand_pads(
@@ -1406,6 +1462,11 @@ pub fn batch_file(path: &str, queries: &[String]) -> out::BatchResult {
 fn json_from_meta_value(v: &wit::MetaValue) -> Json {
     match v {
         wit::MetaValue::Text(s) => Json::String(s.clone()),
+        wit::MetaValue::Date(s) => serde_json::json!({"date": s}),
+        wit::MetaValue::Link(s) => serde_json::json!({"link": s}),
+        wit::MetaValue::Tag(s) => serde_json::json!({"tag": s}),
+        wit::MetaValue::Currency(s) => serde_json::json!({"currency": s}),
+        wit::MetaValue::Account(s) => serde_json::json!({"account": s}),
         // Preserve the numeric tag even for fractions, which are not JSON literals.
         wit::MetaValue::Number(s) => serde_json::json!({"number": s}),
         wit::MetaValue::Boolean(b) => Json::Bool(*b),
@@ -1459,6 +1520,7 @@ fn input_cost(c: &wit::InputCost) -> ffi::InputCost {
 
 fn input_posting(p: &wit::InputPosting) -> ffi::InputPosting {
     ffi::InputPosting {
+        flag: None,
         account: p.account.clone(),
         units: p.units.as_ref().map(input_amount),
         cost: p.cost.as_ref().map(input_cost),
@@ -1555,9 +1617,8 @@ fn input_entry(d: &wit::InputDirective) -> ffi::InputEntry {
 
 /// `entry.create` — build one directive from typed input.
 ///
-/// `stated_totals` is the ledger's `use_total_cost_lot_matching` (WIT 5.0.0):
-/// a booked cost whose total is the one the author stated converts only with
-/// it ([`ffi::input_entry_to_directive_with`]).
+/// Pass the ledger's `use_total_cost_lot_matching` setting through to the
+/// builder. Booked totals must be exact under either setting.
 pub fn create(entry: &wit::InputDirective, stated_totals: bool) -> Result<wit::Directive, String> {
     let core = ffi::input_entry_to_directive_with(&input_entry(entry), stated_totals)?;
     Ok(directive_from_core(&core, 0, "<created>"))
@@ -1568,54 +1629,40 @@ pub fn create_batch(
     entries: &[wit::InputDirective],
     stated_totals: bool,
 ) -> Result<Vec<wit::Directive>, String> {
-    entries.iter().map(|e| create(e, stated_totals)).collect()
-}
-
-fn directive_date(d: &wit::Directive) -> &str {
-    use wit::Directive as D;
-    match d {
-        D::Transaction(t) => &t.date,
-        D::Open(o) => &o.date,
-        D::Close(c) => &c.date,
-        D::Balance(b) => &b.date,
-        D::Pad(p) => &p.date,
-        D::Commodity(c) => &c.date,
-        D::Price(p) => &p.date,
-        D::Event(e) => &e.date,
-        D::Note(n) => &n.date,
-        D::Document(doc) => &doc.date,
-        D::Query(q) => &q.date,
-        D::Custom(c) => &c.date,
-    }
-}
-
-/// `entry.filter` — filter directives by date range, matching the JSON-RPC
-/// `filter_entries`: `commodity` is always dropped, `open` is kept while still
-/// active (`date < end`), `close` is kept from `begin` on (`date >= begin`),
-/// and everything else is kept within `[begin, end)`. Entries with an absent or
-/// unparsable date are dropped. Unparsable bounds return the input unchanged
-/// (the WIT signature has no error channel).
-pub fn filter(entries: Vec<wit::Directive>, begin: &str, end: &str) -> Vec<wit::Directive> {
-    let (Ok(begin), Ok(end)) = (
-        begin.parse::<rustledger_core::NaiveDate>(),
-        end.parse::<rustledger_core::NaiveDate>(),
-    ) else {
-        return entries;
-    };
     entries
-        .into_iter()
-        .filter(|d| {
-            let Ok(date) = directive_date(d).parse::<rustledger_core::NaiveDate>() else {
-                return false;
-            };
-            match d {
-                wit::Directive::Commodity(_) => false,
-                wit::Directive::Open(_) => date < end,
-                wit::Directive::Close(_) => date >= begin,
-                _ => date >= begin && date < end,
-            }
-        })
+        .iter()
+        .enumerate()
+        .map(|(i, e)| create(e, stated_totals).map_err(|error| format!("entry {}: {error}", i + 1)))
         .collect()
+}
+
+/// Keep active account boundaries and in-window entries in source order.
+pub fn filter(
+    entries: Vec<wit::Directive>,
+    begin: &str,
+    end: &str,
+) -> Result<Vec<wit::Directive>, String> {
+    let begin = begin
+        .parse::<NaiveDate>()
+        .map_err(|_| format!("invalid start date {begin}"))?;
+    let end = end
+        .parse::<NaiveDate>()
+        .map_err(|_| format!("invalid end date {end}"))?;
+    let core = convert_entries(&entries, true)?;
+    Ok(entries
+        .into_iter()
+        .zip(core)
+        .filter_map(|(entry, d)| {
+            let date = d.date();
+            let keep = match d {
+                Directive::Commodity(_) => false,
+                Directive::Open(_) => date < end,
+                Directive::Close(_) => date >= begin,
+                _ => date >= begin && date < end,
+            };
+            keep.then_some(entry)
+        })
+        .collect())
 }
 
 // ---- util ----
@@ -1711,11 +1758,11 @@ pub fn format_entries(
     stated_totals: bool,
 ) -> Result<String, String> {
     let mut dirs = Vec::with_capacity(entries.len());
-    for e in entries {
-        dirs.push(ffi::input_entry_to_directive_with(
-            &input_entry(e),
-            stated_totals,
-        )?);
+    for (i, e) in entries.iter().enumerate() {
+        dirs.push(
+            ffi::input_entry_to_directive_with(&input_entry(e), stated_totals)
+                .map_err(|error| format!("entry {}: {error}", i + 1))?,
+        );
     }
     format_directives(&dirs)
 }
@@ -1725,30 +1772,180 @@ pub fn format_entries(
 /// `builder.query-entries` use, so an entry that round-trips there renders
 /// here. `stated_totals` as on [`create`].
 pub fn format_loaded(entries: &[wit::Directive], stated_totals: bool) -> Result<String, String> {
-    let mut dirs = Vec::with_capacity(entries.len());
-    for e in entries {
-        dirs.push(loaded_to_core(e, stated_totals)?);
+    format_directives(&convert_entries(entries, stated_totals)?)
+}
+
+/// A failed conversion invalidates the entire input, including earlier rows.
+fn convert_entries(
+    entries: &[wit::Directive],
+    stated_totals: bool,
+) -> Result<Vec<Directive>, String> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            loaded_to_core(entry, stated_totals).map_err(|e| format!("entry {}: {e}", i + 1))
+        })
+        .collect()
+}
+
+/// WIT lists are proposals, even when they came from a previous load.
+/// A snapshot contains only the engine's canonical, rebooked stream.
+struct ValidatedSnapshot(Vec<Directive>);
+
+impl ValidatedSnapshot {
+    fn from_load(directives: Vec<Directive>, blocked: bool) -> Option<Self> {
+        (!blocked).then_some(Self(directives))
     }
-    format_directives(&dirs)
+}
+
+fn booked_entries(
+    entries: &[wit::Directive],
+    options: &wit::LedgerOptions,
+) -> Result<rustledger_loader::Ledger, wit::Error> {
+    use rustledger_core::{Span, Spanned};
+    for values in [&options.declared_precision, &options.display_precision] {
+        rustledger_loader::validate_precision(values).map_err(simple_error)?;
+    }
+    let core =
+        convert_entries(entries, options.use_total_cost_lot_matching).map_err(simple_error)?;
+    let mut directives = Vec::with_capacity(core.len());
+    for (i, d) in core.into_iter().enumerate() {
+        // The loader restores inferred amounts before checking exact balance.
+        // Keep the host's one-based index through sorting for diagnostics
+        // and clamp provenance. These positions never become file locations.
+        directives.push(Spanned::new(d, Span::new(i + 1, i + 2)));
+    }
+    let mut opts = rustledger_loader::Options::default();
+    for (name, value) in [
+        ("name_assets", &options.name_assets),
+        ("name_liabilities", &options.name_liabilities),
+        ("name_equity", &options.name_equity),
+        ("name_income", &options.name_income),
+        ("name_expenses", &options.name_expenses),
+        ("booking_method", &options.booking_method),
+    ] {
+        opts.set(name, value);
+    }
+    for (name, value) in journal_settings!(options) {
+        opts.set(&name, &value);
+    }
+    for currency in &options.operating_currency {
+        opts.set("operating_currency", currency);
+    }
+    opts.display_precision
+        .extend(options.declared_precision.iter().cloned());
+    opts.use_total_cost_lot_matching = options.use_total_cost_lot_matching;
+    opts.render_commas = options.render_commas;
+    let mut plugins = Vec::new();
+    if let Some(names) = &options.raw_plugins {
+        opts.plugin_processing_mode = "raw".into();
+        for name in names {
+            if rustledger_core::BuiltinPlugin::from_module(name).is_none() {
+                return Err(simple_error(format!("unknown raw built-in {name:?}")));
+            }
+            plugins.push((name, None));
+        }
+    }
+    for (name, config) in &options.checks {
+        if name.trim().is_empty()
+            || (options.raw_plugins.is_some()
+                && config.is_none()
+                && rustledger_core::BuiltinPlugin::from_module(name).is_some())
+        {
+            return Err(simple_error(format!("invalid check declaration {name:?}")));
+        }
+        plugins.push((name, config.as_deref()));
+    }
+    opts.declare_plugins(
+        plugins
+            .iter()
+            .map(|(name, config)| (name.as_str(), *config)),
+    );
+    let plugins = plugins
+        .into_iter()
+        .map(|(name, config)| rustledger_loader::Plugin {
+            force_python: name.starts_with("python:"),
+            name: name.strip_prefix("python:").unwrap_or(name).to_owned(),
+            config: config.map(str::to_owned),
+            span: Span::ZERO,
+            file_id: usize::from(rustledger_core::SYNTHESIZED_FILE_ID),
+        })
+        .collect();
+    let raw = rustledger_loader::LoadResult {
+        directives,
+        options: opts,
+        plugins,
+        source_map: rustledger_loader::SourceMap::new(),
+        errors: vec![],
+        display_context: Default::default(),
+    };
+    rustledger_loader::process_for_diagnostics(raw, &rustledger_loader::LoadOptions::default())
+        .map_err(|e| simple_error(e.to_string()))
+}
+
+fn entry_diagnostic(e: &rustledger_loader::LedgerError) -> wit::Error {
+    let mut diagnostic = error(ffi::helpers::ledger_error_to_ffi(e));
+    if let Some((i, _)) = e.source_span.filter(|(i, _)| *i > 0) {
+        diagnostic.message = format!("entry {i}: {}: {}", e.code, e.message);
+    }
+    diagnostic
+}
+
+fn default_entry_options(stated_totals: bool) -> wit::LedgerOptions {
+    let mut opts = options(ffi::LedgerOptions::default());
+    opts.use_total_cost_lot_matching = stated_totals;
+    opts
 }
 
 /// A loaded WIT `directive` back to a core one: the one ingress every surface
 /// that takes loaded directives back shares (`format-loaded`, `clamp`,
 /// `query-entries`, a session from entries, `dedup`).
 ///
-/// `stated_totals` is the ledger's `use_total_cost_lot_matching` (WIT 5.0.0):
-/// with it, a sale's `per-unit-from-total` cost whose total is the one the
-/// author stated (beancount#1055) converts, as the loader converts it for
-/// that ledger's plugins; without it the cost check is the strict one, as on
-/// every ledger without the option.
+/// Loaded entries follow the same exact cost checks as [`create`].
 fn loaded_to_core(
     d: &wit::Directive,
     stated_totals: bool,
 ) -> Result<rustledger_core::Directive, String> {
+    // A WIT list can repeat a key. Reject the ambiguity before mapping
+    // it to a dictionary, which would silently retain only the last value.
+    let check_keys = |fields: &[(String, wit::MetaValue)]| {
+        let mut keys = std::collections::HashSet::new();
+        for (name, _) in fields {
+            if !keys.insert(name) {
+                return Err(format!("duplicate metadata key {name}"));
+            }
+        }
+        Ok(())
+    };
+    check_keys(&dir_meta(d).user)?;
+    if let wit::Directive::Transaction(t) = d {
+        for p in &t.postings {
+            check_keys(&p.meta)?;
+        }
+    }
     ffi::input_entry_to_directive_with(&loaded_directive_to_input(d), stated_totals)
 }
 
 // ---- builder: clamp (WIT loaded directives -> core -> ops::clamp -> WIT) ----
+
+fn dir_meta(d: &wit::Directive) -> &wit::Meta {
+    use wit::Directive as D;
+    match d {
+        D::Transaction(t) => &t.meta,
+        D::Open(o) => &o.meta,
+        D::Close(c) => &c.meta,
+        D::Balance(b) => &b.meta,
+        D::Pad(p) => &p.meta,
+        D::Commodity(c) => &c.meta,
+        D::Price(p) => &p.meta,
+        D::Event(e) => &e.meta,
+        D::Note(n) => &n.meta,
+        D::Document(doc) => &doc.meta,
+        D::Query(q) => &q.meta,
+        D::Custom(c) => &c.meta,
+    }
+}
 
 fn loaded_meta(m: &wit::Meta) -> std::collections::HashMap<String, Json> {
     // Drop source location (filename/lineno/hash); keep user key/values. The
@@ -1762,12 +1959,13 @@ fn loaded_cost_to_input(c: &wit::Cost) -> ffi::InputCost {
         currency: c.currency.clone(),
         date: c.date.clone(),
         label: c.label.clone(),
-        merge: false,
+        merge: c.merge,
     }
 }
 
 fn loaded_posting_to_input(p: &wit::Posting) -> ffi::InputPosting {
     ffi::InputPosting {
+        flag: p.flag.clone(),
         account: p.account.clone(),
         units: p.units.as_ref().map(input_amount),
         cost: p.cost.as_ref().map(loaded_cost_to_input),
@@ -1874,78 +2072,56 @@ fn loaded_directive_to_input(d: &wit::Directive) -> ffi::InputEntry {
 /// `entry.clamp` — clamp loaded directives to `[begin, end)` via the typed
 /// [`rustledger_ops::clamp::clamp_indexed`].
 ///
-/// In-window entries and carried-forward prices are handed back as their
-/// **original** WIT directive (full fidelity + provenance) via the source index;
+/// In-window entries and carried-forward prices use the rebooked
+/// directives, with original provenance recovered through the source index;
 /// only the synthesized opening-balance / earnings summaries and the
 /// conversions entry are built fresh (with the `<clamped>` sentinel). This matches `SessionState::clamp` so the
 /// stateless and session clamp paths produce the same result — the divergence
 /// that the JSON `clamp_entries` workaround left open (#1425).
-///
-/// `stated_totals` as on [`create`]: off, an entry carrying a stated-total
-/// cost fails conversion and is dropped like any other.
 pub fn clamp(
     entries: Vec<wit::Directive>,
     begin: &str,
     end: &str,
     stated_totals: bool,
-) -> Vec<wit::Directive> {
-    let (Ok(begin_date), Ok(end_date)) = (
-        begin.parse::<rustledger_core::NaiveDate>(),
-        end.parse::<rustledger_core::NaiveDate>(),
-    ) else {
-        // Unparsable bounds: return the input unchanged (no error channel).
-        return entries;
-    };
-
-    // Convert inputs to core directives, remembering each one's position in
-    // `entries` so a `clamp_indexed` source index can map an output back to the
-    // exact original WIT directive. These are already-loaded WIT directives, so
-    // conversion normally succeeds — with one known exception since the
-    // account-name ingress gate: a held directive whose account is not a
-    // lexable account name (possible via plugin-synthesized or
-    // embedder-constructed directives; parser-produced accounts always
-    // re-lex) now FAILS conversion and is dropped from the result. This
-    // surface returns `Vec<wit::Directive>` with no error channel (matching
-    // the unparsable-bounds early return above), so the drop is silent —
-    // acceptable because such a directive could never round-trip through
-    // text anyway; if that trade stops being acceptable, add a warnings
-    // channel to the WIT signature. `orig_index` keeps the surviving cores
-    // aligned to their WIT source.
-    let mut core: Vec<rustledger_core::Directive> = Vec::with_capacity(entries.len());
-    let mut orig_index: Vec<usize> = Vec::with_capacity(entries.len());
-    for (i, d) in entries.iter().enumerate() {
-        if let Ok(c) = loaded_to_core(d, stated_totals) {
-            core.push(c);
-            orig_index.push(i);
-        }
+) -> Result<Vec<wit::Directive>, String> {
+    let booked =
+        booked_entries(&entries, &default_entry_options(stated_totals)).map_err(|e| e.message)?;
+    if let Some(e) = booked.errors.iter().find(|e| {
+        e.blocks_queries()
+            || (e.is_validation_finding()
+                && rustledger_loader::LedgerError::validation_blocks_reports(&e.code))
+    }) {
+        return Err(entry_diagnostic(e).message);
     }
-
-    // A bare directive list carries no ledger options, so classification and
-    // the synthesized-summary account names fall back to beancount defaults
-    // (#1806). The session's `clamp` uses the held options instead.
-    // On overflow the opening-balance summary cannot be computed. The WIT
-    // signature has no error channel (`clamp` returns a bare
-    // `list<directive>`), so we hand back the input UNCLAMPED rather than emit a summary
-    // built from a clamped total — the caller then sees real directives, never
-    // a fabricated opening balance (#1863). Surfacing this as a typed error
-    // needs a WIT contract change; tracked as follow-up.
-    let Ok(clamped) = rustledger_ops::clamp::clamp_indexed(
-        &core,
-        begin_date,
-        end_date,
-        &rustledger_ops::clamp::ClampAccounts::default(),
-    ) else {
-        return entries;
-    };
-    clamped
+    if let Some(e) = booked.query_refusal() {
+        return Err(e.message);
+    }
+    let (core, indices): (Vec<_>, Vec<_>) = booked
+        .directives
         .into_iter()
-        .map(|(d, src)| match src.and_then(|j| orig_index.get(j)) {
-            // Pass-through: hand back the original WIT directive untouched.
-            Some(&i) => entries[i].clone(),
-            // Synthesized summary: build from core with the `<clamped>` source.
-            None => directive_from_core(&d, 0, "<clamped>"),
-        })
-        .collect()
+        .map(|s| (s.value, s.span.start().checked_sub(1)))
+        .unzip();
+    let clamped = rustledger_ops::clamp::clamp_indexed(
+        &core,
+        begin
+            .parse()
+            .map_err(|_| format!("invalid start date {begin}"))?,
+        end.parse().map_err(|_| format!("invalid end date {end}"))?,
+        &rustledger_ops::clamp::ClampAccounts::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(clamped
+        .into_iter()
+        .map(
+            |(d, src)| match src.and_then(|i| indices[i]).and_then(|i| entries.get(i)) {
+                Some(original) => {
+                    let meta = dir_meta(original);
+                    directive_from_core(&d, meta.lineno, &meta.filename)
+                }
+                None => directive_from_core(&d, 0, "<clamped>"),
+            },
+        )
+        .collect())
 }
 
 /// Run a BQL query against an already-loaded directive set (#1423).
@@ -1953,47 +2129,14 @@ pub fn clamp(
 /// core, expands pads (as the source-based query does), then runs the query —
 /// so the embedder queries the directives it holds with no re-parse/re-render.
 ///
-/// Like `clamp`, a held directive that fails conversion is silently dropped
-/// (`filter_map(..ok())`) — since the account-name ingress gate this includes
-/// directives with un-lexable account names; see the note in [`clamp`].
-///
-/// `stated_totals` as on [`clamp`].
+/// Invalid entries fail the entire query.
 pub fn query_entries(
     entries: &[wit::Directive],
     query_str: &str,
     stated_totals: bool,
 ) -> out::QueryResult {
-    // Entries the host hands in carry no source, so their source columns
-    // read NULL, and with no source to validate there are no discrepancies.
-    let spanned: Vec<_> = entries
-        .iter()
-        .filter_map(|d| loaded_to_core(d, stated_totals).ok())
-        .map(rustledger_core::Spanned::synthesized)
-        .collect();
-    // The `query-entries` WIT contract carries no ledger options, so the
-    // padding is the default mode's, measured at beancount's default
-    // tolerance multiplier ([`rustledger_booking::Padding::DEFAULT`]), and
-    // the classifier defaults to the standard five roots. Renamed-root ledgers
-    // queried via host-provided entries won't POSSIGN-flip custom names —
-    // `session.from-entries-with-options` (3.7.0, #1766) is the
-    // options-carrying path; this free function is doc-soft-deprecated
-    // in its favor.
-    let directives = rustledger_booking::merge_with_padding_spanned(
-        &spanned,
-        rustledger_booking::Padding::DEFAULT,
-    );
-    run_query(
-        &directives,
-        &rustledger_loader::SourceMap::new(),
-        rustledger_query::executor::LedgerContext {
-            account_types: rustledger_core::AccountTypes::default(),
-            booking_method: rustledger_core::BookingMethod::Strict,
-            summary_accounts: rustledger_query::executor::SummaryAccounts::default(),
-            journal: Default::default(),
-            balance_discrepancies: rustledger_query::executor::BalanceDiscrepancies::Unavailable,
-        },
-        query_str,
-    )
+    SessionState::from_entries_with_options(entries, default_entry_options(stated_totals))
+        .query(query_str)
 }
 
 // ---- stateful ledger handle (`resource session`, #1421) -------------------
@@ -2047,8 +2190,7 @@ fn held_option_error(code: &str, message: String) -> wit::Error {
 /// defaults: an empty root can never classify an account, so a
 /// zero-initialized record from a guest language would silently break
 /// every `POSSIGN`/`ACCOUNT_SORTKEY` result with no diagnostic (deep
-/// review of #1805). Non-empty values pass through verbatim — including
-/// duplicates, which are the host's to avoid.
+/// review of #1805). The loader checks the resulting names for conflicts.
 fn sanitize_options(mut provided: wit::LedgerOptions) -> wit::LedgerOptions {
     let defaults = options(ffi::LedgerOptions::default());
     let fix = |field: &mut String, default: String| {
@@ -2069,7 +2211,7 @@ fn sanitize_options(mut provided: wit::LedgerOptions) -> wit::LedgerOptions {
 /// source and file load paths. Errors are pre-converted to WIT form (the file
 /// path's failure case has only a message, not a rich `ffi::Error`).
 pub struct SessionState {
-    directives: Vec<rustledger_core::Directive>,
+    snapshot: Option<ValidatedSnapshot>,
     lines: Vec<u32>,
     files: Vec<String>,
     /// What `info()` lists: the load's errors, then its option diagnostics.
@@ -2079,17 +2221,6 @@ pub struct SessionState {
     /// its plain E7002 (`rustledger_loader::Ledger::query_option_errors`,
     /// #2911, #2929).
     query_errors: Vec<wit::Error>,
-    /// Whether a query refuses: the load reported an error that blocks
-    /// queries (a parse error, a file that could not be read or decrypted, a
-    /// booking failure: [`rustledger_loader::LedgerError::blocks_queries`],
-    /// the rule the file-based query surfaces share, #2861), or the load
-    /// failed outright. Every other error, an include of a missing file among
-    /// them, is reported beside the rows. A session from source text follows
-    /// the same rule (#2882); it refused on any load error before. A rejected
-    /// `booking_method` whose ledger books another method refuses too
-    /// (#2911). The option diagnostics are appended once the session plugins
-    /// have run (#2929), so they never stop them.
-    query_blocked: bool,
     options: wit::LedgerOptions,
     /// The ledger's padding (`rustledger_loader::Options::padding`), for the
     /// padding a query inserts: its `tolerance_multiplier` (a difference
@@ -2175,22 +2306,18 @@ fn spans_from_lines(
 impl SessionState {
     /// Parse + book from source text (single synthetic `<stdin>` filename).
     pub fn from_source(source: &str) -> Self {
-        let loaded = ffi::helpers::load_source(source);
+        let loaded = ffi::helpers::load_query_source(source);
         let files = vec![STDIN_NAME.to_string(); loaded.directives.len()];
         let spans = loaded
             .spanned_directives
             .iter()
             .map(|s| (s.span, s.file_id))
             .collect();
-        // The file-based rule (#2882): only a parse error or a booking failure
-        // refuses; any other load error is reported beside the rows. Any load
-        // error refused before.
         let query_blocked = loaded.blocks_queries();
         Self {
-            directives: loaded.directives,
+            snapshot: ValidatedSnapshot::from_load(loaded.directives, query_blocked),
             lines: loaded.directive_lines,
             files,
-            query_blocked,
             // The load's errors, then its option diagnostics (#2929), as a
             // load lists them and as a query does, in the file the entries
             // are in.
@@ -2208,6 +2335,7 @@ impl SessionState {
                 loaded
                     .errors
                     .into_iter()
+                    .chain(loaded.validation_errors)
                     .chain(loaded.option_errors)
                     .map(error)
                     .collect(),
@@ -2235,8 +2363,7 @@ impl SessionState {
     /// The typed counterpart to `builder.query-entries`'s conversion step:
     /// wire directives convert to core ONCE here, and every subsequent
     /// method call runs against the held core list with no re-marshaling.
-    /// Conversion failures (e.g. un-lexable accounts, see the note on
-    /// `clamp`) drop the directive, mirroring `query-entries`.
+    /// One conversion error blocks all calculations over this session.
     pub fn from_entries(entries: &[wit::Directive]) -> Self {
         // Held entries carry no ledger options (they were stripped at
         // the original load); defaults here match what a stand-alone
@@ -2250,51 +2377,82 @@ impl SessionState {
     /// account classifier from the `name-*` roots (BQL
     /// `POSSIGN`/`ACCOUNT_SORTKEY` on renamed-root ledgers),
     /// `info()` echoes the full record, and `format` (3.8.0) renders
-    /// with the held `display_precision`. Booked-time options
-    /// (booking-method, tolerances) cannot re-apply — the entries are
-    /// already booked — and clamp does not consume options yet (its
-    /// hardcoded summary accounts are #1806).
+    /// with the held `display_precision`. The loader applies the original
+    /// booking method and account names when it replays the journal.
     ///
-    /// Empty `name-*` fields are replaced with their defaults (an
-    /// empty root can never classify — a zero-initialized record from
-    /// a guest language would silently break every classification);
-    /// duplicated roots are the host's to avoid: classification
-    /// matches roots exactly, first match wins.
+    /// Empty root fields use the defaults. The loader rejects invalid or
+    /// duplicated account roots before publishing a financial snapshot.
     pub fn from_entries_with_options(
         entries: &[wit::Directive],
         options: wit::LedgerOptions,
     ) -> Self {
         let mut options = sanitize_options(options);
-        // A sale the ledger booked at its stated total converts only when the
-        // options say the ledger sets `use_total_cost_lot_matching` (WIT 5.0.0).
-        let stated_totals = options.use_total_cost_lot_matching;
-        let booking_method_error = held_booking_method(&mut options);
-        // The one-time conversion is this API's whole reason to exist —
-        // reserve up front so a large ledger doesn't reallocate through
-        // the collect (review catch; drops are rare, over-reserving by
-        // the dropped count is fine).
-        let mut directives: Vec<rustledger_core::Directive> = Vec::with_capacity(entries.len());
-        directives.extend(
-            entries
-                .iter()
-                .filter_map(|d| loaded_to_core(d, stated_totals).ok()),
-        );
-        let n = directives.len();
+        let mut seen = std::collections::HashSet::new();
+        options.checks.retain(|(name, config)| {
+            seen.insert(rustledger_loader::CheckIdentity::new(
+                name,
+                config.as_deref(),
+            ))
+        });
+        let checked = match held_booking_method(&mut options) {
+            Some(error) => Err(error),
+            None => booked_entries(entries, &options),
+        };
+        let (snapshot, errors, query_errors) = match checked {
+            Ok(ledger) => {
+                // Use the same distinction as source and file queries. Info
+                // also carries late validation findings such as balances.
+                let mut errors = Vec::new();
+                let mut query_errors = Vec::new();
+                for e in &ledger.errors {
+                    if rustledger_validate::is_advisory_only_code(&e.code) {
+                        continue;
+                    }
+                    let diagnostic = entry_diagnostic(e);
+                    if !e.is_validation_finding() || e.blocks_queries() {
+                        query_errors.push(diagnostic.clone());
+                    }
+                    errors.push(diagnostic);
+                }
+                for e in ledger.query_option_errors() {
+                    let diagnostic = entry_diagnostic(&e);
+                    query_errors.push(diagnostic.clone());
+                    errors.push(diagnostic);
+                }
+                let snapshot = (!ledger.blocks_queries()).then(|| {
+                    ValidatedSnapshot(ledger.directives.into_iter().map(|s| s.value).collect())
+                });
+                (snapshot, errors, query_errors)
+            }
+            Err(error) => (None, vec![error.clone()], vec![error]),
+        };
+        let n = snapshot.as_ref().map_or(0, |s| s.0.len());
         Self {
-            directives,
+            snapshot,
             lines: vec![0; n],
             files: vec!["<entries>".to_string(); n],
-            query_errors: booking_method_error.iter().cloned().collect(),
-            errors: booking_method_error.into_iter().collect(),
-            query_blocked: false,
+            query_errors,
+            errors,
             padding: rustledger_booking::Padding::new(
                 options
                     .raw_plugins
                     .as_ref()
                     .is_none_or(|names| names.iter().any(|name| name == "beancount.ops.pad")),
             ),
+            plugins: options
+                .raw_plugins
+                .iter()
+                .flatten()
+                .map(|name| ffi::Plugin {
+                    name: name.clone(),
+                    config: None,
+                })
+                .chain(options.checks.iter().map(|(name, config)| ffi::Plugin {
+                    name: name.clone(),
+                    config: config.clone(),
+                }))
+                .collect(),
             options,
-            plugins: vec![],
             includes: vec![],
             padded: std::cell::OnceCell::new(),
             spans: Vec::new(),
@@ -2312,56 +2470,24 @@ impl SessionState {
     /// error carries the message.
     pub fn from_file(path: &str, allow_unrestricted_includes: bool, plugins: &[String]) -> Self {
         let path_security = !allow_unrestricted_includes;
-        match ffi::helpers::load_file(std::path::Path::new(path), path_security) {
+        match ffi::helpers::load_file_with_fs(std::path::Path::new(path), path_security, None, true)
+        {
             Ok(fl) => {
-                // The file-based query rule (#2861,
-                // `LedgerError::blocks_queries`): only a parse error, a file
-                // that could not be read or decrypted, or a booking failure
-                // stops it. Every other error (an include of a missing file,
-                // an include cycle, a plugin's) is reported beside the rows
-                // and does not stop the session plugins either.
-                let (mut errors, mut notices) = (Vec::new(), Vec::new());
-                for (e, blocks) in fl.errors.into_iter().zip(fl.error_blocks_queries) {
-                    if blocks {
-                        errors.push(e);
-                    } else {
-                        notices.push(e);
-                    }
-                }
-                // Decided by the load alone: an error a session plugin reports
-                // below is reported, as a file plugin's is, not a refusal.
-                // A rejected `booking_method` refuses queries too (#2911),
-                // but is kept out of `errors`, which gate the session plugins.
-                let query_blocked = !errors.is_empty() || fl.query_refusal.is_some();
+                let (fl, session_plugins, query_blocked) = run_file_checks(fl, plugins);
+                let errors = fl.errors;
                 let padding = fl.padding;
-                let opts = fl.options;
-                let plugin_dtos = fl.plugins;
+                let (opts, plugin_dtos) = (fl.options, fl.plugins);
                 let loaded_files = fl.loaded_files;
-                let plugin_names: Vec<&str> = plugins.iter().map(String::as_str).collect();
-                // A load-time plugin's directive travels with its placeholder
-                // location, not the flattened `<unknown>`, 0, so the session
-                // plugins keep it and a query reports it (#2825).
-                let (mut in_lines, mut in_files) = (fl.directive_lines, fl.directive_files);
+                let (directives, mut lines, mut files) =
+                    (fl.directives, fl.directive_lines, fl.directive_files);
                 let mut placeholders = std::collections::HashSet::new();
                 for (i, placeholder) in fl.directive_placeholders.into_iter().enumerate() {
                     if let Some((name, line)) = placeholder {
-                        in_lines[i] = line;
-                        in_files[i].clone_from(&name);
+                        lines[i] = line;
+                        files[i].clone_from(&name);
                         placeholders.insert((name, line));
                     }
                 }
-                let (directives, mut lines, mut files) = ffi::helpers::apply_plugins(
-                    &plugin_names,
-                    fl.directives,
-                    in_lines,
-                    in_files,
-                    &mut errors,
-                    &opts,
-                    &fl.source_map,
-                );
-                // Spans from each directive's line and file, AFTER the session
-                // plugins ran: they can add or drop directives, and `lines` /
-                // `files` follow them where a load-time span list would not.
                 let fl_source_map = fl.source_map;
                 let spans = spans_from_lines(&lines, &files, &fl_source_map, &placeholders);
                 // Entries still carry `<unknown>`, 0 for these, the "generated
@@ -2375,23 +2501,21 @@ impl SessionState {
                     }
                 }
                 Self {
-                    directives,
+                    snapshot: ValidatedSnapshot::from_load(directives, query_blocked),
                     lines,
                     files,
-                    query_blocked,
                     // The option diagnostics last, once the session plugins
                     // have run, which they must not stop (#2929): as a load
                     // lists them, and as a query does.
-                    query_errors: notices
+                    query_errors: errors
                         .iter()
-                        .chain(&errors)
                         .chain(&fl.query_option_errors)
                         .cloned()
                         .map(error)
                         .collect(),
-                    errors: notices
+                    errors: errors
                         .into_iter()
-                        .chain(errors)
+                        .chain(fl.validation_errors)
                         .chain(fl.option_errors)
                         .map(error)
                         .collect(),
@@ -2404,17 +2528,16 @@ impl SessionState {
                     source_map: fl_source_map,
                     padded_spanned: std::cell::OnceCell::new(),
                     discrepancies: std::sync::OnceLock::new(),
-                    session_plugins: plugins.to_vec(),
+                    session_plugins,
                     created_tables: std::cell::RefCell::default(),
                 }
             }
             Err(e) => Self {
-                directives: vec![],
+                snapshot: None,
                 lines: vec![],
                 files: vec![],
                 query_errors: vec![simple_error(e.clone())],
                 errors: vec![simple_error(e)],
-                query_blocked: true,
                 options: options(ffi::LedgerOptions::default()),
                 padding: rustledger_booking::Padding::DEFAULT,
                 plugins: vec![],
@@ -2432,7 +2555,11 @@ impl SessionState {
 
     /// The held directives as WIT, carrying their real line/file provenance.
     fn entries(&self) -> Vec<wit::Directive> {
-        self.directives
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        snapshot
+            .0
             .iter()
             .enumerate()
             .map(|(i, d)| {
@@ -2468,18 +2595,47 @@ impl SessionState {
         }
     }
 
+    fn require_financial_state(&self) -> Result<&[Directive], String> {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.0.as_slice())
+            .ok_or_else(|| {
+                self.query_errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+    }
+
+    fn report_state(&self) -> Result<&[Directive], String> {
+        let entries = self.require_financial_state()?;
+        if let Some(e) = self.errors.iter().find(|e| {
+            e.code
+                .as_deref()
+                .is_some_and(rustledger_loader::LedgerError::validation_blocks_reports)
+        }) {
+            return Err(format!(
+                "{}: {}",
+                e.code.as_deref().unwrap_or("validation"),
+                e.message
+            ));
+        }
+        Ok(entries)
+    }
+
     /// Run a BQL query against the held ledger (no re-parse).
     pub fn query(&self, query_str: &str) -> out::QueryResult {
-        if self.query_blocked {
+        let Some(snapshot) = &self.snapshot else {
             return out::QueryResult {
                 columns: vec![],
                 rows: vec![],
                 errors: self.query_errors.clone(),
             };
-        }
+        };
         let directives = self.padded_spanned.get_or_init(|| {
             rustledger_booking::merge_with_padding_spanned(
-                &rustledger_query::executor::spanned_from_parts(&self.directives, &self.spans),
+                &rustledger_query::executor::spanned_from_parts(&snapshot.0, &self.spans),
                 self.padding.clone(),
             )
         });
@@ -2490,12 +2646,7 @@ impl SessionState {
                 account_types: self.account_types(),
                 booking_method: booking_method_from(&self.options.booking_method),
                 summary_accounts: summary_accounts_from(&summary_options!(self.options)),
-                journal: rustledger_query::executor::JournalOptions {
-                    display_precision: self.options.declared_precision.iter().cloned().collect(),
-                    operating_currency: self.options.operating_currency.clone(),
-                    render_commas: self.options.render_commas,
-                    raw_plugins: self.options.raw_plugins.clone(),
-                },
+                journal: self.journal_options(),
                 balance_discrepancies:
                     rustledger_query::executor::BalanceDiscrepancies::recomputed_from(
                         &self.source_map,
@@ -2528,6 +2679,18 @@ impl SessionState {
                 })
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    fn journal_options(&self) -> rustledger_query::executor::JournalOptions {
+        rustledger_query::executor::JournalOptions {
+            use_total_cost_lot_matching: self.options.use_total_cost_lot_matching,
+            display_precision: self.options.declared_precision.iter().cloned().collect(),
+            operating_currency: self.options.operating_currency.clone(),
+            render_commas: self.options.render_commas,
+            raw_plugins: self.options.raw_plugins.clone(),
+            checks: self.options.checks.clone(),
+            settings: journal_settings!(self.options),
         }
     }
 
@@ -2568,7 +2731,8 @@ impl SessionState {
 
     /// Keep only directives within `[begin, end)`. Reuses the free `filter`'s
     /// date predicate over the held directives (filter is lossless).
-    pub fn filter(&self, begin: &str, end: &str) -> Vec<wit::Directive> {
+    pub fn filter(&self, begin: &str, end: &str) -> Result<Vec<wit::Directive>, String> {
+        self.require_financial_state()?;
         filter(self.entries(), begin, end)
     }
 
@@ -2585,35 +2749,20 @@ impl SessionState {
     /// first-posting account, commodity and amount with similar
     /// payee/narration text. Held transactions are a multiset — each flags
     /// at most one candidate (#2421). One bool per
-    /// candidate, in input order; a candidate that fails conversion (or
-    /// isn't a transaction) is never flagged, mirroring the documented
-    /// `from-entries` drop policy for the held side.
-    pub fn dedup(&self, candidates: &[wit::Directive]) -> Vec<bool> {
-        // Convert per-candidate so one unconvertible candidate can't shift
-        // flags out of alignment with the input order. `None` marks it.
-        let cores: Vec<Option<rustledger_core::Directive>> = candidates
-            .iter()
-            .map(|d| loaded_to_core(d, self.options.use_total_cost_lot_matching).ok())
-            .collect();
-        let convertible: Vec<rustledger_core::Directive> =
-            cores.iter().flatten().cloned().collect();
+    /// candidate, in input order.
+    pub fn dedup(&self, candidates: &[wit::Directive]) -> Result<Vec<bool>, String> {
+        let booked = self.require_financial_state()?;
+        let cores = convert_entries(candidates, self.options.use_total_cost_lot_matching)?;
         let matches = rustledger_ops::dedup::find_fuzzy_duplicates(
-            &convertible,
-            &self.directives,
+            &cores,
+            booked,
             &rustledger_ops::dedup::FuzzyDedupConfig::default(),
         );
-        let dup_in_convertible: std::collections::HashSet<usize> =
-            matches.iter().map(|m| m.new_index).collect();
-        // Map convertible-space indices back to candidate-space.
         let mut flags = vec![false; candidates.len()];
-        let mut j = 0;
-        for (i, core) in cores.iter().enumerate() {
-            if core.is_some() {
-                flags[i] = dup_in_convertible.contains(&j);
-                j += 1;
-            }
+        for item in matches {
+            flags[item.new_index] = true;
         }
-        flags
+        Ok(flags)
     }
 
     /// Render the held directives to canonical text honoring the ledger's
@@ -2633,6 +2782,7 @@ impl SessionState {
     /// into scope; bare `rledger format <file>` has none and emits ungrouped
     /// text.
     pub fn format(&self) -> Result<String, String> {
+        let booked = self.require_financial_state()?;
         // The session holds the ledger's options, so this path can honor
         // `render_commas` on disk — the boundary a machine consumer crosses is
         // the PARSER, and the grammar admits grouped numerals. (Contrast the
@@ -2642,7 +2792,7 @@ impl SessionState {
         // scope; giving it a context is a separate decision about whether
         // `format` becomes a ledger operation.
         let ctx = rustledger_core::DisplayContext::from_directives(
-            self.directives.iter(),
+            booked.iter(),
             self.options
                 .display_precision
                 .iter()
@@ -2653,8 +2803,18 @@ impl SessionState {
             number_display: Some(ctx),
             ..Default::default()
         };
-        rustledger_parser::format::canonicalize_directives(self.directives.iter(), &config)
-            .map_err(|e| e.to_string())
+        let mut text = String::new();
+        self.journal_options()
+            .write_header(
+                &mut text,
+                &self.account_types(),
+                booking_method_from(&self.options.booking_method),
+            )
+            .map_err(|e| e.to_string())?;
+        let body = rustledger_parser::format::canonicalize_directives(booked.iter(), &config)
+            .map_err(|e| e.to_string())?;
+        text.push_str(&body);
+        Ok(text)
     }
 
     /// The account-type root for `account`, honoring this ledger's
@@ -2695,27 +2855,7 @@ impl SessionState {
     /// not required — net units are valued at market), so the two surfaces cannot
     /// compute different figures for one ledger.
     ///
-    /// A parse-recovered load error does not block it — it computes over the held
-    /// directives just as the CLI's `report returns` renders over them (errors
-    /// surface separately, here via `info().errors`). It values **net units at
-    /// market**, so a cost-basis / lot error (an over-sell, an empty-cost `{}` sale
-    /// with no matching lot — the common state of imported brokerage data) does NOT
-    /// block the report: the units net (possibly negative) and value at market,
-    /// like beancount + beangrow. `rledger check` remains the validator. The only
-    /// genuinely-unvaluable inputs error (see below). The CLI and this op agree on
-    /// every ledger.
-    ///
-    /// `investments`/`income` are the scope's account-name prefixes; `currency`
-    /// is the single reporting currency (empty → the ledger's first
-    /// `operating_currency`); `end` is the horizon + terminal-valuation date.
-    ///
-    /// # Errors
-    /// `Err(message)` when `end` is empty/unparseable, no reporting currency
-    /// resolves (empty `currency` and no `operating_currency`), a boundary or
-    /// terminal flow cannot be priced, or an elided/uninterpolated posting leaves a
-    /// scope-relevant quantity unknown — an in-scope holding, or an external
-    /// boundary leg whose cash flow is unknown (the one shape net-units cannot
-    /// value). A cost-basis/lot error is NOT an error here.
+    /// Returns also require successful balance assertions.
     pub fn returns(
         &self,
         investments: &[String],
@@ -2723,6 +2863,7 @@ impl SessionState {
         currency: &str,
         end: &str,
     ) -> Result<out::ReturnsResult, String> {
+        let booked = self.report_state()?;
         let end_date: NaiveDate = end
             .parse()
             .map_err(|_| format!("invalid end-date {end:?} (expected YYYY-MM-DD)"))?;
@@ -2740,9 +2881,9 @@ impl SessionState {
         } else {
             currency.to_string()
         };
-        let directives = self.padded.get_or_init(|| {
-            rustledger_booking::merge_with_padding(&self.directives, self.padding.clone())
-        });
+        let directives = self
+            .padded
+            .get_or_init(|| rustledger_booking::merge_with_padding(booked, self.padding.clone()));
         let scope = rustledger_returns::Scope::new(investments.to_vec(), income.to_vec());
         let returns =
             rustledger_query::scope_returns(directives, &scope, &reporting_currency, end_date)
@@ -2777,6 +2918,7 @@ impl SessionState {
         children: bool,
         account_filter: &str,
     ) -> Result<out::BudgetResult, String> {
+        let booked = self.report_state()?;
         let parse = |s: &str, what: &str| -> Result<NaiveDate, String> {
             s.parse::<NaiveDate>()
                 .map_err(|_| format!("invalid {what} {s:?} (expected YYYY-MM-DD)"))
@@ -2793,9 +2935,9 @@ impl SessionState {
         // postings are spending as much as any other, and reading the
         // source-faithful stream made the CLI report disagree with `balances`
         // on the very same ledger.
-        let directives = self.padded.get_or_init(|| {
-            rustledger_booking::merge_with_padding(&self.directives, self.padding.clone())
-        });
+        let directives = self
+            .padded
+            .get_or_init(|| rustledger_booking::merge_with_padding(booked, self.padding.clone()));
         let types = self.account_types();
         let budgets = rustledger_budget::Budgets::from_directives(directives);
         let filter = (!account_filter.is_empty()).then_some(account_filter);
@@ -2876,13 +3018,12 @@ impl SessionState {
         })
     }
 
-    pub fn clamp(&self, begin: &str, end: &str) -> Vec<wit::Directive> {
-        let (Ok(begin_date), Ok(end_date)) = (
-            begin.parse::<rustledger_core::NaiveDate>(),
-            end.parse::<rustledger_core::NaiveDate>(),
-        ) else {
-            return self.entries();
-        };
+    pub fn clamp(&self, begin: &str, end: &str) -> Result<Vec<wit::Directive>, String> {
+        let booked = self.report_state()?;
+        let begin_date = begin
+            .parse()
+            .map_err(|_| format!("invalid start date {begin}"))?;
+        let end_date = end.parse().map_err(|_| format!("invalid end date {end}"))?;
         // Pass-through entries (in-window directives, carried-forward prices)
         // keep their original filename/lineno via the source index; only the
         // synthesized opening-balance / earnings summaries fall back to the
@@ -2890,21 +3031,14 @@ impl SessionState {
         // `clamp` -> `directive_to_json(d, 0, "<clamped>")` mapping dropped.)
         // The held options drive classification + summary account names
         // (#1806), so a renamed-root ledger clamps into its own accounts.
-        // See the note in the free-function `clamp` above: no WIT error
-        // channel, so an out-of-range opening balance degrades to unclamped
-        // output rather than a fabricated summary (#1863).
-        let Ok(clamped) = rustledger_ops::clamp::clamp_indexed(
-            &self.directives,
+        let clamped = rustledger_ops::clamp::clamp_indexed(
+            booked,
             begin_date,
             end_date,
             &self.clamp_accounts(),
-        ) else {
-            // Same fallback as an unparsable date above: hand back every
-            // entry unclamped. Returning an empty list would silently drop the
-            // whole ledger, which is worse than not clamping.
-            return self.entries();
-        };
-        clamped
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(clamped
             .into_iter()
             .map(|(d, src)| {
                 let (line, file) = src
@@ -2912,7 +3046,7 @@ impl SessionState {
                     .map_or((0, "<clamped>"), |(line, file)| (line, file.as_str()));
                 directive_from_core(&d, line, file)
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -2926,7 +3060,9 @@ mod tests {
     //! `meta-value::number` (the old JSON-DTO path stringified it to
     //! `meta-value::text`).
 
-    use super::{cost_number_from_core, directive_from_core, ffi, input_cost_number, wit};
+    use super::{
+        cost_number_from_core, dir_meta, directive_from_core, ffi, input_cost_number, wit,
+    };
     use rustledger_core::Directive;
 
     // Covers most directive types, a posting carrying BOTH cost and price, and
@@ -2949,24 +3085,6 @@ mod tests {
 2024-03-06 custom "budget" "groceries" 500.00
 2024-12-31 close Assets:Cash
 "#;
-
-    fn dir_meta(d: &wit::Directive) -> &wit::Meta {
-        use wit::Directive as D;
-        match d {
-            D::Transaction(t) => &t.meta,
-            D::Open(o) => &o.meta,
-            D::Close(c) => &c.meta,
-            D::Balance(b) => &b.meta,
-            D::Pad(p) => &p.meta,
-            D::Commodity(c) => &c.meta,
-            D::Price(p) => &p.meta,
-            D::Event(e) => &e.meta,
-            D::Note(n) => &n.meta,
-            D::Document(doc) => &doc.meta,
-            D::Query(q) => &q.meta,
-            D::Custom(c) => &c.meta,
-        }
-    }
 
     fn user_get<'a>(m: &'a wit::Meta, key: &str) -> &'a wit::MetaValue {
         m.user
@@ -3663,7 +3781,7 @@ option \"account_previous_balances\" \"Anfang\"
         // Held options: pre-window income (a RENAMED root) rolls up, and
         // the summary legs use the configured equity accounts.
         let held = SessionState::from_entries_with_options(&info.entries, info.options.clone());
-        let clamped = held.clamp("2024-01-01", "2024-12-31");
+        let clamped = held.clamp("2024-01-01", "2024-12-31").unwrap();
         assert!(
             mentions(&clamped, "Eigenkapital:Gewinn"),
             "renamed income must roll into the configured earnings account"
@@ -3682,7 +3800,7 @@ option \"account_previous_balances\" \"Anfang\"
         // defaults, so the renamed `Einnahmen` root is NOT income and no
         // earnings rollup is synthesized.
         let defaulted = SessionState::from_entries(&info.entries);
-        let clamped = defaulted.clamp("2024-01-01", "2024-12-31");
+        let clamped = defaulted.clamp("2024-01-01", "2024-12-31").unwrap();
         assert!(
             !mentions(&clamped, "Eigenkapital:Gewinn")
                 && !mentions(&clamped, "Equity:Earnings:Previous"),
@@ -3706,6 +3824,10 @@ mod session_format_tests {
     const PRECISION_LEDGER: &str = "\
 option \"display_precision\" \"USD:0.001\"
 2024-01-01 open Assets:Bank
+2024-01-01 open Equity:Start
+2024-01-02 * \"deposit\"
+  Assets:Bank 100.50 USD
+  Equity:Start
 2024-01-15 balance Assets:Bank  100.50 USD
 ";
 
@@ -3890,6 +4012,10 @@ option \"display_precision\" \"USD:0.1\"
 2024-01-01 commodity USD
   precision: 4
 2024-01-01 open Assets:Bank
+2024-01-01 open Equity:Start
+2024-01-02 * \"deposit\"
+  Assets:Bank 100.50 USD
+  Equity:Start
 2024-01-15 balance Assets:Bank  100.50 USD
 ";
         let loaded = SessionState::from_source(LEDGER);
@@ -3943,10 +4069,13 @@ mod importer_tests {
 
         // Re-importing the same statement into a session holding it:
         // every entry is a duplicate; an empty session flags nothing.
-        let held = SessionState::from_entries(&first.entries);
-        assert_eq!(held.dedup(&first.entries), vec![true, true]);
+        let book = |entries: &[wit::Directive]| {
+            SessionState::from_source(&format_loaded(entries, false).unwrap())
+        };
+        let held = book(&first.entries);
+        assert_eq!(held.dedup(&first.entries).unwrap(), vec![true, true]);
         let empty = SessionState::from_entries(&[]);
-        assert_eq!(empty.dedup(&first.entries), vec![false, false]);
+        assert_eq!(empty.dedup(&first.entries).unwrap(), vec![false, false]);
 
         // A fuzzy near-miss agrees with the canonical matcher: same
         // date/amount, lightly-reworded narration is still a duplicate.
@@ -3954,14 +4083,14 @@ mod importer_tests {
         if let wit::Directive::Transaction(t) = &mut reworded[0] {
             t.narration = Some("Coffee Shop purchase".to_string());
         }
-        assert_eq!(held.dedup(&reworded), vec![true, true]);
+        assert_eq!(held.dedup(&reworded).unwrap(), vec![true, true]);
 
         // The WIT contract for `session.dedup` (3.13.0), claim by claim.
         // Held transactions are a multiset: two identical candidates against
         // one held entry flag only the first.
-        let one = SessionState::from_entries(&first.entries[..1]);
+        let one = book(&first.entries[..1]);
         let twice = vec![first.entries[0].clone(), first.entries[0].clone()];
-        assert_eq!(one.dedup(&twice), vec![true, false]);
+        assert_eq!(one.dedup(&twice).unwrap(), vec![true, false]);
         // Another first-posting commodity is a different transaction.
         let mut other_ccy = first.entries[..1].to_vec();
         if let wit::Directive::Transaction(t) = &mut other_ccy[0]
@@ -3969,19 +4098,19 @@ mod importer_tests {
         {
             units.currency = "XYZ".to_string();
         }
-        assert_eq!(one.dedup(&other_ccy), vec![false]);
+        assert_eq!(one.dedup(&other_ccy).unwrap(), vec![false]);
         // A shared `^ofx-`/`^csv-` id link with the same first-posting money
         // flags a candidate whatever its text says.
         let mut linked = first.entries[..1].to_vec();
         if let wit::Directive::Transaction(t) = &mut linked[0] {
             t.links.push("csv-tx1".to_string());
         }
-        let held_linked = SessionState::from_entries(&linked);
+        let held_linked = book(&linked);
         let mut renamed = linked.clone();
         if let wit::Directive::Transaction(t) = &mut renamed[0] {
             t.narration = Some("Completely different text".to_string());
         }
-        assert_eq!(held_linked.dedup(&renamed), vec![true]);
+        assert_eq!(held_linked.dedup(&renamed).unwrap(), vec![true]);
 
         // The extracted entries render to canonical text a host can write
         // into the ledger file.
@@ -4174,7 +4303,10 @@ option \"operating_currency\" \"USD\"
 
         // The shared helper both surfaces route through (CLI report_returns and
         // session.returns), so agreement here == CLI parity, not a self-check.
-        let padded = rustledger_booking::merge_with_padding(&state.directives, state.padding);
+        let padded = rustledger_booking::merge_with_padding(
+            state.require_financial_state().unwrap(),
+            state.padding.clone(),
+        );
         let scope = rustledger_returns::Scope::new(inv, inc);
         let end = "2021-01-01".parse().expect("date");
         let shared = rustledger_query::scope_returns(&padded, &scope, "USD", end)
@@ -4251,12 +4383,7 @@ option \"operating_currency\" \"USD\"
     }
 
     #[test]
-    fn returns_proceeds_over_recovered_load_error() {
-        // Like the CLI report (beancount/fava model), returns does NOT refuse on
-        // a recovered load error — it computes over the held directives, and the
-        // error surfaces separately via info().errors. Here a garbage line is a
-        // recovered parse error with no investment activity, so returns is a clean
-        // (empty) result, not an Err.
+    fn returns_rejects_recovered_parse_error() {
         const PARSE_ERR: &str = "\
 option \"operating_currency\" \"USD\"
 2020-01-01 open Assets:Invest:Broker
@@ -4265,23 +4392,11 @@ this line is not a valid directive @#$
         let state = SessionState::from_source(PARSE_ERR);
         assert!(!state.info().errors.is_empty(), "fixture must load-error");
         let (inv, inc) = scope_args();
-        assert!(
-            state.returns(&inv, &inc, "USD", "2021-01-01").is_ok(),
-            "a recovered parse error must not block the report (errors are in info())"
-        );
+        assert!(state.returns(&inv, &inc, "USD", "2021-01-01").is_err());
     }
 
     #[test]
-    fn returns_tolerates_in_scope_booking_error() {
-        // A booking-FAILED transaction (selling 10 units when only 5 were bought,
-        // empty cost forcing a lot match) is re-merged into the held directives
-        // UN-booked — the common state of imported brokerage data. Returns value
-        // NET UNITS at market (never cost-basis lots), so this must NOT trap and
-        // must NOT refuse the report: the over-sell nets to −5 ACME, valued at the
-        // terminal price (−5 × 120 = −600). The booking error still surfaces via
-        // info().errors; `rledger check` remains the validator (see #1850). Without
-        // the net-units rewrite this native test would ABORT in the lot-matching
-        // booking engine.
+    fn returns_rejects_failed_booking() {
         const OVERSELL: &str = "\
 option \"operating_currency\" \"USD\"
 2020-01-01 open Assets:Invest:Broker
@@ -4300,21 +4415,11 @@ option \"operating_currency\" \"USD\"
             "over-sell must surface as a booking load error"
         );
         let (inv, inc) = scope_args();
-        let r = state
-            .returns(&inv, &inc, "USD", "2021-01-01")
-            .expect("net-units returns tolerate an in-scope over-sell");
-        assert_eq!(r.current_value, "-600", "net −5 ACME × 120");
+        assert!(state.returns(&inv, &inc, "USD", "2021-01-01").is_err());
     }
 
     #[test]
-    fn returns_from_entries_oversell_tolerated_not_traps() {
-        // A `from_entries` session holds directives UN-booked with `errors:
-        // vec![]`, so no load-error guard is involved at all. Returns value net
-        // units at market, so an over-sell (reduce 10 of an empty-cost lot only 5
-        // were bought into) nets to −5 ACME and is valued at the terminal price
-        // (−5 × 120 = −600) — compute_returns, hence returns(), yields a clean Ok,
-        // never a trap or refusal. This native test would abort without the
-        // net-units rewrite (see #1850).
+    fn incomplete_sale_blocks_held_reports() {
         use rustledger_core::{Amount, CostNumber, CostSpec, Number, Posting, Price, Transaction};
         let dt = |m, day| rustledger_core::naive_date(2020, m, day).unwrap();
         let buy = Transaction::new(dt(1, 1), "buy")
@@ -4355,13 +4460,9 @@ option \"operating_currency\" \"USD\"
             .map(|d| super::directive_from_core(d, 0, "<test>"))
             .collect();
         let state = SessionState::from_entries(&wit);
-        // from_entries carries no load errors; net-units tolerance is what matters.
-        assert!(state.info().errors.is_empty());
+        assert!(state.info().errors[0].message.contains("entry 2"));
         let (inv, inc) = scope_args();
-        let r = state
-            .returns(&inv, &inc, "USD", "2020-12-31")
-            .expect("net-units returns tolerate an un-booked from_entries over-sell");
-        assert_eq!(r.current_value, "-600", "net −5 ACME × 120");
+        assert!(state.returns(&inv, &inc, "USD", "2020-12-31").is_err());
     }
 }
 
@@ -4919,18 +5020,15 @@ mod query_file_sources_tests {
     /// bean-query 0.2.0: an Open `auto_accounts` created reports filename
     /// `<auto_accounts>` and its position in the plugin's output as lineno.
     #[test]
-    fn test_query_names_the_plugin_that_created_a_directive() {
+    fn test_query_refuses_plugin_generated_opens() {
         let src = "plugin \"beancount.plugins.auto_accounts\"\n\n2024-01-02 *\n  Assets:Bank     10 USD\n  Equity:Opening\n";
-        let got = rows(&super::query(
-            src,
-            "SELECT filename, lineno FROM #entries WHERE type = 'open' ORDER BY lineno",
-        ));
-        assert_eq!(
-            got,
-            vec![
-                vec!["<auto_accounts>".to_string(), "0".to_string()],
-                vec!["<auto_accounts>".to_string(), "1".to_string()],
-            ]
+        let result = super::query(src, "SELECT filename, lineno FROM #entries");
+        assert!(result.rows.is_empty());
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE"))
         );
     }
 
@@ -4939,7 +5037,7 @@ mod query_file_sources_tests {
     /// placeholder flattened to `<unknown>`, 0. The session's entries keep
     /// that fingerprint.
     #[test]
-    fn test_file_queries_name_the_plugin_that_created_a_directive() {
+    fn test_file_queries_refuse_plugin_generated_opens() {
         let tree = Tree::new("auto-accounts");
         std::fs::write(
             tree.0.join("main.beancount"),
@@ -4947,45 +5045,35 @@ mod query_file_sources_tests {
         )
         .expect("write main");
         let q = "SELECT type, filename, lineno FROM #entries WHERE type = 'open' ORDER BY lineno";
-        let want = vec![
-            vec![
-                "open".to_string(),
-                "<auto_accounts>".to_string(),
-                "0".to_string(),
-            ],
-            vec![
-                "open".to_string(),
-                "<auto_accounts>".to_string(),
-                "1".to_string(),
-            ],
-        ];
-        assert_eq!(rows(&super::query_file(&tree.main(), q)), want);
+        let result = super::query_file(&tree.main(), q);
+        assert!(
+            result.rows.is_empty()
+                && result
+                    .errors
+                    .iter()
+                    .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE"))
+        );
         let batch = super::batch_file(&tree.main(), &[q.to_string()]);
-        assert_eq!(rows(&batch.queries[0]), want);
-        // With a session plugin, which runs on the placeholder locations.
+        assert!(batch.queries.iter().all(|r| r.rows.is_empty()));
         for plugins in [vec![], vec!["noduplicates".to_string()]] {
             let session = super::SessionState::from_file(&tree.main(), false, &plugins);
-            assert_eq!(rows(&session.query(q)), want, "{plugins:?}");
-            let opens: Vec<_> = session
-                .directives
-                .iter()
-                .zip(session.lines.iter().zip(&session.files))
-                .filter(|(d, _)| matches!(d, rustledger_core::Directive::Open(_)))
-                .map(|(_, (line, file))| (*line, file.as_str()))
-                .collect();
-            assert_eq!(opens, vec![(0, "<unknown>"), (0, "<unknown>")]);
+            let result = session.query(q);
+            assert!(
+                result.rows.is_empty()
+                    && result
+                        .errors
+                        .iter()
+                        .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE"))
+            );
+            assert!(session.snapshot.is_none());
+            assert!(session.info().entries.is_empty());
         }
     }
 
-    /// A load error that leaves no existing file unread or unparsed does not
-    /// stop the file queries (`LoadError::blocks_queries`, #2861): a file
-    /// included twice, an include cycle (bean-query reports both as
-    /// `Duplicate filename parsed` and answers), and a glob matching nothing
-    /// are reported beside the rows. So is an include outside the root,
-    /// which refused before 3.17.0: it is left unread and the query answers
-    /// without it (bean-query does not confine, and reads it).
+    /// The duplicate file is complete. Cycles, missing and denied inputs
+    /// leave no snapshot, including on the batch and held-session APIs.
     #[test]
-    fn test_file_queries_answer_over_a_complete_ledger_load_error() {
+    fn file_queries_require_complete_includes() {
         let opens = "2024-01-01 open Assets:Bank\n2024-01-01 open Equity:Opening\n";
         let txn = "2024-01-02 *\n  Assets:Bank     10 USD\n  Equity:Opening\n";
         let cases = [
@@ -5025,7 +5113,11 @@ mod query_file_sources_tests {
                     .iter()
                     .map(|row| row.iter().map(cell).collect())
                     .collect();
-                assert_eq!(got, expected(&tree), "{tag}");
+                if tag == "duplicate" {
+                    assert_eq!(got, expected(&tree), "{tag}");
+                } else {
+                    assert!(got.is_empty() && result.columns.is_empty(), "{tag}");
+                }
             };
             answered(&super::query_file(&tree.main(), Q));
             let batch = super::batch_file(&tree.main(), &[Q.to_string()]);
@@ -5044,7 +5136,7 @@ mod query_file_sources_tests {
         .expect("write main");
         let answered = super::query_file(&tree.main(), Q);
         assert!(
-            !answered.rows.is_empty()
+            answered.rows.is_empty()
                 && answered
                     .errors
                     .iter()
@@ -5506,21 +5598,23 @@ mod check_parity {
     /// of the text, as WASM reads it (#2935). The span used to be mapped to
     /// whatever line of the source its offset fell on.
     #[test]
-    fn test_a_plugin_directives_finding_maps_to_no_source_line() {
+    fn test_refused_balance_points_to_plugin_line() {
         const SOURCE: &str = "plugin \"beancount.plugins.check_closing\"\n\
              2024-01-01 open Assets:A\n\
              2024-01-01 open Income:X\n\
              2024-01-02 * \"x\"\n  Assets:A  10 USD\n    closing: TRUE\n  Income:X\n";
         let validated = super::validate(SOURCE);
-        let balance = validated
+        let error = validated
             .errors
             .iter()
-            .find(|e| e.message.starts_with("Balance failed for Assets:A"))
-            .unwrap_or_else(|| panic!("check_closing's balance fails: {:?}", validated.errors));
-        assert_eq!(
-            (balance.line, balance.filename.as_deref()),
-            (None, None),
-            "{balance:?}"
+            .find(|e| e.code.as_deref() == Some("PLUGIN_WRITE"))
+            .unwrap();
+        assert_eq!(error.line, Some(1));
+        assert!(
+            !validated
+                .errors
+                .iter()
+                .any(|e| e.code.as_deref() == Some("E2001"))
         );
     }
 
@@ -5634,7 +5728,8 @@ mod check_parity {
             let codes: Vec<(Option<&str>, Option<u32>)> =
                 errors.iter().map(|e| (e.code.as_deref(), e.line)).collect();
             assert!(
-                codes.contains(&(Some("E8005"), None)) || codes.contains(&(Some("E8004"), None)),
+                codes.contains(&(Some("E8005"), Some(1)))
+                    || codes.contains(&(Some("E8004"), Some(1))),
                 "{surface}: the plugin error: {errors:?}"
             );
             assert_eq!(
@@ -5869,5 +5964,227 @@ mod surface_agreement {
             let loaded = super::load_file(path, false, &[], false);
             check(case, "load-file", &loaded.errors);
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_regressions {
+    use super::{SessionState, load, load_file, wit};
+
+    const TRADE: &str = r#"2024-01-01 open Assets:A BTC "FIFO"
+2024-01-01 open Assets:Cash EUR
+2024-01-01 open Income:Gain EUR
+2025-01-01T10:00:00Z * "Buy"
+  event_id: "purchase"
+  Assets:A 1 BTC {10 EUR}
+  Assets:Cash
+2025-01-02T10:00:00Z * "Sell"
+  Assets:A -1 BTC {} @ 100 EUR
+  Assets:Cash 100 EUR
+  Income:Gain
+"#;
+
+    #[test]
+    fn rebook_a_correction_before_checking_the_balance() {
+        let mut v = load(TRADE, "book.bean", false);
+        let wit::Directive::Transaction(tx) = &mut v.entries[3] else {
+            panic!("purchase")
+        };
+        tx.postings[0].cost.as_mut().unwrap().number = Some(wit::CostNumber::PerUnit("15".into()));
+        let edited = SessionState::from_entries_with_options(&v.entries, v.options.clone());
+        assert!(
+            edited.info().errors.is_empty(),
+            "{:?}",
+            edited.info().errors
+        );
+        let text = edited.format().unwrap();
+        assert!(
+            text.contains("-85 EUR") && text.contains("-15 EUR"),
+            "{text}"
+        );
+        let wit::Directive::Transaction(tx) = &mut v.entries[3] else {
+            panic!("purchase")
+        };
+        tx.postings[1].units.as_mut().unwrap().number = "-12".into();
+        let invalid = SessionState::from_entries_with_options(&v.entries, v.options);
+        assert!(invalid.info().entries.is_empty());
+        assert!(
+            invalid
+                .info()
+                .errors
+                .iter()
+                .any(|e| e.code.as_deref() == Some("E3001"))
+        );
+    }
+
+    #[test]
+    fn invalid_or_shared_roots_block_all_snapshots() {
+        for root in ["invalid", "Assets"] {
+            let mut v = load(TRADE, "book.bean", false);
+            v.options.name_income = root.into();
+            let text = format!("option \"name_income\" \"{root}\"\n{TRADE}");
+            for session in [
+                SessionState::from_source(&text),
+                SessionState::from_entries_with_options(&v.entries, v.options),
+            ] {
+                let info = session.info();
+                assert!(info.entries.is_empty() && session.format().is_err());
+                assert!(session.query("BALANCES").rows.is_empty());
+                assert_eq!(
+                    info.errors
+                        .iter()
+                        .filter(|e| e.code.as_deref() == Some("E7008"))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_checks_run_once_even_after_a_journal_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checks.bean");
+        let text = format!("plugin \"check_commodity\"\n{TRADE}");
+        std::fs::write(&path, &text).unwrap();
+        let file = path.to_str().unwrap();
+        let count = load(&text, file, false).errors.len();
+        assert!(count > 0);
+        let repeated = vec!["check_commodity".into(), "check_commodity".into()];
+        let session = SessionState::from_file(file, false, &repeated);
+        let v = session.info();
+        assert_eq!(v.errors.len(), count);
+        assert_eq!(load_file(file, false, &repeated, false).errors.len(), count);
+        let replay = SessionState::from_entries_with_options(&v.entries, v.options);
+        assert_eq!(replay.info().errors.len(), count);
+        let write = vec!["implicit_prices".into()];
+        for bad in [
+            load_file(file, false, &write, false),
+            SessionState::from_file(file, false, &write).info(),
+        ] {
+            assert!(bad.entries.is_empty());
+            assert!(
+                bad.errors
+                    .iter()
+                    .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE"))
+            );
+        }
+    }
+
+    #[test]
+    fn typed_prices_cannot_reverse_a_cash_flow() {
+        let mut v = load(
+            "2024-01-01 open Assets:A BTC\n2024-01-01 open Assets:Cash EUR\n2025-01-01 * \"exchange\"\n  Assets:A 3 BTC @ 20 EUR\n  Assets:Cash\n",
+            "book.bean",
+            false,
+        );
+        let wit::Directive::Transaction(tx) = &mut v.entries[2] else {
+            panic!("expected exchange")
+        };
+        tx.postings[0].price.as_mut().unwrap().number = "-20".into();
+        let z = SessionState::from_entries_with_options(&v.entries, v.options);
+        assert!(z.info().entries.is_empty() && z.query("BALANCES").rows.is_empty());
+        assert!(
+            z.info()
+                .errors
+                .iter()
+                .any(|e| e.message.contains("negative prices"))
+        );
+    }
+
+    #[test]
+    fn conflicting_accounts_keep_their_diagnostics_without_exposing_entries() {
+        for (extra, code) in [
+            ("2025-02-01 open Assets:A BTC", "E1002"),
+            (
+                "2025-02-01 close Assets:A\n2025-02-02 close Assets:A",
+                "E1003",
+            ),
+        ] {
+            let source = format!("{TRADE}{extra}\n");
+            let direct = load(&source, "book.bean", false);
+            let session = SessionState::from_source(&source);
+            for result in [direct, session.info()] {
+                assert!(result.entries.is_empty());
+                assert_eq!(
+                    result
+                        .errors
+                        .iter()
+                        .filter(|e| e.code.as_deref() == Some(code))
+                        .count(),
+                    1
+                );
+            }
+            assert!(session.query("BALANCES").rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_balance_allows_diagnosis_but_blocks_reports() {
+        let source = format!("{TRADE}2025-01-03 balance Assets:A 1 BTC\n");
+        let s = SessionState::from_source(&source);
+        let v = s.info();
+        let typed = SessionState::from_entries_with_options(&v.entries, v.options);
+        for state in [s, typed] {
+            assert!(!state.query("BALANCES").rows.is_empty());
+            assert!(
+                state
+                    .returns(&["Assets:A".into()], &[], "EUR", "2025-01-03")
+                    .err()
+                    .unwrap()
+                    .contains("E2001")
+            );
+            assert!(
+                state
+                    .budget("2025-01-01", "2025-02-01", false, "")
+                    .err()
+                    .unwrap()
+                    .contains("E2001")
+            );
+            assert!(
+                state
+                    .clamp("2025-01-01", "2025-02-01")
+                    .err()
+                    .unwrap()
+                    .contains("E2001")
+            );
+        }
+    }
+
+    #[test]
+    fn host_checks_distinguish_runtimes_and_coalesce_native_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.bean");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, format!("plugin \"python:implicit_prices\"\n{TRADE}")).unwrap();
+        let names = ["implicit_prices".to_string()];
+        for result in [
+            load_file(file, false, &names, false),
+            SessionState::from_file(file, false, &names).info(),
+        ] {
+            assert!(
+                result
+                    .errors
+                    .iter()
+                    .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE"))
+            );
+            assert!(result.entries.is_empty());
+            assert_eq!(result.options.checks.len(), 2);
+        }
+        let src = format!("plugin \"beancount.plugins.check_commodity\"\n{TRADE}");
+        std::fs::write(&path, &src).unwrap();
+        let single = load(&src, "test.bean", false);
+        assert!(!single.errors.is_empty());
+        let state = SessionState::from_file(file, false, &["check_commodity".into()]);
+        let v = state.info();
+        assert_eq!(v.errors.len(), single.errors.len());
+        assert_eq!(v.options.checks.len(), 1);
+        assert_eq!(
+            SessionState::from_entries_with_options(&v.entries, v.options)
+                .info()
+                .errors
+                .len(),
+            single.errors.len()
+        );
     }
 }

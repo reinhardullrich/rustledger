@@ -594,6 +594,16 @@ pub fn feed_to_entries(
                     MetaValue::Bool(true),
                 );
             }
+            // Retain original instants separately. A bank statement's posting
+            // date stays the reconciliation date, even in a different report zone.
+            for (key, moment) in [
+                ("source_posted", t.posted),
+                ("source_transacted", t.transacted),
+            ] {
+                if let Some(rustledger_core::Moment::Instant(ts)) = moment {
+                    txn.meta.insert(key, MetaValue::String(ts.to_string()));
+                }
+            }
             let mut directive = Directive::Transaction(txn);
             let fields = crate::imported_text::neutralize_directive(&mut directive);
             if !fields.is_empty() {

@@ -404,14 +404,7 @@ fn document_discovery_walks_files_then_subdirectories_by_name() {
 /// `zerosum` matches its accounts in the order the config lists them, as
 /// `beancount_reds_plugins` walks its `zerosum_accounts` dict (#2625).
 ///
-/// `Assets:ZA`'s matches are renamed to `Assets:ZB`, itself a zerosum account
-/// listed after it, so they are then matched again under `Assets:ZB` and end
-/// in `Assets:ZB-Matched` with `Assets:ZB`'s own postings. Matching `Assets:ZB`
-/// first would leave `Assets:ZA`'s postings in `Assets:ZB`, unmatched.
-///
-/// beancount 3.2 with `beancount_reds_plugins` zerosum puts all four postings
-/// in `Assets:ZB-Matched` too (it moves each rewritten posting to the end of
-/// its transaction, a known divergence documented in `zerosum.rs`).
+/// Matching across two configured accounts must never rewrite either account.
 #[test]
 fn zerosum_matches_accounts_in_config_order() {
     let dir = tempfile::tempdir().expect("create ledger dir");
@@ -430,6 +423,10 @@ fn zerosum_matches_accounts_in_config_order() {
             .flat_map(|t| t.postings.iter().map(|p| p.account.to_string()))
             .filter(|a| a != "Assets:Cash")
             .collect();
-        assert_eq!(accounts, ["Assets:ZB-Matched"; 4]);
+        assert_eq!(
+            accounts,
+            ["Assets:ZA", "Assets:ZB", "Assets:ZA", "Assets:ZB"]
+        );
+        assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
     }
 }

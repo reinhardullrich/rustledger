@@ -14,7 +14,12 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-const LEDGER: &str = r#"plugin "beancount.plugins.implicit_prices"
+const LEDGER: &str = r#"2020-01-02 price STK 5 USD
+2020-02-01 price STK 7 USD
+2020-03-01 price STK 6 USD
+2020-04-01 price STK 8 USD
+2020-05-01 price STK 5 EUR
+2020-06-01 price STK 9 EUR
 
 2020-01-01 open Assets:S
 2020-01-01 open Assets:C
@@ -65,7 +70,7 @@ fn query_csv(bin: &Path, file: &Path, bql: &str) -> String {
 }
 
 #[test]
-fn test_price_column_and_implicit_prices_take_the_cost_currency() {
+fn test_price_column_and_written_prices_take_the_cost_currency() {
     let bin = common::rledger_binary();
     let mut f = tempfile::Builder::new()
         .suffix(".beancount")

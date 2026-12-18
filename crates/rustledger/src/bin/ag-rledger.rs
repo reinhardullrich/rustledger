@@ -121,6 +121,10 @@ async fn handler_panic(args: Vec<String>, error: tokio::task::JoinError) -> agcl
 /// command that is neither offered here nor listed in this table (#2567).
 const UNSUPPORTED_COMMANDS: &[(&str, &str)] = &[
     (
+        "assign-ids",
+        "use rledger assign-ids to save a new local journal copy for review",
+    ),
+    (
         "completions",
         "it writes a shell completion script, which is for an interactive shell, not an agent",
     ),
@@ -561,7 +565,7 @@ fn report_usage() -> &'static str {
         .get_or_init(|| {
             format!(
                 "ag-rledger report [<file>] <report> [--file <file>] [--format <format>] [-f <format>] \
-             [--verbose] [-v] [--no-cache]  |  report-specific flags \u{2014} {}",
+             [--verbose] [-v] [--no-cache] [--timezone <tz>]  |  report-specific flags \u{2014} {}",
                 report_flag_usage()
             )
         })
@@ -627,6 +631,7 @@ fn report_command(name: &'static str, description: &'static str) -> Command {
                 run_buffered_with_warnings("report", |out, warnings, err| {
                     rustledger::cmd::report_cmd::run_with_writer(
                         &file,
+                        args.timezone.as_deref(),
                         &args.report,
                         args.verbose,
                         args.no_cache,
@@ -1648,6 +1653,7 @@ fn build_format_args(req: &Req<'_>) -> Result<rustledger::cmd::format::Args, Com
 
 /// `report`'s arguments, before the config fills in what they leave out.
 struct ReportArgs {
+    timezone: Option<String>,
     /// The ledger, when named (`--file` or a leading positional); `None`
     /// falls back to the config's default file.
     file: Option<PathBuf>,
@@ -1699,6 +1705,7 @@ fn build_report_args(req: &Req<'_>) -> Result<ReportArgs, CommandError> {
         .map(report_format)
         .transpose()?;
     Ok(ReportArgs {
+        timezone: flag(req, "timezone", None).map(str::to_owned),
         file,
         report,
         verbose: bool_flag(req, "verbose", Some("v")),
@@ -3062,6 +3069,7 @@ const COMMAND_NAMES: &[&str] = &[
     "merge",
     "verify",
     "settle",
+    "assign-ids",
     "completions",
 ];
 
@@ -3624,9 +3632,9 @@ mod tests {
     #[test]
     fn test_multi_value_flags_cover_every_rledger_list_flag() {
         let definitions = rledger_definitions();
-        // `compat` and `completions` are defined in the `rledger` binary,
-        // out of reach here; neither takes a list.
-        let unreachable = ["compat", "completions"];
+        // These commands are defined directly in the rledger binary.
+        // None of them takes a list.
+        let unreachable = ["assign-ids", "compat", "completions"];
         let covered: BTreeSet<&str> = definitions
             .iter()
             .flat_map(|(names, _)| names.iter().copied())

@@ -3142,6 +3142,7 @@ name = "rustledger-importer"
 version = "0.25.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "csv",
  "format_num_pattern",
  "jiff",

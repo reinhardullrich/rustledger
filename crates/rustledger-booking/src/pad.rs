@@ -901,7 +901,7 @@ pub fn process_pads(directives: &[Directive], padding: Padding) -> PadResult {
 /// For a caller whose directives are not a `&[Directive]`, such as
 /// [`pad_view`], so it need not copy each one into a slice to compute the
 /// padding.
-fn process_pads_by_ref<'a>(
+pub fn process_pads_by_ref<'a>(
     directives: impl Iterator<Item = &'a Directive>,
     padding: Padding,
 ) -> PadResult {
@@ -1197,8 +1197,8 @@ pub fn merge_with_padding_owned(directives: Vec<Directive>, padding: Padding) ->
 /// transaction and shift every running balance after it, which is exactly the
 /// regression described above.
 ///
-/// This is the single source of truth for pad placement, and [`pad_view`]
-/// its one caller. It is generic because the views have three element
+/// This is the single source of truth for pad placement, including the loader’s
+/// precomputed accounting adjustments. It is generic because the views have three element
 /// types: `Directive`, [`Spanned<Directive>`], and `rustledger-ffi-wasi`'s
 /// `(Directive, tag)` pairs. Each once open-coded the rule, and two of the
 /// copies were still prepending when it last changed; all now reach it
@@ -1221,7 +1221,7 @@ pub fn merge_with_padding_owned(directives: Vec<Directive>, padding: Padding) ->
 /// `test_merge_padding_into_sorted_matches_one_by_one_insert` pins the
 /// equivalence against the old algorithm.
 #[must_use]
-fn merge_padding_into_sorted<T, F>(sorted: Vec<T>, mut synths: Vec<T>, date_of: F) -> Vec<T>
+pub fn merge_padding_into_sorted<T, F>(sorted: Vec<T>, mut synths: Vec<T>, date_of: F) -> Vec<T>
 where
     F: Fn(&T) -> NaiveDate,
 {

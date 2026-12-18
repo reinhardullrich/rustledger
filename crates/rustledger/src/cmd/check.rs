@@ -69,6 +69,35 @@ pub struct JsonDiagnostic {
     pub context: Option<String>,
 }
 
+impl JsonDiagnostic {
+    fn ledger(
+        err: &rustledger_loader::LedgerError,
+        main_file: &str,
+        (end_line, end_column): (usize, usize),
+    ) -> Self {
+        Self {
+            file: err
+                .location
+                .as_ref()
+                .map_or_else(|| main_file.to_owned(), |l| l.file.display().to_string()),
+            line: err.location.as_ref().map_or(1, |l| l.line),
+            column: err.location.as_ref().map_or(1, |l| l.column),
+            end_line,
+            end_column,
+            severity: match err.severity {
+                rustledger_loader::ErrorSeverity::Error => "error",
+                rustledger_loader::ErrorSeverity::Warning => "warning",
+            }
+            .to_owned(),
+            phase: err.phase.clone(),
+            code: err.code.clone(),
+            message: err.message.clone(),
+            hint: err.hint.clone(),
+            context: None,
+        }
+    }
+}
+
 /// JSON output structure for all diagnostics.
 #[derive(Debug, Serialize)]
 pub struct JsonOutput {
@@ -124,8 +153,7 @@ pub struct Args {
     #[arg(long, value_name = "CACHE_FILE", hide = true)]
     pub cache_filename: Option<PathBuf>,
 
-    /// Implicitly enable beancount's auto plugins (`auto_accounts`, then
-    /// `implicit_prices`), as `bean-check --auto` does
+    /// Check for automatic opens and prices. Proposed edits fail with PLUGIN_WRITE
     #[arg(short = 'a', long)]
     pub auto: bool,
 
@@ -134,7 +162,7 @@ pub struct Args {
     #[arg(long = "plugin", value_name = "WASM_FILE")]
     pub plugins: Vec<PathBuf>,
 
-    /// Run built-in native plugins (e.g., `implicit_prices`, `check_commodity`)
+    /// Run read-only checks (e.g., `noduplicates`, `check_commodity`)
     #[arg(long = "native-plugin", value_name = "NAME")]
     pub native_plugins: Vec<String>,
 
@@ -527,8 +555,15 @@ fn check<W: Write>(
 
     // The parse errors were taken out above; the other load errors go to
     // `process`, which reports them.
-    let ledger = rustledger_loader::process(load_result, &load_options)
-        .with_context(|| "processing pipeline failed")?;
+    // The diagnostic loader preserves load findings alongside a fatal BOOK
+    // error and discards the partial ledger. Never run more plugins on it.
+    let ledger = rustledger_loader::process_for_diagnostics(load_result, &load_options)
+        .context("processing pipeline failed")?;
+    let aborted = ledger.directives.is_empty()
+        && ledger
+            .errors
+            .iter()
+            .any(rustledger_loader::LedgerError::is_booking_failure);
 
     // `@@`→`@` price normalization is done in the loader's `finalize` phase (the
     // shared pipeline), so `ledger.directives` is already normalized — every
@@ -557,11 +592,15 @@ fn check<W: Write>(
         // success for a broken file — and `--exclude-rules` in CI would then
         // hide exactly what CI is for.
         let shown = rules.keep(&err.code);
-        let severity_str = match err.severity {
-            rustledger_loader::ErrorSeverity::Error => "error",
-            rustledger_loader::ErrorSeverity::Warning => "warning",
-        };
-
+        match (err.severity, err.phase.as_str()) {
+            (rustledger_loader::ErrorSeverity::Error, "parse") => {
+                parse_error_count += 1;
+            }
+            (rustledger_loader::ErrorSeverity::Error, "validate") => {
+                validate_error_count += 1;
+            }
+            _ => {}
+        }
         if json_mode && shown {
             // Compute end line/column from the error's byte span when
             // available, so multi-line directives (e.g. an unbalanced
@@ -574,32 +613,11 @@ fn check<W: Write>(
                 .zip(err.file_id)
                 .and_then(|((_, end), fid)| source_map.get(fid as usize).map(|f| f.line_col(end)))
                 .unwrap_or(fallback_end);
-            diagnostics.push(JsonDiagnostic {
-                file: err
-                    .location
-                    .as_ref()
-                    .map_or_else(|| main_file_str.clone(), |l| l.file.display().to_string()),
-                line: err.location.as_ref().map_or(1, |l| l.line),
-                column: err.location.as_ref().map_or(1, |l| l.column),
-                end_line,
-                end_column,
-                severity: severity_str.to_string(),
-                phase: err.phase.clone(),
-                code: err.code.clone(),
-                message: err.message.clone(),
-                hint: err.hint.clone(),
-                context: None,
-            });
-
-            match (err.severity, err.phase.as_str()) {
-                (rustledger_loader::ErrorSeverity::Error, "parse") => {
-                    parse_error_count += 1;
-                }
-                (rustledger_loader::ErrorSeverity::Error, "validate") => {
-                    validate_error_count += 1;
-                }
-                _ => {}
-            }
+            diagnostics.push(JsonDiagnostic::ledger(
+                err,
+                &main_file_str,
+                (end_line, end_column),
+            ));
         } else if !args.quiet && shown {
             // When the error carries span+file_id and we can resolve the
             // source, render via miette so the user gets a snippet of the
@@ -629,7 +647,7 @@ fn check<W: Write>(
     // File-declared plugins (native, WASM, Python) are all handled by
     // process::process(). Only CLI --plugin flags need post-process handling.
     #[cfg(feature = "python-plugin-wasm")]
-    if !args.plugins.is_empty() {
+    if !aborted && !args.plugins.is_empty() {
         let wrappers: Vec<_> = spanned_directives
             .iter()
             .map(|s| rustledger_plugin::directive_to_wrapper(&s.value))
@@ -774,7 +792,7 @@ fn check<W: Write>(
     // here only for the other cfg branch.
     #[cfg(not(feature = "python-plugin-wasm"))]
     let mut warning_count = warning_count;
-    if args.lints.contains(&LintName::Transfers) {
+    if !aborted && args.lints.contains(&LintName::Transfers) {
         // Pair each core directive with its source location (no `DirectiveWrapper`
         // deep clone — the directive is borrowed, only the location is owned).
         let located: Vec<rustledger_ops::transfer::LocatedDirective<'_>> = spanned_directives

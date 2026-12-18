@@ -146,9 +146,9 @@ fn test_lint_linked_transit_matches_cli_and_accepts_repeated_accounts() {
     let file = write_fixture(
         tmp.path(),
         "transfer.beancount",
-        "2000-01-01 open Assets:Transit\n2000-01-01 open Assets:Cash\n\
-         2024-01-01 * \"first\" ^xfer-demo\n  Assets:Transit 100 USD\n  Assets:Cash -100 USD\n\
-         2024-01-02 * \"second\" ^xfer-demo\n  Assets:Transit -90 USD\n  Assets:Cash 90 USD\n",
+        "2000-01-01 open Assets:Clearing\n2000-01-01 open Assets:Cash\n\
+         2024-01-01 * \"first\" ^xfer-demo\n  Assets:Clearing 100 USD\n  Assets:Cash -100 USD\n\
+         2024-01-02 * \"second\" ^xfer-demo\n  Assets:Clearing -90 USD\n  Assets:Cash 90 USD\n",
     );
     let file = file.to_str().unwrap();
     let args = [
@@ -160,7 +160,7 @@ fn test_lint_linked_transit_matches_cli_and_accepts_repeated_accounts() {
         "--account",
         "Assets:Other",
         "--account",
-        "Assets:Transit",
+        "Assets:Clearing",
         "--format",
         "json",
     ];
@@ -186,8 +186,8 @@ fn test_lint_linked_transit_reports_configuration_warnings() {
     let file = write_fixture(
         tmp.path(),
         "transfer.beancount",
-        "2000-01-01 open Assets:Transit\n2000-01-01 open Assets:Cash\n\
-         2024-01-01 * \"first\" ^xfer-demo\n  Assets:Transit 100 USD\n  Assets:Cash -100 USD\n",
+        "2000-01-01 open Assets:Clearing\n2000-01-01 open Assets:Cash\n\
+         2024-01-01 * \"first\" ^xfer-demo\n  Assets:Clearing 100 USD\n  Assets:Cash -100 USD\n",
     );
     let file = file.to_str().unwrap();
     let (code, envelope, _) = run_in(
@@ -199,7 +199,7 @@ fn test_lint_linked_transit_reports_configuration_warnings() {
             "--link-prefix",
             "^transfer-",
             "--account",
-            "Assets:Transitt",
+            "Assets:Clearingg",
         ],
     );
     assert_eq!(code, 0, "{envelope}");
@@ -219,7 +219,7 @@ fn test_lint_linked_transit_reports_configuration_warnings() {
         "{envelope}"
     );
     assert_eq!(
-        envelope["result"]["warnings"][1]["account"], "Assets:Transitt",
+        envelope["result"]["warnings"][1]["account"], "Assets:Clearingg",
         "{envelope}"
     );
 
@@ -2712,8 +2712,8 @@ fn test_lint_linked_transit_warnings_carry_their_location() {
     let file = write_fixture(
         tmp.path(),
         "transfer.beancount",
-        "2000-01-01 open Assets:Transit\n2000-01-01 open Assets:Cash\n\
-         2024-01-01 * \"unrelated\"\n  Assets:Cash -1 USD\n  Assets:Transit 2 USD\n",
+        "2000-01-01 open Assets:Clearing\n2000-01-01 open Assets:Cash\n\
+         2024-01-01 * \"unrelated\"\n  Assets:Cash -1 USD\n  Assets:Clearing 2 USD\n",
     );
     let file = file.to_str().unwrap();
     let (code, envelope, _) = run_in(
@@ -2725,7 +2725,7 @@ fn test_lint_linked_transit_warnings_carry_their_location() {
             "--link-prefix",
             "xfer-",
             "--account",
-            "Assets:Transit",
+            "Assets:Clearing",
         ],
     );
     assert_eq!(code, 0, "{envelope}");
@@ -2753,9 +2753,9 @@ fn test_lint_linked_transit_fail_on_exits_one_like_check() {
     let file = write_fixture(
         tmp.path(),
         "transfer.beancount",
-        "2000-01-01 open Assets:Transit\n2000-01-01 open Assets:Cash\n\
-         2024-01-01 * \"first\" ^xfer-demo\n  Assets:Transit 100 USD\n  Assets:Cash -100 USD\n\
-         2024-01-02 * \"second\" ^xfer-demo\n  Assets:Transit -90 USD\n  Assets:Cash 90 USD\n",
+        "2000-01-01 open Assets:Clearing\n2000-01-01 open Assets:Cash\n\
+         2024-01-01 * \"first\" ^xfer-demo\n  Assets:Clearing 100 USD\n  Assets:Cash -100 USD\n\
+         2024-01-02 * \"second\" ^xfer-demo\n  Assets:Clearing -90 USD\n  Assets:Cash 90 USD\n",
     );
     let file = file.to_str().unwrap();
     let base = [
@@ -2765,7 +2765,7 @@ fn test_lint_linked_transit_fail_on_exits_one_like_check() {
         "--link-prefix",
         "xfer-",
         "--account",
-        "Assets:Transit",
+        "Assets:Clearing",
     ];
     for (extra, expected) in [
         (vec![], 0),
@@ -2809,13 +2809,13 @@ fn test_lint_linked_transit_exits_two_when_it_cannot_answer() {
     let plugin = write_fixture(
         tmp.path(),
         "plugin.beancount",
-        "plugin \"no.such.plugin_xyz\"\n2000-01-01 open Assets:Transit\n",
+        "plugin \"no.such.plugin_xyz\"\n2000-01-01 open Assets:Clearing\n",
     );
     let good = write_fixture(
         tmp.path(),
         "good.beancount",
-        "2000-01-01 open Assets:Transit\n2000-01-01 open Assets:Cash\n\
-         2024-01-01 * \"first\" ^xfer-demo\n  Assets:Transit 100 USD\n  Assets:Cash -100 USD\n",
+        "2000-01-01 open Assets:Clearing\n2000-01-01 open Assets:Cash\n\
+         2024-01-01 * \"first\" ^xfer-demo\n  Assets:Clearing 100 USD\n  Assets:Cash -100 USD\n",
     );
     let missing = tmp.path().join("missing.beancount");
     let lint = |file: &std::path::Path, account: &str| {
@@ -2836,9 +2836,9 @@ fn test_lint_linked_transit_exits_two_when_it_cannot_answer() {
         (cli, envelope)
     };
     for (file, account) in [
-        (missing.as_path(), "Assets:Transit"),
-        (broken.as_path(), "Assets:Transit"),
-        (plugin.as_path(), "Assets:Transit"),
+        (missing.as_path(), "Assets:Clearing"),
+        (broken.as_path(), "Assets:Clearing"),
+        (plugin.as_path(), "Assets:Clearing"),
         (good.as_path(), "Transit"),
     ] {
         let (cli, envelope) = lint(file, account);
@@ -2846,7 +2846,7 @@ fn test_lint_linked_transit_exits_two_when_it_cannot_answer() {
         assert_eq!(envelope["ok"], false, "{}: {envelope}", file.display());
     }
     // A finding under --fail-on is 1, and ok.
-    let (cli, envelope) = lint(&good, "Assets:Transit");
+    let (cli, envelope) = lint(&good, "Assets:Clearing");
     assert_eq!(cli, 1, "{envelope}");
     assert_eq!(envelope["ok"], true, "{envelope}");
 }

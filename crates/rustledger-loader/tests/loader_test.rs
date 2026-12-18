@@ -1429,106 +1429,44 @@ fn test_document_discovery_unknown_account_warns_not_errors() {
 // Plugin execution through process::process() pipeline (Issue #788)
 // ============================================================================
 
-/// Test that plugins declared in a beancount file execute through the
-/// process.rs pipeline and their output is visible in the Ledger.
-///
-/// `auto_accounts` should synthesize Open directives for all implicitly-used
-/// accounts. Without the plugin, these accounts would have no opens.
+/// Automatic opens cannot affect account validation or lot matching.
 #[test]
 fn test_plugin_execution_auto_accounts() {
     use rustledger_loader::{LoadOptions, load};
-
     let path = fixtures_path("auto_accounts_plugin.beancount");
-    let ledger = load(&path, &LoadOptions::default()).expect("should load file with plugin");
-
-    // The file has NO explicit open directives — auto_accounts should
-    // generate them for Assets:Bank:Checking, Income:Salary, Expenses:Food.
-    let opens: Vec<_> = ledger
-        .directives
-        .iter()
-        .filter_map(|d| {
-            if let rustledger_core::Directive::Open(o) = &d.value {
-                Some(o.account.to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    assert!(
-        opens.iter().any(|a| a == "Assets:Bank:Checking"),
-        "auto_accounts should generate Open for Assets:Bank:Checking. Opens: {opens:?}"
-    );
-    assert!(
-        opens.iter().any(|a| a == "Income:Salary"),
-        "auto_accounts should generate Open for Income:Salary. Opens: {opens:?}"
-    );
-    assert!(
-        opens.iter().any(|a| a == "Expenses:Food"),
-        "auto_accounts should generate Open for Expenses:Food. Opens: {opens:?}"
-    );
-
-    // Validation should pass (no E1001 errors) since opens are auto-generated.
-    let validation_errors: Vec<_> = ledger.errors.iter().filter(|e| e.code == "E1001").collect();
-    assert!(
-        validation_errors.is_empty(),
-        "auto_accounts should prevent E1001 (account not opened). Got: {validation_errors:?}"
-    );
+    let ledger = load(&path, &LoadOptions::default()).unwrap();
+    let control = load(
+        &path,
+        &LoadOptions {
+            run_plugins: false,
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ledger.directives, control.directives);
+    assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
+    assert!(ledger.errors.iter().any(|e| e.code == "E1001"));
+    assert!(!ledger.errors.iter().any(|e| e.is_booking_failure()));
 }
 
-/// Test the interaction between booking and plugins: booking runs first,
-/// then plugins see booked transactions.
-///
-/// With FIFO booking + `auto_accounts`: the sell transaction should match
-/// lot 1 (FIFO) without ambiguity, and `auto_accounts` should generate
-/// opens for the implicitly-used accounts.
+/// Automatic opens cannot affect account validation or lot matching.
 #[test]
 fn test_plugin_and_booking_interaction() {
     use rustledger_loader::{LoadOptions, load};
-
     let path = fixtures_path("fifo_with_plugin.beancount");
-    let ledger = load(&path, &LoadOptions::default()).expect("should load FIFO + plugin file");
-
-    // auto_accounts should have generated opens
-    let opens: Vec<_> = ledger
-        .directives
-        .iter()
-        .filter_map(|d| {
-            if let rustledger_core::Directive::Open(o) = &d.value {
-                Some(o.account.to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    assert!(
-        opens.iter().any(|a| a == "Assets:Stock"),
-        "auto_accounts should generate Open for Assets:Stock. Opens: {opens:?}"
-    );
-    assert!(
-        opens.iter().any(|a| a == "Assets:Cash"),
-        "auto_accounts should generate Open for Assets:Cash. Opens: {opens:?}"
-    );
-
-    // FIFO booking should have resolved the sell without ambiguity error.
-    // The sell is -5 CORP {} which should match lot 1 (cost 1 USD) under FIFO.
-    let booking_errors: Vec<_> = ledger
-        .errors
-        .iter()
-        .filter(|e| e.message.contains("ambiguous"))
-        .collect();
-    assert!(
-        booking_errors.is_empty(),
-        "FIFO booking should resolve sell without ambiguity. Errors: {booking_errors:?}"
-    );
-
-    // No validation errors expected (auto_accounts generates opens, FIFO resolves lots)
-    assert!(
-        ledger.errors.is_empty(),
-        "No errors expected with FIFO + auto_accounts. Got: {:?}",
-        ledger.errors
-    );
+    let ledger = load(&path, &LoadOptions::default()).unwrap();
+    let control = load(
+        &path,
+        &LoadOptions {
+            run_plugins: false,
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ledger.directives, control.directives);
+    assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
+    assert!(ledger.errors.iter().any(|e| e.code == "E1001"));
+    assert!(!ledger.errors.iter().any(|e| e.is_booking_failure()));
 }
 
 /// Test that unknown plugin names are gracefully skipped without crashing.
@@ -1559,19 +1497,14 @@ fn test_unknown_plugin_skipped_gracefully() {
     );
 }
 
-/// Test that plugin-synthesized directives are visible in the `Ledger`.
-/// This verifies that the directive conversion round-trip (`Directive` →
-/// `DirectiveWrapper` → `Directive`) preserves the synthesized data.
+/// Only the two written transactions survive.
 #[test]
-fn test_plugin_output_directives_visible_in_ledger() {
+fn test_plugin_output_cannot_add_directives() {
     use rustledger_loader::{LoadOptions, load};
 
     let path = fixtures_path("auto_accounts_plugin.beancount");
     let ledger = load(&path, &LoadOptions::default()).expect("should load");
 
-    // Count directives: the file has 2 transactions. auto_accounts should
-    // add 3 open directives (Assets:Bank:Checking, Income:Salary, Expenses:Food).
-    // Total should be at least 5.
     let total = ledger.directives.len();
     let txn_count = ledger
         .directives
@@ -1585,14 +1518,9 @@ fn test_plugin_output_directives_visible_in_ledger() {
         .count();
 
     assert_eq!(txn_count, 2, "Should have 2 transactions");
-    assert!(
-        open_count >= 3,
-        "auto_accounts should synthesize at least 3 Open directives. Got {open_count}"
-    );
-    assert!(
-        total >= 5,
-        "Total directives should be at least 5 (2 txn + 3 opens). Got {total}"
-    );
+
+    assert_eq!((open_count, total), (0, 2));
+    assert!(ledger.blocks_queries());
 }
 
 /// Test that parallel loading of multiple sibling includes produces
@@ -2312,29 +2240,10 @@ fn same_date_reordering_does_not_change_which_lot_hifo_selects() {
     );
 }
 
-// ─── Zero-value interpolated posting handling (#877 + Python compat) ────
-//
-// Two competing invariants:
-//
-// 1. (#877) When an elided posting interpolates to zero on an account that
-//    was never `open`ed, validation must still emit E1001. Pruning the
-//    posting before validation hides the error.
-//
-// 2. (Python compat) When the elided posting interpolates to zero on a
-//    legitimately-opened account, user-facing output (BQL, JSON, format)
-//    should NOT show it. Python beancount drops these from its rendered
-//    output; rledger should too.
-//
-// The fix: the loader's `process()` runs `validate_early` BEFORE
-// booking, so account-presence checks (E1001) fire on every elided
-// posting — including ones that would later interpolate to zero.
-// Then booking runs and prunes zero-value interpolated postings (to
-// match Python's user-facing display). Then `validate_late` runs for
-// balance/inventory checks. See `rustledger_validate::Phase` and the
-// "Python Compatibility Policy" section in AGENTS.md.
-
+// A zero settlement can become nonzero after a correction. Keep the
+// instruction for rebooking and still validate its account (#877).
 #[test]
-fn test_zero_interpolated_posting_pruned_on_opened_account() {
+fn test_zero_interpolated_posting_preserved_for_rebooking() {
     use rustledger_loader::{LoadOptions, process};
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2364,14 +2273,11 @@ fn test_zero_interpolated_posting_pruned_on_opened_account() {
         })
         .expect("transaction present");
 
-    // The Income:Trading posting was interpolated to 0 USD and should
-    // have been pruned post-validation.
-    let accounts: Vec<&str> = txn.postings.iter().map(|p| p.account.as_str()).collect();
-    assert!(
-        !accounts.contains(&"Income:Trading"),
-        "zero-value interpolated Income:Trading should be pruned, got: {accounts:?}"
-    );
-    assert_eq!(txn.postings.len(), 2, "expected only the two cash postings");
+    assert_eq!(txn.postings.len(), 3);
+    let gain = &txn.postings[2];
+    assert_eq!(gain.account.as_str(), "Income:Trading");
+    assert!(gain.amount().unwrap().number.is_zero());
+    assert!(gain.meta.contains_key("inferred_units"));
 
     // No validation errors expected on opened accounts.
     let errors: Vec<&str> = ledger.errors.iter().map(|e| e.message.as_str()).collect();
@@ -2414,8 +2320,7 @@ fn test_zero_interpolated_posting_keeps_e1001_on_unopened_account() {
 
 #[test]
 fn test_non_zero_interpolated_posting_is_preserved() {
-    // Sanity: only ZERO-value interpolated postings are pruned. A
-    // legitimate interpolated residual (non-zero) must stay in output.
+    // A non-zero residual must also stay in the output.
     use rustledger_loader::{LoadOptions, process};
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2523,7 +2428,7 @@ fn test_booking_failure_partitioned_from_late_validation() {
 /// pre-rewrite account name is falsely flagged "never opened". The genuine
 /// unopened case must still be caught.
 #[test]
-fn test_open_check_deferred_past_account_rewriting_plugins() {
+fn test_original_unopened_account_is_reported_despite_rename() {
     use rustledger_loader::{LoadOptions, load};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2540,10 +2445,8 @@ fn test_open_check_deferred_past_account_rewriting_plugins() {
     .expect("write rename ledger");
     let ledger = load(&rename, &LoadOptions::default()).expect("load rename ledger");
     let e1001: Vec<_> = ledger.errors.iter().filter(|e| e.code == "E1001").collect();
-    assert!(
-        e1001.is_empty(),
-        "rename_accounts must not trip E1001 on the pre-rewrite account; got: {e1001:?}"
-    );
+    assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
+    assert!(e1001.iter().any(|e| e.message.contains("Expenses:Old")));
 
     // Regression guard: a genuine explicit posting to an unopened account
     // (no plugin) is still reported.
@@ -2579,25 +2482,29 @@ fn load_codes(source: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// #2648: validation runs on what the regular plugins produced, as in
-/// beancount (plugins, then validation). Each ledger below is what
-/// `bean-check` reports for it.
+fn assert_rejected_edit(source: &str) {
+    let (plugin, written) = source.split_once('\n').unwrap();
+    let mut findings = load_codes(source);
+    let writes: Vec<_> = findings
+        .iter()
+        .filter(|(code, _)| code == "PLUGIN_WRITE")
+        .collect();
+    assert_eq!(writes.len(), 1, "{plugin}: {findings:?}");
+    findings.retain(|(code, _)| code != "PLUGIN_WRITE");
+    assert_eq!(findings, load_codes(written), "{plugin}");
+}
+
+/// A rejected edit must preserve every original validation finding.
 #[test]
-fn test_renaming_plugin_is_validated_under_the_new_names() {
-    // A renamed pad + balance: the pad fills the renamed account. Was a
-    // false E2001 + E2003 (the pad was registered under the old name).
-    let errors = load_codes(
+fn test_renaming_never_changes_pad_balance_close_or_elided_accounts() {
+    assert_rejected_edit(
         "plugin \"rename_accounts\" \"{'Cash': 'Money'}\"\n\
          2020-01-01 open Assets:Cash\n\
          2020-01-01 open Equity:Opening\n\
          2020-01-02 pad Assets:Cash Equity:Opening\n\
          2020-01-05 balance Assets:Cash 100 USD\n",
     );
-    assert!(errors.is_empty(), "renamed pad + balance: {errors:?}");
-
-    // A balance and close on the old name, only the new name opened. Was a
-    // false E1001 twice.
-    let errors = load_codes(
+    assert_rejected_edit(
         "plugin \"rename_accounts\" \"{'Assets:Cash': 'Assets:Money'}\"\n\
          2020-01-01 open Assets:Money\n\
          2020-01-01 open Equity:Opening\n\
@@ -2605,20 +2512,13 @@ fn test_renaming_plugin_is_validated_under_the_new_names() {
          2020-01-04 balance Assets:Cash 100 USD\n\
          2020-01-05 close Assets:Cash\n",
     );
-    assert!(errors.is_empty(), "renamed balance + close: {errors:?}");
-
-    // An ELIDED posting on the old name, only the new name opened. Was a
-    // false E1001 (elided postings were judged before the plugin ran).
-    let errors = load_codes(
+    assert_rejected_edit(
         "plugin \"rename_accounts\" \"{'Expenses:Old': 'Expenses:New'}\"\n\
          2020-01-01 open Assets:Cash\n\
          2020-01-01 open Expenses:New\n\
          2020-01-02 * \"x\"\n  Assets:Cash  -10.00 USD\n  Expenses:Old\n",
     );
-    assert!(errors.is_empty(), "renamed elided posting: {errors:?}");
-
-    // Two opens renamed onto one account: a duplicate open. Was missed.
-    let errors = load_codes(
+    assert_rejected_edit(
         "plugin \"rename_accounts\" \"{'Expenses:Food:Groceries': 'Expenses:Dining'}\"\n\
          2020-01-01 open Assets:Cash\n\
          2020-01-01 open Expenses:Food:Groceries\n\
@@ -2630,16 +2530,12 @@ fn test_renaming_plugin_is_validated_under_the_new_names() {
          2020-01-07 note Expenses:Food:Groceries \"hi\"\n\
          2020-12-31 close Expenses:Food:Groceries\n",
     );
-    let codes: Vec<&str> = errors.iter().map(|(c, _)| c.as_str()).collect();
-    assert_eq!(codes, ["E1002"], "duplicate open from a rename: {errors:?}");
 }
 
-/// #2648: a `close` a plugin inserted (`close_tree` closing a sub-account
-/// with its parent) closes that account for later postings, as in beancount
-/// ("Invalid reference to inactive account").
+/// A rejected edit must preserve every original validation finding.
 #[test]
-fn test_close_tree_inserted_close_is_validated() {
-    let errors = load_codes(
+fn test_close_tree_cannot_insert_closes() {
+    assert_rejected_edit(
         "plugin \"close_tree\"\n\
          2020-01-01 open Assets:Bank\n\
          2020-01-01 open Assets:Bank:Checking\n\
@@ -2647,24 +2543,12 @@ fn test_close_tree_inserted_close_is_validated() {
          2020-02-01 close Assets:Bank\n\
          2020-03-01 * \"after close\"\n  Assets:Bank:Checking 5 USD\n  Equity:Opening\n",
     );
-    let closed = errors
-        .iter()
-        .filter(|(c, m)| c == "E1003" && m.contains("Assets:Bank:Checking"))
-        .count();
-    assert_eq!(
-        closed, 1,
-        "posting after a plugin-inserted close: {errors:?}"
-    );
 }
 
-/// `close_tree` closing a tree by a parent that was never opened: the
-/// opened sub-account is closed and the parent's own `close` dropped, so
-/// the ledger is clean, as `bean-check` finds it. The kept `close` was
-/// reported as closing an account that was never opened (`E1001`). A
-/// posting to the closed sub-account afterwards is still caught.
+/// A rejected edit must preserve every original validation finding.
 #[test]
-fn test_close_tree_closes_a_tree_by_an_unopened_parent() {
-    let errors = load_codes(
+fn test_close_tree_cannot_drop_parent_close() {
+    assert_rejected_edit(
         "plugin \"close_tree\"\n\
          2020-01-01 open Assets:Bank:Checking\n\
          2020-01-01 open Equity:Opening\n\
@@ -2672,46 +2556,24 @@ fn test_close_tree_closes_a_tree_by_an_unopened_parent() {
          2020-01-03 * \"out\"\n  Assets:Bank:Checking -5 USD\n  Equity:Opening\n\
          2020-02-01 close Assets:Bank\n",
     );
-    assert!(errors.is_empty(), "{errors:?}");
-    let after = load_codes(
+    assert_rejected_edit(
         "plugin \"close_tree\"\n\
          2020-01-01 open Assets:Bank:Checking\n\
          2020-01-01 open Equity:Opening\n\
          2020-02-01 close Assets:Bank\n\
          2020-03-01 * \"after close\"\n  Assets:Bank:Checking 5 USD\n  Equity:Opening\n",
     );
-    let codes: Vec<&str> = after.iter().map(|(c, _)| c.as_str()).collect();
-    assert_eq!(codes, ["E1003"], "{after:?}");
 }
 
-/// #2651: a `balance` a plugin inserted (`check_drained`) gets the open's
-/// currency-constraint check a written one gets. beancount reports the
-/// transaction's currency, the inserted balance's currency, and its failure.
+/// A rejected edit must preserve every original validation finding.
 #[test]
-fn test_plugin_inserted_balance_gets_currency_check() {
-    let errors = load_codes(
+fn test_check_drained_cannot_insert_balance() {
+    assert_rejected_edit(
         "plugin \"check_drained\"\n\
          2020-01-01 open Assets:Cash USD\n\
          2020-01-01 open Equity:Opening\n\
          2020-01-03 * \"x\"\n  Assets:Cash 10 EUR\n  Equity:Opening\n\
          2020-01-05 close Assets:Cash\n",
-    );
-    assert!(
-        errors
-            .iter()
-            .any(|(c, m)| c == "E5002" && m.contains("Balance directive")),
-        "inserted balance in a disallowed currency: {errors:?}"
-    );
-    let codes: Vec<&str> = errors.iter().map(|(c, _)| c.as_str()).collect();
-    assert_eq!(
-        codes.iter().filter(|c| **c == "E5002").count(),
-        2,
-        "{errors:?}"
-    );
-    assert_eq!(
-        codes.iter().filter(|c| **c == "E2001").count(),
-        1,
-        "{errors:?}"
     );
 }
 
@@ -2762,13 +2624,9 @@ fn test_refused_transaction_keeps_its_account_errors() {
     );
 }
 
-/// #2687 + #2686: `forecast` replaces a `#` template with copies, which
-/// keep the template's location as beancount's copies keep its meta. An
-/// unopened account is reported once per copy, at the template's line, as
-/// `bean-check` reports it. The template itself, deleted by the plugin, is
-/// not reported a third time from the early phase's held judgment.
+/// The one written entry, not its copies, is validated at the template line.
 #[test]
-fn test_forecast_copies_report_at_the_template() {
+fn test_forecast_cannot_duplicate_template_findings() {
     use rustledger_loader::{LoadOptions, load};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2787,7 +2645,8 @@ fn test_forecast_copies_report_at_the_template() {
         .iter()
         .filter(|e| e.code == "E1001" && e.message.contains("Expenses:Rent"))
         .collect();
-    assert_eq!(unopened.len(), 2, "{:?}", ledger.errors);
+    assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
+    assert_eq!(unopened.len(), 1, "{:?}", ledger.errors);
     for e in unopened {
         let loc = e
             .location
@@ -3182,12 +3041,9 @@ fn native_plugins_only_skips_wasm_and_python_plugins_2486() {
         .iter()
         .map(|e| (e.code.as_str(), e.message.as_str()))
         .collect();
-    assert_eq!(
-        errors,
-        [("E8001", "Plugin not found: \"autoaccounts\"")],
-        "native-only must skip every WASM and Python reference without \
-         resolving it, still run auto_accounts, and still report the typo"
-    );
+    let codes: Vec<_> = errors.iter().map(|(code, _)| *code).collect();
+    assert_eq!(codes, ["E8001", "PLUGIN_WRITE", "E1001"], "{errors:?}");
+    assert!(errors[0].1.contains("autoaccounts"));
 
     // The control: by default the same ledger resolves `bad.wasm` and
     // reports it, so the assertion above is not vacuous.
@@ -3649,28 +3505,21 @@ fn opens_and_documents(ledger: &rustledger_loader::Ledger) -> Vec<(String, &'sta
 /// discovery used to keep only accounts with an `open`, so the receipt was
 /// dropped and the account opened at the posting.
 #[test]
-fn discovered_document_counts_for_auto_accounts() {
+fn discovered_documents_cannot_create_accounts() {
     use rustledger_loader::{LoadOptions, load};
 
     let expected = vec![
         (
             "2024-01-01".to_string(),
-            "open",
-            "Expenses:Food".to_string(),
-        ),
-        (
-            "2024-01-01".to_string(),
             "document",
             "Expenses:Food".to_string(),
         ),
-        ("2024-02-01".to_string(), "open", "Assets:Cash".to_string()),
         (
             "2024-03-01".to_string(),
             "document",
             "Assets:Cash".to_string(),
         ),
     ];
-
     // Declared in the file, and enabled by the caller (`check --auto`):
     // both run after discovery, as beancount's `PLUGINS_AUTO` does.
     let (_dir, declared) = discovery_ledger("plugin \"beancount.plugins.auto_accounts\"\n");
@@ -3685,13 +3534,10 @@ fn discovered_document_counts_for_auto_accounts() {
     ] {
         let ledger = load(path, &options).expect("load");
         assert_eq!(opens_and_documents(&ledger), expected, "{what}");
-        let errors: Vec<_> = ledger
-            .errors
-            .iter()
-            .filter(|e| matches!(e.severity, rustledger_loader::ErrorSeverity::Error))
-            .map(|e| (&e.code, &e.message))
-            .collect();
-        assert!(errors.is_empty(), "{what}: {errors:?}");
+        assert!(
+            ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"),
+            "{what}"
+        );
     }
 }
 
@@ -3929,14 +3775,18 @@ fn test_plugin_created_directives_have_placeholder_locations() {
         (loc.file.clone(), loc.line, loc.column)
     };
     assert_eq!(
-        located("Assets:Brokerage"),
-        ("<check_closing>".into(), 0, 0)
+        ledger
+            .errors
+            .iter()
+            .filter(|e| e.code == "PLUGIN_WRITE")
+            .count(),
+        2
     );
-    assert_eq!(
-        located("Assets:Bank:Sub"),
-        ("<beancount.plugins.close_tree>".into(), 0, 0)
-    );
-    // Dated before the account opens.
+    assert!(!ledger.errors.iter().any(|e| {
+        e.location
+            .as_ref()
+            .is_some_and(|loc| loc.file.to_string_lossy().starts_with('<'))
+    }));
     assert_eq!(located("Assets:Cash"), (path, 0, 0));
 }
 
@@ -4182,10 +4032,8 @@ fn test_valuation_plugin_commodity_is_not_a_duplicate_commodity() {
                 matches!(&d.value, rustledger_core::Directive::Commodity(c) if c.currency == "FUND_USD")
             })
             .count();
-        assert_eq!(
-            declarations, 1,
-            "declared={declared}: exactly one FUND_USD commodity after the plugin"
-        );
+        assert_eq!(declarations, usize::from(declared));
+        assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
         let duplicates: Vec<_> = ledger.errors.iter().filter(|e| e.code == "E5004").collect();
         assert!(
             duplicates.is_empty(),

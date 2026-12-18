@@ -653,6 +653,7 @@ mod tests {
     #[test]
     fn test_column_context_observes_netted_positions_not_raw_lots() {
         let cost = Cost {
+            origin: None,
             number: dec!(1.00),
             currency: "USD".into(),
             date: Some(rustledger_core::NaiveDate::constant(2024, 1, 10)),

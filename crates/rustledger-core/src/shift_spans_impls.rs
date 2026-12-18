@@ -121,6 +121,7 @@ impl ShiftSpans for Cost {
             currency,
             date,
             label,
+            origin: _, // no source spans in execution keys
         } = self;
         number.shift_spans(shift);
         currency.shift_spans(shift);
@@ -136,6 +137,7 @@ impl ShiftSpans for CostSpec {
             currency,
             date,
             label,
+            origin: _, // no source spans in execution keys
             merge,
         } = self;
         number.shift_spans(shift);

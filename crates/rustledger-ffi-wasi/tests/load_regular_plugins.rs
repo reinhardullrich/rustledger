@@ -29,11 +29,13 @@ fn load_source_runs_file_declared_regular_plugin() {
             _ => None,
         })
         .collect();
+    assert_eq!(posting_accounts, ["Assets:Cash,Expenses:Old"]);
     assert!(
-        posting_accounts.iter().any(|a| a.contains("Expenses:New"))
-            && !posting_accounts.iter().any(|a| a.contains("Expenses:Old")),
-        "rename_accounts must run through load_source; got {posting_accounts:?}"
+        r.errors
+            .iter()
+            .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE"))
     );
+    assert!(r.blocks_queries());
 }
 
 /// Directives are date-sorted before they reach consumers, regardless of file
@@ -60,11 +62,9 @@ fn load_source_sorts_directives_by_date() {
     );
 }
 
-/// A bare source declaring an `include` lists it without resolving it, and must
-/// NOT emit a parse-phase "file not found" error (which would suppress
-/// `ledger.validate`).
+/// Unresolved paths remain visible and prevent partial snapshots.
 #[test]
-fn load_source_lists_includes_without_resolution_error() {
+fn load_source_lists_unresolved_includes_and_blocks_queries() {
     let src = "include \"accounts.beancount\"\n\
                2020-01-02 * \"x\"\n  Assets:Cash  -10.00 USD\n  Expenses:Food  10.00 USD\n";
     let r = load_source(src);
@@ -73,11 +73,8 @@ fn load_source_lists_includes_without_resolution_error() {
         include_paths.iter().any(|p| p == "accounts.beancount"),
         "declared include should be listed; got {include_paths:?}"
     );
-    assert!(
-        !r.errors.iter().any(|e| e.message.contains("not found")),
-        "unresolved include must not produce a not-found error; got {:?}",
-        r.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
-    );
+    assert!(r.blocks_queries());
+    assert!(r.errors.iter().any(|e| e.code.as_deref() == Some("E0001")));
 }
 
 /// Plugin *warnings* (e.g. `unrealized`'s gain/loss notices), which now flow
@@ -109,18 +106,15 @@ fn load_source_preserves_warning_severity() {
     );
 }
 
-/// A glob `include` path that cannot be resolved on the string surface must not
-/// error either (the literal-stub approach could not match a glob pattern).
 #[test]
-fn load_source_glob_include_does_not_error() {
+fn load_source_unresolved_glob_blocks_queries() {
     let src = "include \"[ab].beancount\"\n\
                2020-01-02 * \"x\"\n  Assets:Cash  -10.00 USD\n  Expenses:Food  10.00 USD\n";
     let r = load_source(src);
+    assert!(r.blocks_queries());
     assert!(
-        !r.errors
+        r.errors
             .iter()
-            .any(|e| e.message.contains("does not match") || e.message.contains("not found")),
-        "unresolved glob include must not produce an error; got {:?}",
-        r.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+            .any(|e| e.message.contains("does not match"))
     );
 }

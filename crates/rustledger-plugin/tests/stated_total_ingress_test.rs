@@ -17,6 +17,7 @@ fn stated_sale() -> Directive {
     let mut sale = Posting::new("Assets:Account1", Amount::new(dec!(-1), "HOOL"))
         .with_price(PriceAnnotation::unit(Amount::new(dec!(110.00), "USD")));
     sale.cost = Some(Box::new(CostSpec {
+        origin: None,
         number: Some(CostNumber::PerUnitFromTotal(booked)),
         currency: Some("USD".into()),
         date: naive_date(2015, 10, 1),

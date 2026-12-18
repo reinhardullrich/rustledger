@@ -43,7 +43,7 @@ rledger extract [OPTIONS] [FILE]
 | `-c, --currency <CURRENCY>` | Currency for amounts [default: USD]                                                        |
 | `--currency-column <COL>`   | Per-row currency column name or index (optional); each row's currency is read from it      |
 | `--date-column <COL>`       | Date column name or index [default: Date]                                                  |
-| `--date-format <FMT>`       | Date format (strftime-style) [default: %Y-%m-%d]                                           |
+| `--date-format <FMT>`       | Calendar format (default `%Y-%m-%d`) or integer Unix time in seconds (`%s`, `unix-s`), milliseconds (`unix-ms`), microseconds (`unix-us`) or nanoseconds (`unix-ns`)                                           |
 | `--narration-column <COL>`  | Narration/description column [default: Description]                                        |
 | `--payee-column <COL>`      | Payee column name (optional)                                                               |
 | `--amount-column <COL>`     | Amount column name or index [default: Amount]                                              |
@@ -63,7 +63,7 @@ rledger extract [OPTIONS] [FILE]
 | Option              | Description                                                                                                              |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `--include-pending` | Keep pending transactions, flagged `!` and dated by their purchase date (skipped by default)                             |
-| `--timezone <TZ>`   | Time zone a timestamp's date is taken in: an IANA name, `UTC`, or an offset such as `-05:00` (default: the system's) |
+| `--timezone <TZ>`   | CSV uses an IANA zone for local times. Without it, unresolved times keep their source day. SimpleFIN accepts an IANA zone or an offset such as `-05:00` and defaults to UTC. |
 | `--update-existing` | Write the in-place updates of `--existing` entries (a pending entry that posted, an id that rotated, an unlinked entry cleanly matched by text, the other leg of a transfer); by default they are only shown as a diff |
 | `--transfer-account <ACCOUNT>` | The contra of each leg of a transfer between two mapped accounts, and of a payment onto a liability (default `Assets:Transfers`, or the entry's `transfer_account`); the ledger must open it |
 | `--transfer-window <DAYS>` | Days apart, in either order, the two legs of a transfer may be dated (default 5, or the entry's `transfer_window_days`) |
@@ -374,6 +374,18 @@ text decides. An entry that splits the account's leg over several postings is
 also compared by its net movement, so a transfer already imported from the
 other account's statement is recognized. Which rows are kept does not depend
 on the order the statement or the ledger lists them in.
+
+For CSV rows with a clock, Rustledger saves an event ID based on the
+account, the original row and its occurrence among identical rows.
+Different unresolved local times remain distinct. Changing the import
+timezone preserves the ID even if the UTC date changes. With `--existing`,
+a matching row and amount are skipped. If a changed currency or sign would
+emit the same `event_id` again, extraction stops. Check the column mapping
+and the existing entry before you retry. Review any change of execution time
+and correct the existing journal entry separately. Older unresolved rows
+without IDs must match the source clock, amount and text. A shared source
+transaction ID and matching amount take priority. Map an ID that identifies
+a single fill when an order contains multiple fills.
 
 Text is compared ignoring case and Unicode normalization form: an `é` written
 as one character and one written as `e` plus a combining accent are the same

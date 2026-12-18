@@ -489,8 +489,7 @@ plugin \"beancount_reds_plugins.effective_date.effective_date\" \"{\n\
 /// on the lens, with a matching diagnostic at the same line.
 ///
 /// Without this assertion, a future regression where the lens reads
-/// the wrong cache key, URI canonicalization drifts, or the new
-/// `validation_would_run` gate is misconfigured would silently
+/// the wrong cache key or URI canonicalization drifts would silently
 /// downgrade every failing assertion to ✓ — the inverse of #1264 and
 /// just as misleading. The one-direction test (`issue_1264_*`) only
 /// catches the false-⚠ class; this catches the false-✓ class.

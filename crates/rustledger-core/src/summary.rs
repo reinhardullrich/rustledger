@@ -49,6 +49,7 @@ pub fn cost_amount(position: &Position) -> Amount {
 #[must_use]
 pub fn lot_cost_spec(position: &Position) -> Option<CostSpec> {
     position.cost.as_ref().map(|cost| CostSpec {
+        origin: cost.origin.clone(),
         number: Some(CostNumber::PerUnit {
             value: cost.number.clone(),
         }),
@@ -228,6 +229,7 @@ mod tests {
         let lot = Transaction::new(date, "buy")
             .with_synthesized_posting(
                 Posting::new("Assets:B", Amount::new(dec!(2), "AAA")).with_cost(CostSpec {
+                    origin: None,
                     number: Some(CostNumber::PerUnit { value: dec!(5) }),
                     currency: Some("USD".into()),
                     date: None,

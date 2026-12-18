@@ -26,6 +26,7 @@ fn amount(n: &str, cur: &str) -> Amount {
 
 const fn merge() -> CostSpec {
     CostSpec {
+        origin: None,
         number: None,
         currency: None,
         date: None,
@@ -50,6 +51,7 @@ fn engine_with(lots: &[(&str, &str)]) -> BookingEngine {
     for (day, (units, cost)) in (1u32..).zip(lots.iter().copied()) {
         let mut buy = Posting::new("Assets:Broker", amount(units, "X"));
         buy.cost = Some(Box::new(CostSpec {
+            origin: None,
             number: per_unit(cost),
             currency: Some("USD".into()),
             date: Some(date(day)),
@@ -353,6 +355,7 @@ fn book_merge_posting(
     if !empty {
         let mut buy = Posting::new("Assets:Broker", amount("10", "X"));
         buy.cost = Some(Box::new(CostSpec {
+            origin: None,
             number: per_unit("100.00"),
             currency: Some("USD".into()),
             date: Some(date(1)),

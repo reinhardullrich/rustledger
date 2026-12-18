@@ -15,7 +15,7 @@ use std::process::Command;
 
 const LEDGER: &str = r#"option "operating_currency" "USD"
 option "booking_method" "FIFO"
-plugin "beancount.plugins.implicit_prices"
+2020-04-01 price XYZ 6.00 USD
 
 2020-01-01 open Assets:Broker:Cash   USD
 2020-01-01 open Assets:Broker:XYZ    XYZ
@@ -57,7 +57,7 @@ fn query_csv(bin: &Path, file: &Path, bql: &str) -> String {
 }
 
 #[test]
-fn split_postings_and_implicit_prices_carry_the_whole_sale_price() {
+fn split_postings_and_written_prices_carry_the_whole_sale_price() {
     let bin = common::rledger_binary();
     let mut f = tempfile::Builder::new()
         .suffix(".beancount")

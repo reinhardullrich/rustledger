@@ -383,6 +383,7 @@ mod tests {
                     account: "Assets:Stock".into(),
                     units: Some(crate::IncompleteAmount::from(Amount::new(dec!(10), "AAPL"))),
                     cost: Some(Box::new(CostSpec {
+                        origin: None,
                         number: Some(crate::CostNumber::PerUnit { value: dec!(150) }),
                         currency: Some("JPY".into()),
                         date: None,

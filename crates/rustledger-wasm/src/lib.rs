@@ -210,9 +210,8 @@ export class ParsedLedger {
 
     /**
      * Run a BQL query on this ledger. Refuses (no columns, the load's errors)
-     * when the source failed to parse or a transaction failed to book; otherwise
-     * answers, `errors` leading with the load's other errors (a plugin's, an
-     * unresolved include's) and option diagnostics. Validation errors are in
+     * for incomplete input or blocking accounting errors. Otherwise it
+     * reports nonblocking findings alongside the rows. See also
      * getErrors().
      */
     query(queryStr: string): QueryResult;
@@ -289,7 +288,7 @@ export class Ledger {
      * Run a BQL query on this ledger. Refuses (no columns, the ledger's errors)
      * when a file failed to parse, could not be read or decrypted, or a
      * transaction failed to book; otherwise answers, `errors` leading with the
-     * ledger's other errors (a missing include, a plugin's, a failed assertion).
+     * ledger's other findings (for example a failed assertion).
      */
     query(queryStr: string): QueryResult;
 
@@ -787,17 +786,12 @@ include "accounts.beancount"
         );
     }
 
-    /// Drift guard (#2901): an `open` `auto_accounts` makes has the line the
-    /// plugin numbers it with, the account's place among every account the
-    /// ledger names, and comes ahead of a written `open` on the same line.
-    /// Every surface answers as bean-check 3.2.3 does,
-    /// `(1 B1X, 1 CCC, 1 B2X, 1 DDD, ...)`: `Assets:A:B1` is numbered 1, the
-    /// written `Assets:A:C` is on line 1, `Assets:A:B2` is numbered 2 and
-    /// `Assets:A:D` 4.
+    /// Same-day account opens keep their written order across all surfaces,
+    /// even when the posting order and alphabetical order differ.
     #[test]
-    fn test_pad_at_cost_ties_with_a_plugins_open_agree_across_surfaces() {
+    fn test_pad_at_cost_ties_with_explicit_opens_agree_across_surfaces() {
         assert_pad_surfaces_agree(
-            "2024-02-02 open Assets:A:C\nplugin \"beancount.plugins.auto_accounts\"\n\
+            "2024-02-02 open Assets:A:C\n2024-02-02 open Assets:A:B1\n2024-02-02 open Assets:A:B2\n2024-02-02 open Assets:A:D\n\
             2024-01-01 open Assets:A\n2024-01-01 open Assets:Cash\n2024-01-01 open Equity:O\n\
             2024-02-01 * \"lot\"\n  Assets:A  10 STK {10 USD}\n  Assets:Cash  -100 USD\n\
             2024-02-02 * \"g\"\n  Assets:A:C  1 CCC\n  Assets:A:D  1 DDD\n\
@@ -805,7 +799,7 @@ include "accounts.beancount"
             \x20 Equity:O  -1 DDD\n  Equity:O  -1 B1X\n  Equity:O  -1 B2X\n\
             2024-02-03 pad Assets:A Equity:O\n2024-02-10 balance Assets:A 11 STK\n",
             &["Attempt to pad an entry with cost for balance: \
-               (1 B1X, 1 CCC, 1 B2X, 1 DDD, 10 STK {10 USD, 2024-02-01})"],
+               (1 CCC, 1 B1X, 1 B2X, 1 DDD, 10 STK {10 USD, 2024-02-01})"],
         );
     }
 
@@ -1088,7 +1082,15 @@ include "accounts.beancount"
         )
         .expect("processes");
         let booked: Vec<Directive> = ledger.directives.iter().map(|d| d.value.clone()).collect();
-        assert_eq!(prices(&booked), 2, "rledger check prices");
+        assert_eq!(
+            ledger
+                .errors
+                .iter()
+                .filter(|e| e.code == "PLUGIN_WRITE")
+                .count(),
+            2
+        );
+        assert_eq!(prices(&booked), 0, "rledger check prices");
         assert_eq!(
             missing(ledger.errors.iter().map(|e| e.message.clone()).collect()),
             1,
@@ -1110,7 +1112,7 @@ include "accounts.beancount"
             panic!("the ledger restores");
         };
         for (name, ledger) in [("Ledger", &multi), ("restored Ledger", &restored)] {
-            assert_eq!(prices(ledger.directives()), 2, "{name} prices");
+            assert_eq!(prices(ledger.directives()), 0, "{name} prices");
             assert_eq!(missing(ledger.error_messages()), 1, "{name} errors");
         }
 
@@ -1125,7 +1127,7 @@ include "accounts.beancount"
             ) else {
                 panic!("ffi-wasi loads the file");
             };
-            assert_eq!(prices(&load.directives), 2, "ffi-wasi prices");
+            assert_eq!(prices(&load.directives), 0, "ffi-wasi prices");
             assert_eq!(
                 missing(
                     load.errors

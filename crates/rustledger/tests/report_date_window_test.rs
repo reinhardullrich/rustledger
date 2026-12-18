@@ -1396,9 +1396,9 @@ fn test_windowed_reports_keep_a_days_file_order() {
 /// (`rollback_needed() returned false`). Every windowed report now runs,
 /// with beancount 3.2.3's `clamp_opt` figures.
 #[test]
-fn test_windowed_reports_run_after_a_plugin_rewrite() {
+fn test_windowed_reports_run_after_a_read_only_check() {
     const REWRITTEN: &str = r#"
-plugin "beancount.plugins.check_closing"
+plugin "beancount.plugins.noduplicates"
 
 2020-01-01 open Assets:Broker "STRICT"
 2020-01-01 open Assets:Cash
@@ -1415,15 +1415,15 @@ plugin "beancount.plugins.check_closing"
 
 2020-02-01 * "Sell the rest"
   Assets:Broker  -37 BOLT {} @ 150 USD
-    closing: TRUE
   Assets:Cash  5550 USD
   Income:Gains  -259 USD
+2020-02-02 balance Assets:Broker 0 BOLT
 "#;
     let bin = common::rledger_binary();
     let f = write_fixture(REWRITTEN);
     let path = f.path().to_str().unwrap();
     for from in ["2020-01-28", "2020-01-30"] {
-        assert_windowed_reports_run(&bin, path, from, "check_closing");
+        assert_windowed_reports_run(&bin, path, from, "noduplicates");
         assert_eq!(
             nonzero(balances_report(&bin, f.path(), &["--from", from])),
             oracle(&[

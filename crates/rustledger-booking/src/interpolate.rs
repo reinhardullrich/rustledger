@@ -1720,6 +1720,7 @@ fn interpolate_inner(
             .take()
             .map_or_else(CostSpec::empty, |boxed| *boxed);
         transaction.postings[idx].cost = Some(Box::new(CostSpec {
+            origin: existing.origin,
             number: Some(CostNumber::PerUnitFromTotal(booked)),
             currency: Some(currency.clone()),
             date: existing.date.or(Some(transaction.date)),
@@ -1902,6 +1903,12 @@ fn interpolate_inner(
             // Add new postings for remaining currencies
             for (currency, residual) in non_zero_residuals.iter().skip(1) {
                 let mut new_posting = original_posting.clone();
+                if new_posting.meta.contains_key("inferred_units") {
+                    new_posting
+                        .value
+                        .meta
+                        .insert("inferred_extra", rustledger_core::MetaValue::Bool(true));
+                }
                 let interpolated = -residual;
                 if residual.is_zero() {
                     zero_residual_fills.insert(transaction.postings.len());
@@ -2026,10 +2033,12 @@ fn interpolate_inner(
         .filter(|&&idx| zero_residual_fills.contains(&idx))
         .filter(|&&idx| {
             transaction.postings.get(idx).is_some_and(|p| {
-                p.units
-                    .as_ref()
-                    .and_then(|u| u.as_amount())
-                    .is_some_and(|a| a.number.is_zero())
+                // A zero settlement in a re-importable journal can change on rebooking.
+                !p.meta.contains_key("inferred_units")
+                    && p.units
+                        .as_ref()
+                        .and_then(|u| u.as_amount())
+                        .is_some_and(|a| a.number.is_zero())
             })
         })
         .copied()
@@ -3226,6 +3235,7 @@ mod tests {
         use rustledger_core::CostSpec;
 
         let cost_spec = CostSpec {
+            origin: None,
             number: Some(rustledger_core::CostNumber::PerUnit {
                 value: dec!(170.16734),
             }),
@@ -3274,6 +3284,7 @@ mod tests {
             .with_synthesized_posting(
                 Posting::new("Assets:Brokerage", Amount::new(dec!(1.763), "STOCK")).with_cost(
                     CostSpec {
+                        origin: None,
                         number: Some(rustledger_core::CostNumber::Total {
                             value: dec!(300.00),
                         }),

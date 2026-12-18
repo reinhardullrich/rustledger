@@ -47,9 +47,9 @@ pub fn format_transaction_lines(txn: &Transaction, config: &FormatConfig) -> Vec
         for trailing in posting.comments.trailing().iter().skip(1) {
             lines.push(FormatLine::Plain(format!("{}{}", config.indent, trailing)));
         }
-        // Posting-level metadata.
-        if !posting.meta.is_empty() {
-            metadata_lines(&posting.meta, &meta_indent, config, &mut lines);
+        let metadata = posting.wire_metadata();
+        if !metadata.is_empty() {
+            metadata_lines(&metadata, &meta_indent, config, &mut lines);
         }
     }
 

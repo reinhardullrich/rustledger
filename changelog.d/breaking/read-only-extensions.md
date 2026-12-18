@@ -1,0 +1,1 @@
+- **Ledger extensions are read-only.** Native, Python and WebAssembly checks can report findings. A journal extension that attempts to add, rewrite, remove or reorder entries now blocks reports and queries with `PLUGIN_WRITE`. Replace automatic account creation, implicit prices and renames with explicit journal entries or edits.

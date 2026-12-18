@@ -1,12 +1,24 @@
 //! Transaction validation.
 
 use rustc_hash::FxHashMap;
+#[cfg(test)]
 use rustledger_core::Number;
 use rustledger_core::{Amount, BookingMethod, Inventory, NaiveDate, Posting, Transaction};
 
 use super::helpers::push_account_not_open;
 use crate::error::{ErrorCode, ValidationError};
 use crate::{AccountState, LedgerState, PendingPostingError};
+
+/// An invalid root names a token on the posting, even when no open exists.
+/// Other lifecycle errors still belong to the transaction.
+fn locate_invalid_name(error: &mut ValidationError, posting: &rustledger_core::Spanned<Posting>) {
+    if error.code == ErrorCode::InvalidAccountName
+        && rustledger_core::is_source_file_id(posting.file_id)
+    {
+        error.file_id = Some(posting.file_id);
+        error.span = Some(posting.span);
+    }
+}
 
 /// Early-phase transaction validation — runs on pre-booking directives.
 ///
@@ -52,8 +64,8 @@ pub fn validate_transaction_early(
     for (i, posting) in txn.postings.iter().enumerate() {
         let mut found = Vec::new();
         match state.early_accounts.get(&posting.account) {
-            Some(&(opened, closed)) => {
-                lifecycle_errors(txn, posting, opened, closed, &mut found);
+            Some(account) => {
+                validate_account_lifecycle(txn, posting, account, &mut found);
             }
             None => push_account_not_open(state, &posting.account, txn.date, "Account", &mut found),
         }
@@ -64,6 +76,7 @@ pub fn validate_transaction_early(
         for mut error in found {
             error.span = Some(span);
             error.file_id = Some(file_id);
+            locate_invalid_name(&mut error, posting);
             held.push(PendingPostingError {
                 posting: (posting.file_id, posting.span),
                 account: posting.account.clone(),
@@ -117,11 +130,10 @@ pub fn validate_transaction_late(
         }
         if errors.len() > before {
             if first_posting_to_account(txn, i) {
-                account_errors.extend(
-                    errors
-                        .drain(before..)
-                        .map(|e| (posting.account.as_str(), e)),
-                );
+                account_errors.extend(errors.drain(before..).map(|mut e| {
+                    locate_invalid_name(&mut e, posting);
+                    (posting.account.as_str(), e)
+                }));
             } else {
                 errors.truncate(before);
             }
@@ -175,7 +187,10 @@ pub fn validate_transaction_late(
     // (`rustledger_parser::directives_beancount_drops`, the same rule), so
     // this catches it on the surfaces that validate a parse directly (the
     // LSP's edited buffer).
+    // The reference grammar rejects timed headers, even when valid.
+    // It cannot decide whether a timed acquisition belongs in inventory.
     if holds_a_parse_error(&state.options, location)
+        && !rustledger_core::has_execution(&txn.meta)
         && dropped_by_beancount(&state.options, location)
     {
         return;
@@ -197,7 +212,11 @@ pub fn validate_transaction_late(
     } else {
         let before = errors.len();
         validate_transaction_balance(txn, errors);
-        if errors.len() > before && kept_under_error_recovery(&state.options, location) {
+        // The reference grammar also rejects valid fork syntax such as timed headers.
+        if errors.len() > before
+            && holds_a_parse_error(&state.options, location)
+            && kept_under_error_recovery(&state.options, location)
+        {
             errors.truncate(before);
         }
     }
@@ -251,8 +270,13 @@ fn holds_a_parse_error(
             // Only read the line after when an error starts at its start or
             // later.
             lines.parse_error_in(file_id, span.end()..usize::MAX) == Some(true) && {
-                let next = line_at(lines, file_id, span.end()).len();
-                lines.parse_error_in(file_id, span.end()..span.end() + next.max(1)) == Some(true)
+                let next = line_at(lines, file_id, span.end());
+                // A diagnostic on the next recognized header belongs to the
+                // next directive. Recovery lines without a header (including
+                // a stray BOM) can still interrupt the current transaction.
+                lines.parse_error_in(file_id, span.end()..span.end() + next.len().max(1))
+                    == Some(true)
+                    && rustledger_parser::parse(&next).directives.is_empty()
             }
         }
         None => false,
@@ -419,81 +443,13 @@ pub fn validate_transaction_structure(
         errors.push(error);
     }
 
-    // Check for negative cost amounts. One error per posting, even
-    // when the spec is `PerUnitFromTotal` and carries both halves: by
-    // `BookedCost`'s invariant `per_unit * |units| = total`, the two
-    // values share sign, so reporting both would be two errors for
-    // one underlying problem. Prefer the user-written value
-    // (`total` for `PerUnitFromTotal`, since that's the literal
-    // `{{ total }}` the user typed and what they can fix). Fall back
-    // to per-unit for raw `PerUnit` specs.
     for posting in &txn.postings {
-        if let Some(cost) = &posting.cost
-            && let Some(cn) = cost.number.clone()
-        {
-            // Read-only destructure: the `BookedCost { total: value, .. }`
-            // pattern pulls the user-written `total` out for the negative
-            // check, but does NOT construct a new `BookedCost`. Do not
-            // copy this pattern to *build* a `BookedCost` — that would
-            // bypass the consistency invariant enforced by
-            // `BookedCost::new` / `try_new`.
-            // Compound carries two independently-signed components; take
-            // the first negative one (per-unit checked first) so the
-            // diagnostic names the offending part.
-            let (label, value) = match cn {
-                rustledger_core::CostNumber::PerUnit { value } => ("per-unit", value),
-                rustledger_core::CostNumber::Total { value }
-                | rustledger_core::CostNumber::PerUnitFromTotal(rustledger_core::BookedCost {
-                    total: value,
-                    ..
-                }) => ("total", value),
-                rustledger_core::CostNumber::Compound { per_unit, total } => {
-                    if per_unit < Number::ZERO {
-                        ("per-unit", per_unit)
-                    } else {
-                        ("total", total)
-                    }
-                }
-            };
-            // Zero units at a cost that states a number (E4006),
-            // beancount's "Amount is zero" (`booking_full.interpolate_group`).
-            // Only a written zero: an elided number has no amount here (this
-            // runs before booking), and beancount drops a posting whose
-            // units interpolate to zero. A cost with no number (`0 HOOL {}`)
-            // is skipped by the `let` above, as beancount drops that posting
-            // too. On the posting, where beancount reports it.
-            if let Some(units) = posting.amount()
-                && units.number.is_zero()
-            {
-                let mut error = ValidationError::new(
-                    ErrorCode::ZeroUnitsAtCost,
-                    format!(
-                        "Amount is zero: \"{} {}\" held at a cost in posting to {}",
-                        units.number, units.currency, posting.account
-                    ),
-                    txn.date,
-                );
-                if is_located(posting) {
-                    error = error.at_location(posting);
-                }
-                errors.push(error);
-            }
-            if value < Number::ZERO {
-                let units_str = posting.amount().map_or_else(
-                    || "?".to_string(),
-                    |a| format!("{} {}", a.number, a.currency),
-                );
-                let cost_currency = cost.currency.as_ref().map_or("?", |c| c.as_str());
-                let mut error = ValidationError::new(
-                    ErrorCode::NegativeCost,
-                    format!(
-                        "Cost is negative: {label} cost ({value} {cost_currency}) for {units_str} in posting to {}",
-                        posting.account
-                    ),
-                    txn.date,
-                );
-                // On the posting, as beancount reports its "Cost is
-                // negative"; it was on the transaction's first line.
+        for (code, message) in [
+            (ErrorCode::ZeroUnitsAtCost, posting.zero_cost_units_error()),
+            (ErrorCode::NegativeCost, posting.negative_cost_error()),
+        ] {
+            if let Some(message) = message {
+                let mut error = ValidationError::new(code, message, txn.date);
                 if is_located(posting) {
                     error = error.at_location(posting);
                 }

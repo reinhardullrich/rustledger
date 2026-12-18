@@ -402,9 +402,20 @@ impl PythonRuntime {
 
         let output = self.run_python(stdin, input.directives.len())?;
 
-        // Parse output (pass input length so the Python bridge can
-        // encode the opaque rebuild as `Delete(all-input) + Insert(all-output)`).
-        parse_plugin_output(output.as_ref(), input.directives.len())
+        use crate::types::PluginOp;
+        // Python returns entries even for a diagnostic-only check. Reduce
+        // unchanged entries to identity operations. The host never imports
+        // Python's copies, even when only their source coordinates differ.
+        let mut output = parse_plugin_output(output.as_ref(), input.directives.len())?;
+        for op in &mut output.ops {
+            if let PluginOp::Modify(index, entry) = op
+                && let Some(original) = input.directives.get(*index)
+                && same_python_entry(original, entry)
+            {
+                *op = PluginOp::Keep(*index);
+            }
+        }
+        Ok(output)
     }
 
     /// Execute a built-in beancount plugin by module name.
@@ -1157,6 +1168,36 @@ fn serialize_directives_to_json_lines(
     Ok(())
 }
 
+/// Python exposes these fields as frozensets. Compare their members, while
+/// keeping the journal's order for entries, postings and every other field.
+/// The returned object is never applied to the book.
+fn same_python_entry(
+    original: &crate::types::DirectiveWrapper,
+    returned: &crate::types::DirectiveWrapper,
+) -> bool {
+    use crate::types::DirectiveData;
+    if original == returned {
+        return true;
+    }
+    fn canonical(entry: &crate::types::DirectiveWrapper) -> crate::types::DirectiveWrapper {
+        let mut copy = entry.clone();
+        let (tags, links) = match &mut copy.data {
+            DirectiveData::Transaction(t) => (&mut t.tags, &mut t.links),
+            DirectiveData::Note(n) => (&mut n.tags, &mut n.links),
+            DirectiveData::Document(d) => (&mut d.tags, &mut d.links),
+            DirectiveData::Open(o) => {
+                o.currencies.sort_unstable();
+                return copy;
+            }
+            _ => return copy,
+        };
+        tags.sort_unstable();
+        links.sort_unstable();
+        copy
+    }
+    canonical(original) == canonical(returned)
+}
+
 /// One output line: an input the plugin returned (possibly rebuilt),
 /// or a new entry.
 #[derive(serde::Deserialize)]
@@ -1636,6 +1677,28 @@ mod tests {
             python_fuel(crate::sandbox::DEFAULT_SANDBOX_MAX_TIME_SECS)
                 >= 20 * MEASURED_STARTUP_FUEL
         );
+    }
+
+    #[test]
+    fn python_sets_may_change_order_but_not_members() {
+        let entry = |fields: &str| {
+            serde_json::from_str::<crate::types::DirectiveWrapper>(&format!(
+                r#"{{"date":"2024-01-01","account":"Assets:A",{fields}}}"#
+            ))
+            .unwrap()
+        };
+        let note = entry(r#""type":"note","comment":"a","tags":["b","a"],"links":["y","x"]"#);
+        let reordered = entry(r#""type":"note","comment":"a","tags":["a","b"],"links":["x","y"]"#);
+        let edit = entry(r#""type":"note","comment":"a","tags":["a","c"],"links":["x","y"]"#);
+        assert!(same_python_entry(&note, &reordered));
+        assert!(!same_python_entry(&note, &edit));
+        let open = entry(r#""type":"open","currencies":["USD","EUR"]"#);
+        let other = entry(r#""type":"open","currencies":["EUR","USD"]"#);
+        assert!(same_python_entry(&open, &other));
+        assert!(!same_python_entry(
+            &open,
+            &entry(r#""type":"open","currencies":["EUR"]"#)
+        ));
     }
 
     #[test]

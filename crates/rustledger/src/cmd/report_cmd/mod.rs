@@ -54,6 +54,10 @@ use std::path::PathBuf;
 #[command(name = "report")]
 #[command(author, version = crate::VERSION, about, long_about = None)]
 pub struct Args {
+    /// Reporting timezone for timestamped trades and prices (default UTC).
+    #[arg(long, global = true, value_name = "IANA_ZONE")]
+    pub timezone: Option<String>,
+
     /// Generate shell completions and exit
     #[arg(long, value_name = "SHELL", hide = true)]
     generate_completions: Option<ShellType>,
@@ -334,6 +338,7 @@ pub fn run(
     format: &OutputFormat,
     no_pager: bool,
     no_cache: bool,
+    timezone: Option<&str>,
 ) -> Result<()> {
     // Existence check → load → (only now) create pager → render → finish.
     // Both the load and any render error surface BEFORE the pager exists,
@@ -343,6 +348,7 @@ pub fn run(
         report,
         verbose,
         no_cache,
+        timezone,
         &mut DiagnosticsToWriter(io::stderr()),
         &mut io::stderr(),
     )?;
@@ -748,6 +754,7 @@ impl Diagnostics for CollectedDiagnostics {
 /// cache's `--verbose` progress lines.
 pub fn run_with_writer<W: io::Write>(
     file: &PathBuf,
+    timezone: Option<&str>,
     report: &Report,
     verbose: bool,
     no_cache: bool,
@@ -759,7 +766,7 @@ pub fn run_with_writer<W: io::Write>(
     // Existence-check → load → render(buffer): the same two-phase split the
     // production `run()` uses, minus the pager. Producing identical report
     // bytes is guaranteed because both paths funnel through `load` + `render`.
-    let loaded = load(file, report, verbose, no_cache, warnings, err)?;
+    let loaded = load(file, report, verbose, no_cache, timezone, warnings, err)?;
     render(&loaded, report, file, format, out, warnings)
 }
 
@@ -770,6 +777,7 @@ pub fn run_with_writer<W: io::Write>(
 /// and surface any load error — BEFORE it creates the pager, so an
 /// existing-but-invalid ledger never flashes the alternate screen.
 struct LoadedReport {
+    today: jiff::civil::Date,
     /// Source-faithful directive stream (pads remain `Pad`). Used by
     /// reports that count/list source directive kinds.
     directives: Vec<rustledger_core::Directive>,
@@ -828,6 +836,7 @@ fn load(
     report: &Report,
     verbose: bool,
     no_cache: bool,
+    timezone: Option<&str>,
     warnings: &mut dyn Diagnostics,
     err: &mut dyn io::Write,
 ) -> Result<LoadedReport> {
@@ -869,7 +878,11 @@ fn load(
         crate::cmd::loadcache::load_result_cached(file, no_cache, verbose, true, err)?;
     // Deliberate deviation from bean-query (#1908): see `bail_on_load_errors`.
     crate::cmd::loadcache::bail_on_load_errors(&raw, file)?;
-    let ledger = rustledger_loader::process(raw, &options)
+    let zone = timezone
+        .map(jiff::tz::TimeZone::get)
+        .transpose()
+        .context("invalid reporting timezone")?;
+    let ledger = rustledger_loader::process_for_report(raw, &options, zone.as_ref())
         .with_context(|| format!("failed to load {}", file.display()))?;
 
     // To the caller's sink, like every other diagnostic. These are the ones an
@@ -884,7 +897,9 @@ fn load(
     crate::cmd::loadcache::bail_on_booking_errors(&ledger, file)?;
 
     for err in &ledger.errors {
-        if err.is_validation_finding() && err.code == "E2001" {
+        if err.is_validation_finding()
+            && rustledger_loader::LedgerError::validation_blocks_reports(&err.code)
+        {
             anyhow::bail!(
                 "{}: {}: {}. Inspect #balances for discrepancies.",
                 file.display(),
@@ -961,7 +976,8 @@ fn load(
     };
     let current_earnings = ledger.options.current_earnings_account();
     let current_conversions = ledger.options.current_conversions_account();
-    let display_context = ledger.display_context.clone();
+    let mut display_context = ledger.display_context.clone();
+    display_context.reporting_zone = zone.clone();
     let operating_currency = ledger.options.operating_currency.clone();
     let capital_gains = ledger.capital_gains;
     let unclassified_disposals = ledger.unclassified_disposals;
@@ -976,6 +992,10 @@ fn load(
     let directives: Vec<_> = ledger.directives.into_iter().map(|s| s.value).collect();
 
     Ok(LoadedReport {
+        today: zone
+            .unwrap_or(jiff::tz::TimeZone::UTC)
+            .to_datetime(jiff::Timestamp::now())
+            .date(),
         directives,
         capital_gains,
         unclassified_disposals,
@@ -1046,7 +1066,7 @@ fn render<W: io::Write>(
         loaded.balance_view.as_deref().unwrap_or(directives);
 
     // The date window (#2643), for the reports that take one: resolved once,
-    // against the local "today" Fava's relative forms read, and applied by
+    // against the reporting date Fava's relative forms read, and applied by
     // clamping `balance_input`. `None` = no window flag, the whole ledger.
     let windowed = |window: &DateWindow,
                     warnings: &mut dyn Diagnostics|
@@ -1054,7 +1074,7 @@ fn render<W: io::Write>(
         if !window.is_set() {
             return Ok(None);
         }
-        let resolved = resolve_window(window, directives, warnings)?;
+        let resolved = resolve_window(window, directives, loaded.today, warnings)?;
         Ok(Some(window::clamp_to_window(
             balance_input,
             resolved,
@@ -1199,6 +1219,7 @@ fn render<W: io::Write>(
                 income,
                 currency.as_deref(),
                 end.as_deref(),
+                loaded.today,
                 *by_group,
                 &display_context,
                 format,
@@ -1262,12 +1283,12 @@ fn render<W: io::Write>(
             // other windowed report uses; `--from`/`--to` keep the meaning and
             // messages they always had here. Budget sums postings inside the
             // window itself, so it reads only the bounds and does not clamp.
-            let resolved = resolve_window(window, directives, warnings)?;
+            let resolved = resolve_window(window, directives, loaded.today, warnings)?;
             // Default window: the current year to date. `to` is exclusive, so the
             // default end is today + 1 day — otherwise today's own spending would
             // be silently excluded from its own budget.
             // Same clock source the returns report uses for its default horizon.
-            let today = jiff::ZonedDateTime::now().date();
+            let today = loaded.today;
             let to_date = match resolved.to {
                 Some(d) => d,
                 None => today
@@ -1319,7 +1340,7 @@ fn render<W: io::Write>(
 }
 
 /// Resolve a report's window flags: `--time`'s relative forms against the
-/// local date (Fava's `datetime.date.today()`), and its fiscal forms against
+/// reporting date, and its fiscal forms against
 /// the ledger's `fiscal-year-end` Fava option.
 ///
 /// The ledger's fiscal-year-end is read only when `--time` is given, and an
@@ -1328,6 +1349,7 @@ fn render<W: io::Write>(
 fn resolve_window(
     window: &DateWindow,
     directives: &[rustledger_core::Directive],
+    today: jiff::civil::Date,
     warnings: &mut dyn Diagnostics,
 ) -> Result<window::ResolvedWindow> {
     let fye = if window.time.is_some() {
@@ -1342,7 +1364,7 @@ fn resolve_window(
     } else {
         fava_time::END_OF_YEAR
     };
-    window.resolve(fye, jiff::ZonedDateTime::now().date())
+    window.resolve(fye, today)
 }
 
 /// What each account holds: every balance-computing report (`balances`,
@@ -1645,6 +1667,7 @@ mod tests {
                 report,
                 false,
                 true,
+                None,
                 &mut DiagnosticsToWriter(io::sink()),
                 &mut io::sink(),
             )

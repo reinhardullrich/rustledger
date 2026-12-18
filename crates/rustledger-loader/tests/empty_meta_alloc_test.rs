@@ -1,5 +1,5 @@
 //! Loading and booking a ledger whose transactions and postings carry no
-//! metadata must leave every `MetaMap` unallocated (#2750 review).
+//! source or inferred metadata must leave every `MetaMap` unallocated (#2750 review).
 //!
 //! `MetaMap` used to implement `DerefMut` as get-or-create, so any pass
 //! that merely visited `&mut posting.meta` (re-interning, clearing
@@ -61,7 +61,7 @@ plugin \"beancount.plugins.sellgains\"
 ";
 
 #[test]
-fn test_load_without_metadata_leaves_meta_maps_unallocated() {
+fn test_only_replay_fields_allocate_posting_maps() {
     let mut ledger = load_source(LEDGER);
     assert!(
         ledger.errors.is_empty(),
@@ -75,11 +75,51 @@ fn test_load_without_metadata_leaves_meta_maps_unallocated() {
         .count();
     assert_eq!(txn_count, 3);
 
-    assert_eq!(allocated(&mut ledger), (vec![], vec![]));
-
-    // The re-intern pass the cache path runs visits every meta map too.
+    let check = |ledger: &mut Ledger| {
+        let expected = [
+            "Assets:Stock",
+            "Assets:Cash",
+            "Assets:Cash",
+            "Assets:Stock",
+            "Assets:Cash",
+        ];
+        let (transactions, postings) = allocated(ledger);
+        assert_eq!(transactions, ["sell"]);
+        assert_eq!(postings, expected);
+        for d in &ledger.directives {
+            if let Directive::Transaction(tx) = &d.value {
+                if tx.narration.as_str() == "sell" {
+                    assert_eq!(tx.meta.len(), 1);
+                    assert!(
+                        matches!(tx.meta.get("lot_check"), Some(MetaValue::String(s)) if s.starts_with("v1-"))
+                    );
+                }
+                for p in &tx.postings {
+                    if p.account.as_str() == "Assets:Cash" {
+                        assert_eq!(p.meta.len(), 1);
+                        assert_eq!(
+                            p.meta.get("inferred_units"),
+                            Some(&MetaValue::Amount(p.amount().unwrap().clone()))
+                        );
+                    } else if p.account.as_str() == "Assets:Stock" && tx.narration.as_str() == "buy"
+                    {
+                        assert_eq!(p.meta.len(), 1);
+                        assert_eq!(p.meta.get("inferred_date"), Some(&MetaValue::Date(tx.date)));
+                    } else if p.account.as_str() == "Assets:Stock" {
+                        assert_eq!(p.meta.len(), 3);
+                        assert!(p.meta.contains_key("selector_number"));
+                        assert!(p.meta.contains_key("selector_currency"));
+                        assert!(p.meta.contains_key("inferred_lot"));
+                    } else {
+                        assert!(p.meta.is_empty());
+                    }
+                }
+            }
+        }
+    };
+    check(&mut ledger);
     reintern_directives(&mut ledger.directives);
-    assert_eq!(allocated(&mut ledger), (vec![], vec![]));
+    check(&mut ledger);
 }
 
 /// Positive control: the observable does see a map that holds data.
@@ -87,7 +127,7 @@ fn test_load_without_metadata_leaves_meta_maps_unallocated() {
 fn test_load_with_posting_metadata_allocates_only_that_map() {
     let mut ledger = load_source(
         "2024-01-01 open Assets:Cash\n2024-01-01 open Expenses:Food\n\n\
-         2024-01-03 * \"lunch\"\n  Expenses:Food  12.50 USD\n    receipt: \"r1\"\n  Assets:Cash\n",
+         2024-01-03 * \"lunch\"\n  Expenses:Food  12.50 USD\n    receipt: \"r1\"\n  Assets:Cash  -12.50 USD\n",
     );
     assert!(ledger.errors.is_empty());
     assert_eq!(
@@ -140,7 +180,7 @@ option \"operating_currency\" \"USD\"
 2024-01-05 close Assets:Old
 2024-01-06 * \"spend\"
   Assets:Cash  -1.00 USD
-  Equity:Opening
+  Equity:Opening  1.00 USD
 ";
 
 #[test]

@@ -31,7 +31,19 @@ const CONVERT: &str = "SELECT account, convert(position, 'USD') AS c, value(posi
 
 /// Run `rledger query` on `ledger` and return stdout, failing on a
 /// non-zero exit.
+const EXPLICIT: &str = "2024-01-02 price EUR 1.10 USD\n2024-01-03 price HOOL 100.00 USD\n";
+
 fn query(ledger: &str, bql: &str) -> String {
+    let out = execute(ledger, bql);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn execute(ledger: &str, bql: &str) -> std::process::Output {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let file = dir.path().join("ledger.beancount");
     std::fs::write(&file, ledger).expect("write ledger");
@@ -44,12 +56,7 @@ fn query(ledger: &str, bql: &str) -> String {
         .env("XDG_CONFIG_HOME", dir.path())
         .output()
         .expect("run rledger query");
-    assert!(
-        out.status.success(),
-        "rledger query failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).expect("utf8 stdout")
+    out
 }
 
 /// The expected table, one line per entry. Lines are spelled out with
@@ -76,9 +83,12 @@ fn test_query_convert_without_implicit_prices_plugin_leaves_units() {
 }
 
 #[test]
-fn test_query_convert_with_implicit_prices_plugin_converts() {
+fn test_query_convert_requires_explicit_prices() {
+    let rejected = execute(&format!("{PLUGIN}{LEDGER}"), CONVERT);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("read-only"));
     assert_eq!(
-        query(&format!("{PLUGIN}{LEDGER}"), CONVERT),
+        query(&format!("{EXPLICIT}{LEDGER}"), CONVERT),
         table(&[
             "  account          c             v         p  ",
             "------------  ------------  ------------  ----",
@@ -91,10 +101,10 @@ fn test_query_convert_with_implicit_prices_plugin_converts() {
 }
 
 #[test]
-fn test_query_prices_table_lists_plugin_prices_only() {
+fn test_query_prices_table_lists_explicit_prices_only() {
     assert_eq!(query(LEDGER, "SELECT * FROM #prices"), "");
     assert_eq!(
-        query(&format!("{PLUGIN}{LEDGER}"), "SELECT * FROM #prices"),
+        query(&format!("{EXPLICIT}{LEDGER}"), "SELECT * FROM #prices"),
         table(&[
             "   date     curr     amount  ",
             "----------  ----  -----------",

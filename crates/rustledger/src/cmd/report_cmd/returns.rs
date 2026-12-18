@@ -390,6 +390,7 @@ pub(super) fn report_returns<W: Write>(
     income: &[String],
     currency_arg: Option<&str>,
     end_arg: Option<&str>,
+    today: NaiveDate,
     by_group: bool,
     ctx: &DisplayContext,
     format: &OutputFormat,
@@ -411,7 +412,7 @@ pub(super) fn report_returns<W: Write>(
         Some(s) => s
             .parse()
             .with_context(|| format!("invalid --end date {s:?} (expected YYYY-MM-DD)"))?,
-        None => jiff::ZonedDateTime::now().date(),
+        None => today,
     };
 
     let whole_scope = Scope::new(investments.to_vec(), income.to_vec());
@@ -1196,6 +1197,7 @@ mod tests {
             &[],
             None,
             Some("2020-12-31"),
+            d(2020, 12, 31),
             true,
             &ctx,
             &OutputFormat::Text,

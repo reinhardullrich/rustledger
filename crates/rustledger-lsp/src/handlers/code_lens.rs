@@ -44,7 +44,6 @@ use rustledger_parser::ParseResult;
 use rustledger_validate::ErrorCode;
 use std::collections::HashMap;
 
-use super::diagnostics::validation_would_run;
 use super::utils::{LineIndex, PositionEncoding, count_noun};
 
 /// Handle a code lens request.
@@ -59,13 +58,6 @@ use super::utils::{LineIndex, PositionEncoding, count_noun};
 /// between server initialization and the first `publish_diagnostics`
 /// call). The balance lens then renders neutrally — never claiming a
 /// verdict the lens cannot back up.
-///
-/// The balance lens ALSO renders neutrally when validation would have
-/// been skipped for this buffer (`source.len() > MAX_VALIDATION_FILE_SIZE`;
-/// a parse error no longer skips it, #2949). Without this, the
-/// diagnostic cache reads `Some(&[])` and the lens would render `✓`
-/// for assertions the validator never evaluated — the inverse-symmetric
-/// failure of #1264.
 pub fn handle_code_lens(
     params: &CodeLensParams,
     source: &str,
@@ -76,16 +68,6 @@ pub fn handle_code_lens(
     let line_index = LineIndex::new(source, encoding);
     let mut lenses = Vec::new();
     let uri = params.text_document.uri.as_str();
-    // Even with a populated cache, the validator may have declined to
-    // run (a large file). Treat that as cold-
-    // start for the lens: the cache is `Some(&[])` not because the
-    // assertion holds but because no balance verdict was computed.
-    let verdict_diagnostics = if validation_would_run(source) {
-        cached_diagnostics
-    } else {
-        None
-    };
-
     // Collect account usage statistics
     let account_stats = collect_account_stats(parse_result);
 
@@ -168,7 +150,7 @@ pub fn handle_code_lens(
                     bal.amount.number.clone(),
                     bal.amount.currency.as_ref(),
                     line,
-                    verdict_diagnostics,
+                    cached_diagnostics,
                 );
                 lenses.push(CodeLens {
                     range: Range {
@@ -241,11 +223,9 @@ const BALANCE_ERROR_CODES: &[&str] = &[ErrorCode::BalanceAssertionFailed.code()]
 /// Render the balance lens title for a balance directive on `line`.
 ///
 /// `cached_diagnostics` is the validator's last-computed verdict for
-/// this URI (after [`validation_would_run`] confirmed the validator
-/// actually ran):
+/// this URI.
 ///
-/// - `None`: the validator hasn't run yet for this file (cold start)
-///   OR validation was skipped (parse errors, file too large). Render
+/// - `None` means the validator hasn't run yet for this file. Render
 ///   neutrally — `Balance: X USD` with no ✓/⚠ symbol. Never claim a
 ///   verdict we can't back up.
 /// - `Some(diags)` with a `BALANCE_ERROR_CODES` entry at `line`: the
@@ -785,50 +765,36 @@ mod tests {
         );
     }
 
-    /// When the buffer is over the validation size cap, `all_diagnostics`
-    /// skips validation entirely; the cache for the URI then holds nothing
-    /// at the balance line. The lens MUST render neutrally in this case,
-    /// not ✓: the validator did not evaluate the assertion. This is the
-    /// inverse-symmetric failure of the #1264 dead-link UX (silent ✓
-    /// instead of silent ⚠): both come from the lens asserting verdicts it
-    /// cannot back up. (A parse error used to skip validation too; it no
-    /// longer does, as `rledger check` validates after one, #2949.)
     #[test]
-    fn balance_lens_neutral_when_the_size_cap_skips_validation() {
-        // Open + balance directives first, then comment lines enough to put
-        // the buffer over the 500 KB cap.
-        let mut source = String::from(
-            "2024-01-01 open Assets:Bank USD\n2024-01-31 balance Assets:Bank 100.00 USD\n",
-        );
-        source.push_str(&"; padding\n".repeat(60 * 1024));
-        assert!(
-            !super::super::diagnostics::validation_would_run(&source),
-            "test setup: the buffer must be over the validation size cap"
-        );
-        let result = parse(&source);
-        let params = code_lens_params();
-
-        // Diagnostic cache populated and contains nothing at the
-        // balance line. Pre-fix the lens would have read this as
-        // "validator approved" and rendered ✓.
-        let balance_lens = find_balance_lens(
-            handle_code_lens(
-                &params,
-                &source,
+    fn large_buffer_balance_lens_uses_the_actual_validation_result() {
+        for (amount, verdict) in [(100, '⚠'), (0, '✓')] {
+            let source = format!(
+                ";{}\n2024-01-01 open Assets:Bank USD\n2024-01-31 balance Assets:Bank {amount} USD\n",
+                "x".repeat(512 * 1024)
+            );
+            let result = parse(&source);
+            let diags = super::super::diagnostics::all_diagnostics(
                 &result,
-                Some(&[]),
+                &source,
+                None,
+                None,
+                None,
+                &[],
                 PositionEncoding::Utf16,
-            )
-            .expect("lenses emitted"),
-        );
-        let cmd = balance_lens.command.as_ref().expect("ships resolved");
-        assert!(
-            !cmd.title.contains('✓') && !cmd.title.contains('⚠'),
-            "size-cap skip path: lens must not claim a verdict the \
-             validator never computed. got {:?}",
-            cmd.title
-        );
-        assert!(cmd.title.starts_with("Balance:"));
+            );
+            let lens = find_balance_lens(
+                handle_code_lens(
+                    &code_lens_params(),
+                    &source,
+                    &result,
+                    Some(&diags),
+                    PositionEncoding::Utf16,
+                )
+                .expect("lenses emitted"),
+            );
+            let title = lens.command.expect("resolved").title;
+            assert!(title.contains(verdict), "{title}: {diags:?}");
+        }
     }
 
     /// A non-balance ERROR diagnostic at the balance directive's line

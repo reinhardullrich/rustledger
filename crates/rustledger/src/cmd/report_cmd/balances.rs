@@ -137,7 +137,12 @@ pub(super) fn format_cost(
     ctx: &DisplayContext,
     format: &OutputFormat,
 ) -> String {
-    let date = cost.date.map(|d| format!(", {d}")).unwrap_or_default();
+    let day = ctx
+        .reporting_zone
+        .as_ref()
+        .and_then(|zone| cost.origin.as_deref()?.moment().map(|m| m.date_in(zone)))
+        .or(cost.date);
+    let date = day.map(|d| format!(", {d}")).unwrap_or_default();
     let label = cost
         .label
         .as_ref()

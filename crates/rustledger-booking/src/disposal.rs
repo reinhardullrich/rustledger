@@ -54,6 +54,8 @@ pub struct UnpricedLot {
     pub lot_value: Amount,
     /// The lot's acquisition date, when it carries one.
     pub acquired_date: Option<rustledger_core::NaiveDate>,
+    /// Original acquisition instant when known, for reporting in another zone.
+    pub acquired_at: Option<rustledger_core::Moment>,
     /// The lot had negative units: this reduction covers a short.
     pub short_sale: bool,
 }
@@ -296,6 +298,7 @@ fn sale_gains(
             proceeds,
             sale_date: txn.date,
             acquired_date: lot.acquired_date,
+            acquired_at: lot.acquired_at,
             short_sale: lot.short_sale,
         });
     }

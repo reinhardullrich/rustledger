@@ -4578,7 +4578,11 @@ mod tests {
         let published = drain_published(&receiver);
         assert_eq!(
             last_published_for(&published, &main),
-            Some(vec![("P0012".to_string(), 2)]),
+            Some(vec![
+                ("P0012".to_string(), 2),
+                ("PLUGIN_WRITE".to_string(), 0),
+                ("E1001".to_string(), 5)
+            ]),
             "{published:?}"
         );
     }
@@ -4614,8 +4618,8 @@ mod tests {
             let published = drain_published(&receiver);
             let b_codes = last_published_for(&published, &b).unwrap_or_default();
             assert!(
-                !b_codes.iter().any(|(c, _)| c == "E1001"),
-                "{broken:?}: auto_accounts must still open b's accounts: {published:?}"
+                b_codes.iter().filter(|(c, _)| c == "E1001").count() == 2,
+                "{broken:?}: b must still report unopened accounts: {published:?}"
             );
         }
     }
@@ -4947,8 +4951,8 @@ mod tests {
         let published = drain_published(&receiver);
         assert_eq!(
             last_published_for(&published, &b),
-            Some(vec![]),
-            "main's unsaved plugin opens b's accounts: {published:?}"
+            b_unopened_twice(),
+            "main's unsaved plugin cannot open b's accounts: {published:?}"
         );
 
         change_doc(
@@ -4959,16 +4963,16 @@ mod tests {
         );
         let published = drain_published(&receiver);
         assert_eq!(
-            shown_for(&published, &b, vec![]),
-            vec![],
+            shown_for(&published, &b, b_unopened_twice().unwrap()),
+            b_unopened_twice().unwrap(),
             "editing c publishes b with main's plugin too: {published:?}"
         );
 
         close_doc(&mut state, &c);
         let published = drain_published(&receiver);
         assert_eq!(
-            shown_for(&published, &b, vec![]),
-            vec![],
+            shown_for(&published, &b, b_unopened_twice().unwrap()),
+            b_unopened_twice().unwrap(),
             "closing c keeps main's plugin: {published:?}"
         );
 
@@ -5023,7 +5027,7 @@ mod tests {
             "every publish of b agrees: {published:?}"
         );
         assert!(
-            !for_b[0].iter().any(|(code, _)| code == "E1001"),
+            for_b[0].iter().any(|(code, _)| code == "E1001"),
             "with main's plugin: {published:?}"
         );
     }
@@ -5114,7 +5118,7 @@ mod tests {
             &[("main.beancount", &main_unsaved), ("b.beancount", &b_text)],
             "b.beancount",
         );
-        assert_eq!(saved, [], "A -> B -> C opens it");
+        assert_eq!(saved, [("E1001".to_string(), 3)], "renames cannot open A");
         assert_eq!(
             sorted(shown_for(&published, &b, shown)),
             saved,
@@ -5152,7 +5156,7 @@ mod tests {
             ],
             "b.beancount",
         );
-        assert_eq!(saved, [], "A -> B -> C opens it");
+        assert_eq!(saved, [("E1001".to_string(), 2)], "renames cannot open A");
         let on_disk = check_codes(
             &[
                 ("main.beancount", main_on_disk),
@@ -5376,10 +5380,15 @@ mod tests {
             .into_iter()
             .map(|(code, line, _)| (code, line))
             .collect();
-        assert_eq!(check, [("E2001".to_string(), 5)], "check's reference");
+        assert!(
+            check.contains(&("E1001".to_string(), 2))
+                && check.contains(&("E2001".to_string(), 5))
+                && check.contains(&("PLUGIN_WRITE".to_string(), 0)),
+            "{check:?}"
+        );
         assert_eq!(
             last_published_for(&published, &scratch).map(sorted),
-            Some(check),
+            Some(check.clone()),
             "{published:?}"
         );
         assert_eq!(
@@ -5398,7 +5407,7 @@ mod tests {
         let published = drain_published(&receiver);
         assert_eq!(
             last_published_for(&published, &other).map(sorted),
-            Some(vec![("E2001".to_string(), 5)]),
+            Some(check),
             "{published:?}"
         );
     }

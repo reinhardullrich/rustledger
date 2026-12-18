@@ -301,7 +301,7 @@ pub(super) fn run<W: Write>(
         .or_else(|| entry.and_then(|e| e.timezone.as_deref()));
     let time_zone = match zone_text {
         Some(text) => parse_time_zone(text)?,
-        None => jiff::tz::TimeZone::system(),
+        None => jiff::tz::TimeZone::UTC,
     };
     let today = args
         .today

@@ -112,8 +112,29 @@ pub const SURFACE_CASES: &[SurfaceCase] = &[
 
 2024-02-01 close Assets:Bank
 ",
-        findings: &[],
-        closes_nonempty: true,
+        findings: &[
+            Finding {
+                line: 1,
+                code: "PLUGIN_WRITE",
+                message: "plugin 'beancount.plugins.auto_accounts': ledger plugins are read-only",
+            },
+            Finding {
+                line: 3,
+                code: "E1001",
+                message: "Account Assets:Bank was never opened",
+            },
+            Finding {
+                line: 3,
+                code: "E1001",
+                message: "Account Equity:Opening was never opened",
+            },
+            Finding {
+                line: 7,
+                code: "E1001",
+                message: "Account Assets:Bank was never opened",
+            },
+        ],
+        closes_nonempty: false,
         refused: &[],
     },
     SurfaceCase {
@@ -134,7 +155,11 @@ pub const SURFACE_CASES: &[SurfaceCase] = &[
 
 2024-02-01 close Assets:Bank
 ",
-        findings: &[],
+        findings: &[Finding {
+            line: 1,
+            code: "PLUGIN_WRITE",
+            message: "plugin 'beancount.plugins.currency_accounts': ledger plugins are read-only",
+        }],
         closes_nonempty: true,
         refused: &[],
     },
@@ -495,7 +520,10 @@ $x
             },
         ],
         closes_nonempty: false,
-        refused: &["two fully elided: the last one", "two in one currency: the first one"],
+        refused: &[
+            "two fully elided: the last one",
+            "two in one currency: the first one",
+        ],
     },
     SurfaceCase {
         name: "an E3002 on a transaction that still books is reported from the postings as written",

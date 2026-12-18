@@ -29,9 +29,9 @@ rledger check [OPTIONS] [FILE]
 | `-v, --verbose` | Show verbose output including timing |
 | `-q, --quiet` | Suppress all output (just use exit code) |
 | `-C, --no-cache` | Disable the binary cache for parsed directives (also: `BEANCOUNT_DISABLE_LOAD_CACHE=1`) |
-| `-a, --auto` | Run beancount's auto plugins (`auto_accounts`, then `implicit_prices`), as `bean-check --auto` does |
+| `-a, --auto` | Check legacy automatic opens and prices. Proposed writes fail the check. |
 | `--plugin <WASM_FILE>` | Load a WASM plugin (can be repeated). Needs the plugin runtimes, which release binaries do not include |
-| `--native-plugin <NAME>` | Run a built-in native plugin, e.g. `implicit_prices` (can be repeated) |
+| `--native-plugin <NAME>` | Run a built-in native plugin, e.g. `check_commodity` (can be repeated) |
 | `-f, --format <FORMAT>` | Output format: `text`, `json` |
 | `--lint <NAME>` | Run non-fatal advisory lints alongside validation (can be repeated). Available: `transfers` |
 | `--lint-min-confidence <VALUE>` | Minimum confidence (0.0 - 1.0) for `--lint transfers` matches to be reported (default: 0.8) |
@@ -132,10 +132,10 @@ The field is absent unless the flag is given.
 
 ```bash
 # Enable specific plugins
-rledger check --native-plugin auto_accounts --native-plugin implicit_prices ledger.beancount
+rledger check --native-plugin check_commodity --native-plugin noduplicates ledger.beancount
 
 # Plugins declared in the file are auto-detected
-# plugin "beancount.plugins.auto_accounts"  <- uses native implementation
+# plugin "beancount.plugins.noduplicates"  <- uses native implementation
 ```
 
 ### JSON Output

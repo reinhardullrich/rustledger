@@ -108,6 +108,8 @@ pub struct InputCost {
 pub struct InputPosting {
     pub account: String,
     #[serde(default)]
+    pub flag: Option<String>,
+    #[serde(default)]
     pub units: Option<InputAmount>,
     #[serde(default)]
     pub cost: Option<InputCost>,
@@ -234,6 +236,15 @@ pub enum InputEntry {
     },
 }
 
+// Timestamps have a separate, lossless field in the typed protocol.
+// The journal parser also accepts a timed header and extracts its UTC day.
+fn calendar_date(text: &str) -> Result<rustledger_core::NaiveDate, String> {
+    if text.contains('T') {
+        return Err("expected a calendar date. Use executed_at for a timestamp".into());
+    }
+    rustledger_parser::parse_date(text)
+}
+
 fn default_flag() -> String {
     "*".to_string()
 }
@@ -247,10 +258,45 @@ pub fn json_to_meta_value(value: &serde_json::Value) -> MetaValue {
     rustledger_core::json_to_meta_value(value)
 }
 
-/// Convert `HashMap<String, Value>` to core Metadata.
-pub fn json_map_to_metadata(map: &HashMap<String, serde_json::Value>) -> Metadata {
-    map.iter()
-        .map(|(k, v)| (k.clone(), json_to_meta_value(v)))
+fn checked_meta_value(value: &serde_json::Value) -> Result<MetaValue, String> {
+    if let Some(obj) = value.as_object()
+        && obj.len() == 1
+        && let Some((kind, raw)) = obj.iter().next()
+        && let Some(text) = raw.as_str()
+    {
+        match kind.as_str() {
+            "account" => return parse_account("metadata", text).map(MetaValue::Account),
+            "currency" if rustledger_parser::is_valid_currency(text) => {
+                return Ok(MetaValue::Currency(text.into()));
+            }
+            "tag" => return Ok(MetaValue::Tag(text.into())),
+            "link" => return Ok(MetaValue::Link(text.into())),
+            "date" => {
+                return calendar_date(text)
+                    .map(MetaValue::Date)
+                    .map_err(|e| format!("invalid metadata date {text}: {e}"));
+            }
+            _ => {}
+        }
+    }
+    let parsed = json_to_meta_value(value);
+    if matches!(parsed, MetaValue::None) && !value.is_null() {
+        return Err("invalid metadata value".into());
+    }
+    Ok(parsed)
+}
+
+fn checked_metadata(map: &HashMap<String, serde_json::Value>) -> Result<Metadata, String> {
+    let mut pairs: Vec<_> = map.iter().collect();
+    pairs.sort_unstable_by_key(|(k, _)| *k);
+    pairs
+        .into_iter()
+        .map(|(k, v)| {
+            Ok((
+                k.clone(),
+                checked_meta_value(v).map_err(|e| format!("{k}: {e}"))?,
+            ))
+        })
         .collect()
 }
 
@@ -286,7 +332,7 @@ pub fn input_entry_to_directive_with(
     entry: &InputEntry,
     _stated_totals: bool,
 ) -> Result<Directive, String> {
-    match entry {
+    let converted: Result<Directive, String> = match entry {
         InputEntry::Transaction {
             date,
             flag,
@@ -297,13 +343,14 @@ pub fn input_entry_to_directive_with(
             postings,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
 
             let flag = match flag.as_str() {
                 "*" | "txn" => '*',
                 "!" => '!',
-                other => other.chars().next().unwrap_or('*'),
+                other => other
+                    .parse::<char>()
+                    .map_err(|_| format!("invalid transaction flag {other:?}"))?,
             };
 
             let postings: Vec<rustledger_core::Spanned<rustledger_core::Posting>> = postings
@@ -378,13 +425,14 @@ pub fn input_entry_to_directive_with(
                                 }
                             };
                             Ok::<_, String>(rustledger_core::CostSpec {
+                                origin:None,
                                 number,
                                 currency: c.currency.clone().map(Into::into),
                                 date: c
                                     .date
                                     .as_deref()
                                     .map(|d| {
-                                        rustledger_parser::parse_date(d)
+                                        calendar_date(d)
                                             .map_err(|e| format!("Invalid cost date '{d}': {e}"))
                                     })
                                     .transpose()?,
@@ -406,15 +454,16 @@ pub fn input_entry_to_directive_with(
                         units,
                         cost: cost.map(Box::new),
                         price: price.map(Box::new),
-                        flag: None,
-                        meta: json_map_to_metadata(&p.meta).into(),
+                        flag: p.flag.as_deref().map(|text| text.parse::<char>()
+                            .map_err(|_|format!("invalid posting flag {text:?}"))).transpose()?,
+                        meta: checked_metadata(&p.meta)?.into(),
                         comments: rustledger_core::PostingComments::new(),
                         booking: Default::default(),
                     }))
                 })
                 .collect::<Result<_, String>>()?;
 
-            Ok(Directive::Transaction(rustledger_core::Transaction {
+            let mut tx = rustledger_core::Transaction {
                 date,
                 flag,
                 payee: payee.clone().map(Into::into),
@@ -425,8 +474,10 @@ pub fn input_entry_to_directive_with(
                     Default::default(),
                 ),
                 postings,
-                meta: json_map_to_metadata(meta).into(),
-            }))
+                meta: checked_metadata(meta)?.into(),
+            };
+            tx.decode_timeline()?;
+            Ok(Directive::Transaction(tx))
         }
         InputEntry::Open {
             date,
@@ -435,14 +486,13 @@ pub fn input_entry_to_directive_with(
             booking,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Open(rustledger_core::Open {
                 date,
                 account: parse_account("open", account)?,
                 currencies: currencies.iter().map(|c| c.clone().into()).collect(),
                 booking: booking.as_deref().map(Into::into),
-                meta: json_map_to_metadata(meta).into(),
+                meta: checked_metadata(meta)?.into(),
             }))
         }
         InputEntry::Close {
@@ -450,12 +500,11 @@ pub fn input_entry_to_directive_with(
             account,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Close(rustledger_core::Close {
                 date,
                 account: parse_account("close", account)?,
-                meta: json_map_to_metadata(meta).into(),
+                meta: checked_metadata(meta)?.into(),
             }))
         }
         InputEntry::Balance {
@@ -464,15 +513,14 @@ pub fn input_entry_to_directive_with(
             amount,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Balance(
                 rustledger_core::Balance::new(
                     date,
                     parse_account("balance", account)?,
                     parse_input_amount("balance amount", amount)?,
                 )
-                .with_meta(json_map_to_metadata(meta)),
+                .with_meta(checked_metadata(meta)?),
             ))
         }
         InputEntry::Pad {
@@ -481,13 +529,12 @@ pub fn input_entry_to_directive_with(
             source_account,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Pad(rustledger_core::Pad {
                 date,
                 account: parse_account("pad", account)?,
                 source_account: parse_account("pad source", source_account)?,
-                meta: json_map_to_metadata(meta).into(),
+                meta: checked_metadata(meta)?.into(),
             }))
         }
         InputEntry::Commodity {
@@ -495,12 +542,11 @@ pub fn input_entry_to_directive_with(
             currency,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Commodity(rustledger_core::Commodity {
                 date,
                 currency: currency.clone().into(),
-                meta: json_map_to_metadata(meta).into(),
+                meta: checked_metadata(meta)?.into(),
             }))
         }
         InputEntry::Price {
@@ -509,13 +555,12 @@ pub fn input_entry_to_directive_with(
             amount,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Price(rustledger_core::Price {
                 date,
                 currency: currency.clone().into(),
                 amount: parse_input_amount("price amount", amount)?,
-                meta: json_map_to_metadata(meta).into(),
+                meta: checked_metadata(meta)?.into(),
             }))
         }
         InputEntry::Event {
@@ -524,13 +569,12 @@ pub fn input_entry_to_directive_with(
             value,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Event(rustledger_core::Event {
                 date,
                 event_type: event_type.clone(),
                 value: value.clone(),
-                meta: json_map_to_metadata(meta).into(),
+                meta: checked_metadata(meta)?.into(),
             }))
         }
         InputEntry::Note {
@@ -541,8 +585,7 @@ pub fn input_entry_to_directive_with(
             links,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Note(rustledger_core::Note {
                 date,
                 account: parse_account("note", account)?,
@@ -550,7 +593,7 @@ pub fn input_entry_to_directive_with(
                 // Carried since #2573, as `InputEntry::Document` below does.
                 tags: tags.iter().map(|t| t.clone().into()).collect(),
                 links: links.iter().map(|l| l.clone().into()).collect(),
-                meta: json_map_to_metadata(meta).into(),
+                meta: checked_metadata(meta)?.into(),
             }))
         }
         InputEntry::Document {
@@ -561,15 +604,14 @@ pub fn input_entry_to_directive_with(
             links,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Document(rustledger_core::Document {
                 date,
                 account: parse_account("document", account)?,
                 path: path.clone(),
                 tags: tags.iter().map(|t| t.clone().into()).collect(),
                 links: links.iter().map(|l| l.clone().into()).collect(),
-                meta: json_map_to_metadata(meta).into(),
+                meta: checked_metadata(meta)?.into(),
             }))
         }
         InputEntry::Query {
@@ -578,13 +620,12 @@ pub fn input_entry_to_directive_with(
             query_string,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Query(rustledger_core::Query {
                 date,
                 name: name.clone(),
                 query: query_string.clone(),
-                meta: json_map_to_metadata(meta).into(),
+                meta: checked_metadata(meta)?.into(),
             }))
         }
         InputEntry::Custom {
@@ -593,16 +634,21 @@ pub fn input_entry_to_directive_with(
             values,
             meta,
         } => {
-            let date = rustledger_parser::parse_date(date)
-                .map_err(|e| format!("Invalid date '{date}': {e}"))?;
+            let date = calendar_date(date).map_err(|e| format!("Invalid date '{date}': {e}"))?;
             Ok(Directive::Custom(rustledger_core::Custom {
                 date,
                 custom_type: custom_type.clone(),
-                values: values.iter().map(json_to_meta_value).collect(),
-                meta: json_map_to_metadata(meta).into(),
+                values: values
+                    .iter()
+                    .map(checked_meta_value)
+                    .collect::<Result<_, _>>()?,
+                meta: checked_metadata(meta)?.into(),
             }))
         }
-    }
+    };
+    let directive = converted?;
+    rustledger_loader::validate_directive(&directive)?;
+    Ok(directive)
 }
 
 #[cfg(test)]
@@ -840,6 +886,22 @@ mod tests {
             "malformed price amount must surface a parse error"
         );
         assert!(result.unwrap_err().contains("price amount"));
+    }
+
+    #[test]
+    fn typed_execution_is_restored_on_entry_creation() {
+        let entry: InputEntry = serde_json::from_str(
+            r#"{
+            "type":"transaction","date":"2026-01-02","flag":"*","tags":[],"links":[],"postings":[],
+            "meta":{"executed_at":"2026-01-02T00:00:00.000000001Z","event_id":"fill-1"}
+        }"#,
+        )
+        .unwrap();
+        let rustledger_core::Directive::Transaction(tx) = input_entry_to_directive(&entry).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(tx.execution().unwrap().event_id(), Some("fill-1"));
     }
 
     #[test]

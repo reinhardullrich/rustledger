@@ -7,6 +7,7 @@ use rustledger_core::{Amount, BookingMethod, CostNumber, CostSpec, Number, Posti
 /// A resolved per-unit cost spec, as booking would leave it.
 fn spec(number: &str, cur: &str, day: u32) -> CostSpec {
     CostSpec {
+        origin: None,
         number: Some(CostNumber::PerUnit {
             value: number.parse::<Number>().unwrap(),
         }),
@@ -32,6 +33,7 @@ fn amount(n: &str, cur: &str) -> Amount {
 /// standing, it is ambiguous — the #1987 shape.
 const fn empty_spec() -> CostSpec {
     CostSpec {
+        origin: None,
         number: None,
         currency: None,
         date: None,
@@ -317,6 +319,7 @@ fn a_failing_transaction_undoes_a_wildcard_merge() {
     // originals outright.
     let mut merge_leg = Posting::new("Assets:Broker", amount("-5", "AAPL"));
     merge_leg.cost = Some(Box::new(CostSpec {
+        origin: None,
         number: None,
         currency: None,
         date: None,
@@ -466,6 +469,7 @@ fn a_wildcard_merge_books_and_applies_leaving_the_pool() {
 
     let mut merge_sell = Posting::new("Assets:Broker", amount("-5", "AAPL"));
     merge_sell.cost = Some(Box::new(CostSpec {
+        origin: None,
         number: None,
         currency: None,
         date: None,
@@ -524,6 +528,7 @@ fn a_merge_applied_against_different_inventory_is_reported() {
 
     let mut merge_sell = Posting::new("Assets:Broker", amount("-5", "AAPL"));
     merge_sell.cost = Some(Box::new(CostSpec {
+        origin: None,
         number: None,
         currency: None,
         date: None,
@@ -613,6 +618,7 @@ fn a_wildcard_augmentation_is_added_not_checked() {
     // cost differs from the pool the short lot would merge into.
     let mut augment = Posting::new("Assets:Short", amount("10", "X"));
     augment.cost = Some(Box::new(CostSpec {
+        origin: None,
         number: Some(rustledger_core::CostNumber::PerUnit {
             value: "110".parse().expect("literal parses"),
         }),
@@ -677,6 +683,7 @@ fn a_rejected_merge_closing_a_short_errors_rather_than_panicking() {
     // matches — the shape that used to panic.
     let mut close = Posting::new("Assets:Short", amount("10", "X"));
     close.cost = Some(Box::new(CostSpec {
+        origin: None,
         number: Some(rustledger_core::CostNumber::PerUnit {
             value: "110".parse().expect("literal parses"),
         }),
@@ -740,6 +747,7 @@ fn a_buy_and_a_merge_sale_in_one_transaction_is_not_a_mismatch() {
     buy.cost = Some(Box::new(spec("120.00", "USD", 2)));
     let mut sell = Posting::new("Assets:Stock", amount("-5", "X"));
     sell.cost = Some(Box::new(CostSpec {
+        origin: None,
         number: None,
         currency: None,
         date: None,
@@ -781,6 +789,7 @@ fn a_buy_earlier_in_the_transaction_does_not_move_the_pool() {
     buy.cost = Some(Box::new(spec("120.00", "USD", 2)));
     let mut sell = Posting::new("Assets:Stock", amount("-5", "X"));
     sell.cost = Some(Box::new(CostSpec {
+        origin: None,
         number: None,
         currency: None,
         date: None,
@@ -851,6 +860,7 @@ fn realizing_refuses_a_moved_pool_and_replaying_does_not() {
     fn booked_wildcard_sale() -> Posting {
         let mut leg = Posting::new("Assets:Broker", amount("-5", "AAPL"));
         leg.cost = Some(Box::new(CostSpec {
+            origin: None,
             number: Some(CostNumber::PerUnit {
                 value: "110".parse().unwrap(),
             }),
@@ -962,6 +972,7 @@ fn a_booked_wildcard_cover_of_a_short_records_a_reduction_and_applies() {
 
     let mut close = Posting::new("Assets:Short", amount("5", "X"));
     close.cost = Some(Box::new(CostSpec {
+        origin: None,
         number: None,
         currency: None,
         date: None,
@@ -1040,6 +1051,7 @@ fn a_rejected_booked_cover_of_a_short_rolls_back_whole() {
     sell.cost = Some(Box::new(spec("100.00", "USD", 1)));
     let mut close = Posting::new("Assets:Short", amount("5", "X"));
     close.cost = Some(Box::new(CostSpec {
+        origin: None,
         number: None,
         currency: None,
         date: None,

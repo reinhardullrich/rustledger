@@ -141,10 +141,13 @@ fn execute_expand_pads(
 }
 
 #[cfg(feature = "plugins")]
-fn execute_plugin(directives: &[Directive], plugin_name: &str) -> Result<JsValue, JsError> {
+pub(crate) fn execute_plugin(
+    directives: &[Directive],
+    plugin_name: &str,
+    mut errors: Vec<Error>,
+) -> Result<JsValue, JsError> {
     use rustledger_plugin::{
         NativePluginRegistry, PluginInput, PluginOptions, directives_to_wrappers,
-        wrappers_to_directives,
     };
 
     let registry = NativePluginRegistry::global();
@@ -154,7 +157,10 @@ fn execute_plugin(directives: &[Directive], plugin_name: &str) -> Result<JsValue
     let Some(plugin) = registry.find_regular(plugin_name) else {
         let result = PluginResult {
             directives: Vec::new(),
-            errors: vec![Error::new(format!("Unknown plugin: {plugin_name}"))],
+            errors: {
+                errors.push(Error::new(format!("Unknown plugin: {plugin_name}")));
+                errors
+            },
         };
         return to_js(&result);
     };
@@ -166,33 +172,17 @@ fn execute_plugin(directives: &[Directive], plugin_name: &str) -> Result<JsValue
         config: None,
     };
 
-    let input_dirs = input.directives.clone();
     let output = plugin.process(input);
-    let materialized = crate::api::materialize_plugin_ops(&input_dirs, &output);
-
-    let output_directives = match wrappers_to_directives(&materialized) {
-        Ok(dirs) => dirs,
-        Err(e) => {
-            let result = PluginResult {
-                directives: Vec::new(),
-                errors: vec![Error::new(format!("Conversion error: {e}"))],
-            };
-            return to_js(&result);
-        }
-    };
-
+    errors.extend(output.errors.iter().map(|e| match e.severity {
+        rustledger_plugin::PluginErrorSeverity::Warning => Error::warning(e.message.clone()),
+        rustledger_plugin::PluginErrorSeverity::Error => Error::new(e.message.clone()),
+    }));
+    if let Err(reason) = rustledger_plugin::validate_read_only(directives.len(), &output.ops) {
+        errors.push(Error::new(format!("plugin '{plugin_name}': {reason}")));
+    }
     let result = PluginResult {
-        directives: output_directives.iter().map(directive_to_json).collect(),
-        errors: output
-            .errors
-            .iter()
-            .map(|e| match e.severity {
-                rustledger_plugin::PluginErrorSeverity::Warning => {
-                    Error::warning(e.message.clone())
-                }
-                rustledger_plugin::PluginErrorSeverity::Error => Error::new(e.message.clone()),
-            })
-            .collect(),
+        directives: directives.iter().map(directive_to_json).collect(),
+        errors,
     };
     to_js(&result)
 }
@@ -293,6 +283,10 @@ impl ParsedLedger {
         // (`restated_e3002_lines`); another transaction's E3002 stays a
         // validation finding, as the loader leaves it.
         let mut parse_errors = load.errors_beside_validation();
+        let query_refused = load.query_blocked
+            || validation_errors
+                .iter()
+                .any(crate::helpers::blocks_financial_output);
         if !load.restated_e3002_lines.is_empty() {
             let (refusals, findings) = validation_errors.into_iter().partition(|e| {
                 e.code.as_deref() == Some("E3002")
@@ -316,7 +310,7 @@ impl ParsedLedger {
             query_option_errors: load.query_option_errors,
             option_errors: load.option_errors,
             validation_errors,
-            query_refused: load.query_blocked,
+            query_refused,
             editor_cache,
             created_tables: std::cell::RefCell::default(),
         }
@@ -378,14 +372,8 @@ impl ParsedLedger {
 
     /// Run a BQL query on this ledger.
     ///
-    /// Refuses, with no columns and the load's errors, when the source failed
-    /// to parse or a transaction failed to book (`LedgerError::blocks_queries`,
-    /// the rule every query surface shares, #2861, #2882). Otherwise it
-    /// answers, and the result's `errors` lead with the load's other errors
-    /// (a plugin's, an unresolved include's) and option diagnostics, as the
-    /// free `query` reports them; validation errors stay in `getErrors`, as
-    /// the free `query` does not validate. Before #2882 it refused on any load
-    /// error and answered with no errors.
+    /// Incomplete inputs and blocking accounting errors return diagnostics
+    /// and no columns. Other findings accompany the rows.
     ///
     /// A table a `CREATE TABLE` makes stays for this ledger's later queries
     /// (#2579).
@@ -401,6 +389,11 @@ impl ParsedLedger {
                 errors: self
                     .parse_errors
                     .iter()
+                    .chain(
+                        self.validation_errors
+                            .iter()
+                            .filter(|e| crate::helpers::blocks_financial_output(e)),
+                    )
                     .chain(&self.query_option_errors)
                     .cloned()
                     .collect(),
@@ -507,7 +500,7 @@ impl ParsedLedger {
             };
             return to_js(&result);
         }
-        execute_plugin(&self.directives, plugin_name)
+        execute_plugin(&self.directives, plugin_name, Vec::new())
     }
 
     // =========================================================================
@@ -782,7 +775,7 @@ impl Ledger {
         entry_point: &str,
     ) -> Result<Self, String> {
         use rustledger_loader::{
-            FileSystem, LoadError, LoadOptions, Loader, VirtualFileSystem, process,
+            FileSystem, LoadError, LoadOptions, Loader, VirtualFileSystem, process_for_diagnostics,
         };
 
         let vfs = VirtualFileSystem::from_files(file_map);
@@ -849,7 +842,7 @@ impl Ledger {
         // so both arms below report them, as `validate_with_filesystem` does.
         let option_errors = option_warnings_to_errors(&load_result.options.warnings);
 
-        match process(load_result, &load_options) {
+        match process_for_diagnostics(load_result, &load_options) {
             Ok(ledger) => {
                 // The file-based query rule (#2861), whole
                 // (`Ledger::blocks_queries`): not over a parse error, a file
@@ -1007,13 +1000,7 @@ impl Ledger {
     /// (#2579).
     #[wasm_bindgen]
     pub fn query(&self, query_str: &str) -> Result<JsValue, JsError> {
-        // Refuses when a file failed to parse or a transaction failed to
-        // book (`LedgerError::blocks_queries`), and answers otherwise,
-        // reporting every other error (an include of a missing file, a failed
-        // assertion, ...) in the result's `errors` ahead of its own, and in
-        // `getErrors`, as `rledger query` and `queryMultiFile` do (#2861). It
-        // answered over a parse or booking failure; until #2882 an answer
-        // carried none of the load's errors.
+        // Preserve the loader's refusal for incomplete or invalid snapshots.
         if self.query_refused {
             return to_js(&QueryResult {
                 columns: Vec::new(),
@@ -1061,7 +1048,7 @@ impl Ledger {
     #[cfg(feature = "plugins")]
     #[wasm_bindgen(js_name = "runPlugin")]
     pub fn run_plugin(&self, plugin_name: &str) -> Result<JsValue, JsError> {
-        execute_plugin(&self.directives, plugin_name)
+        execute_plugin(&self.directives, plugin_name, Vec::new())
     }
 
     /// Get completions for a source string using cross-file data.
@@ -1453,6 +1440,23 @@ pub mod option_warning_severity_tests {
             fresh.is_valid(),
             "and must agree on validity"
         );
+    }
+
+    #[test]
+    fn exact_balance_refusal_survives_cache_restore() {
+        let src = "2024-01-01 open Assets:A\n2024-01-01 open Expenses:B\n2024-01-02 * \"fee\"\n  Assets:A -6 EUR\n  Expenses:B 5 EUR\n";
+        let fresh = ParsedLedger::new(src);
+        let restored = ParsedLedger::from_cache(&fresh.serialize().unwrap(), src).unwrap();
+        for parsed in [fresh, restored] {
+            assert!(parsed.query_refused);
+            assert!(
+                parsed
+                    .validation_errors
+                    .iter()
+                    .any(|e| e.code.as_deref() == Some("E3001"))
+            );
+        }
+        assert!(!ParsedLedger::new(&src.replace("-6 EUR", "-5 EUR")).query_refused);
     }
 
     /// A warning-only ledger must still be operable.

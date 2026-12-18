@@ -74,7 +74,7 @@ pub(super) fn posting_to_data(posting: &Posting) -> PostingData {
         cost: posting.cost.as_deref().map(cost_to_data),
         price: posting.price.as_deref().map(price_annotation_to_data),
         flag: posting.flag.map(|c| c.to_string()),
-        metadata: meta_to_data(&posting.meta),
+        metadata: meta_to_data(&posting.wire_metadata()),
         span: None,
     }
 }

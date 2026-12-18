@@ -36,16 +36,17 @@ fn messages(ledger: &Ledger) -> Vec<&str> {
 /// one level of backslashes. rledger used Rust's replacement syntax and
 /// produced `Expenses:Dining:\1`.
 #[test]
-fn rename_accounts_replacement_uses_python_group_references() {
+fn rename_accounts_cannot_apply_a_group_replacement() {
     let ledger = load_source(
         "plugin \"beancount_reds_plugins.rename_accounts.rename_accounts\" \
          \"{'Expenses:Food:(.*)': 'Expenses:Dining:\\\\\\\\1'}\"\n\
          2024-01-01 open Assets:Cash\n2024-01-01 open Expenses:Food:Lunch\n\
          2024-01-02 * \"x\"\n  Expenses:Food:Lunch  1 USD\n  Assets:Cash\n",
     );
+    assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
     assert_eq!(
         posting_accounts(&ledger),
-        ["Expenses:Dining:Lunch", "Assets:Cash"],
+        ["Expenses:Food:Lunch", "Assets:Cash"],
         "{:?}",
         messages(&ledger)
     );
@@ -203,13 +204,18 @@ fn long_short_reads_only_the_first_entry() {
          2024-02-01 * \"sell\"\n  Assets:Stock  -10 AAA {10 USD} @ 20 USD\n  \
          Assets:Cash  200 USD\n  Income:Capital-Gains  -100 USD\n",
     );
-    assert!(ledger.errors.is_empty(), "{:?}", messages(&ledger));
-    assert!(
-        posting_accounts(&ledger)
-            .iter()
-            .any(|a| a == "Income:Capital-Gains:Short"),
-        "{:?}",
-        posting_accounts(&ledger)
+
+    assert_eq!(ledger.errors.len(), 1, "{:?}", messages(&ledger));
+    assert_eq!(ledger.errors[0].code, "PLUGIN_WRITE");
+    assert_eq!(
+        posting_accounts(&ledger),
+        [
+            "Assets:Stock",
+            "Assets:Cash",
+            "Assets:Stock",
+            "Assets:Cash",
+            "Income:Capital-Gains"
+        ]
     );
 }
 
@@ -224,10 +230,12 @@ fn gain_loss_applies_a_later_rule_after_a_match_that_changed_nothing() {
          2024-01-01 open Assets:Cash\n2024-01-01 open Income:Brokerage:CG\n\
          2024-01-02 * \"x\"\n  Income:Brokerage:CG  -10 USD\n  Assets:Cash\n",
     );
-    assert!(ledger.errors.is_empty(), "{:?}", messages(&ledger));
+
+    assert_eq!(ledger.errors.len(), 1, "{:?}", messages(&ledger));
+    assert_eq!(ledger.errors[0].code, "PLUGIN_WRITE");
     assert_eq!(
         posting_accounts(&ledger),
-        ["Income:Brokerage:CG:Gains", "Assets:Cash"]
+        ["Income:Brokerage:CG", "Assets:Cash"]
     );
 }
 
@@ -308,13 +316,16 @@ fn rename_accounts_word_boundary_matches_as_beancount() {
          2024-01-01 open Assets:Cash\n2024-01-01 open Expenses:Food:Lunch\n\
          2024-01-02 * \"x\"\n  Expenses:Food:Lunch  1 USD\n  Assets:Cash\n",
     );
+    assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
     assert_eq!(
         posting_accounts(&ledger),
-        ["Expenses:Dining:Lunch", "Assets:Cash"],
+        ["Expenses:Food:Lunch", "Assets:Cash"],
         "{:?}",
         messages(&ledger)
     );
-    assert!(ledger.errors.is_empty(), "{:?}", messages(&ledger));
+
+    assert_eq!(ledger.errors.len(), 1, "{:?}", messages(&ledger));
+    assert_eq!(ledger.errors[0].code, "PLUGIN_WRITE");
 }
 
 /// An account holding a decomposed accent (U+0301, a word character to

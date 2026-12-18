@@ -1,5 +1,14 @@
 # Beancount Compatibility Report
 
+## Read-only ledger plugins
+
+Ledger extensions can report findings only. Return
+each input once, unchanged and in order. Examples that generate or modify
+directives describe upstream behavior. This fork rejects those operations.
+The fork reports `PLUGIN_WRITE` at the plugin declaration. See [read-only extensions](plugins.md).
+
+## Historical comparisons
+
 This document describes the compatibility between rustledger and Python beancount, based on testing 1,278 real-world beancount files from multiple sources (the nightly compatibility run of 2026-12-03; its latest results are on the `compatibility` branch).
 
 ## Local arithmetic contract
@@ -299,7 +308,7 @@ rustledger runs a Python plugin file in a sandbox (see [Python Plugin Compatibil
 - Reports `E8004` for a dotted module name (`plugin "mypackage.mymodule"`), or `E8005` in a build without the plugin runtimes, and `E8001` "Plugin not found" for a bare name no plugin has
 - Matches Python beancount's behavior of failing on a plugin it cannot import
 
-Rustledger has 33 native plugins. These 30 match Python beancount behavior:
+The upstream comparison below covers plugin logic in isolation. The fork refuses any edits these plugins return.
 
 - `auto_accounts`, `auto_tag`, `box_accrual`, `gain_loss`
 - `long_short`, `check_average_cost`, `check_closing`, `check_commodity`

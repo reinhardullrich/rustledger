@@ -5,7 +5,8 @@
 //! `CLEAR` said, through a formatter of its own that dropped costs, prices,
 //! metadata and the booking method, and escaped nothing.
 //!
-//! Every expected text below is bean-query's (beanquery 0.2.0, beancount
+//! Apart from the inferred lot group and amount needed for rebooking,
+//! the expected text below follows bean-query (beanquery 0.2.0, beancount
 //! 3.2.3) on the same ledger, byte for byte, except the column padding of the
 //! `open`, `price` and `balance` lines: beancount's printer pads those to fixed
 //! columns, and rledger prints them as `rledger format` writes them.
@@ -63,7 +64,9 @@ const FULL: &str = r#"2024-01-01 open Assets:B USD,X "FIFO"
   key: "value"
   Assets:B     3 X {100 USD, 2024-01-02, "lot-a"}
     pmeta: 1
+    inferred_date: 2024-01-02
   Assets:C  -300 USD
+    inferred_units: -300 USD
 
 2024-01-03 price X 110 USD
 2024-01-03 price X 111 USD
@@ -77,19 +80,24 @@ const FULL: &str = r#"2024-01-01 open Assets:B USD,X "FIFO"
 2024-01-07 * "lunch"
   Expenses:Food   12.50 USD
   Assets:C       -12.50 USD
+    inferred_units: -12.50 USD
 
 2024-01-08 balance Expenses:Food 12.50 USD
 
 2024-02-01 * "sell"
+  lot_check: "v1-4fc906e14d6f71972cd35d72dfcff74a558123271982cd11fa3a65d5db2e4d29"
   Assets:B   -1 X {100 USD, 2024-01-02, "lot-a"} @ 120 USD
+    inferred_lot: 0
   Assets:C  120 USD
   Income:G  -20 USD
+    inferred_units: -20 USD
 
 2024-02-03 price X 125 USD
 
 2024-02-05 * "lunch2"
   Expenses:Food   7.25 USD
   Assets:C       -7.25 USD
+    inferred_units: -7.25 USD
 
 2024-02-10 balance Expenses:Food 19.75 USD
 "#;
@@ -115,15 +123,19 @@ const OPENED: &str = r#"2024-01-01 open Assets:B USD,X "FIFO"
   Equity:Opening-Balances   -12.50 USD
 
 2024-02-01 * "sell"
+  lot_check: "v1-4fc906e14d6f71972cd35d72dfcff74a558123271982cd11fa3a65d5db2e4d29"
   Assets:B   -1 X {100 USD, 2024-01-02, "lot-a"} @ 120 USD
+    inferred_lot: 0
   Assets:C  120 USD
   Income:G  -20 USD
+    inferred_units: -20 USD
 
 2024-02-03 price X 125 USD
 
 2024-02-05 * "lunch2"
   Expenses:Food   7.25 USD
   Assets:C       -7.25 USD
+    inferred_units: -7.25 USD
 "#;
 
 /// `PRINT FROM CLOSE ON 2024-02-02 CLEAR`.
@@ -140,7 +152,9 @@ const CLOSED_CLEARED: &str = r#"2024-01-01 open Assets:B USD,X "FIFO"
   key: "value"
   Assets:B     3 X {100 USD, 2024-01-02, "lot-a"}
     pmeta: 1
+    inferred_date: 2024-01-02
   Assets:C  -300 USD
+    inferred_units: -300 USD
 
 2024-01-03 price X 110 USD
 2024-01-03 price X 111 USD
@@ -154,13 +168,17 @@ const CLOSED_CLEARED: &str = r#"2024-01-01 open Assets:B USD,X "FIFO"
 2024-01-07 * "lunch"
   Expenses:Food   12.50 USD
   Assets:C       -12.50 USD
+    inferred_units: -12.50 USD
 
 2024-01-08 balance Expenses:Food 12.50 USD
 
 2024-02-01 * "sell"
+  lot_check: "v1-4fc906e14d6f71972cd35d72dfcff74a558123271982cd11fa3a65d5db2e4d29"
   Assets:B   -1 X {100 USD, 2024-01-02, "lot-a"} @ 120 USD
+    inferred_lot: 0
   Assets:C  120 USD
   Income:G  -20 USD
+    inferred_units: -20 USD
 
 2024-02-01 T "Transfer balance for 'Expenses:Food' (Transfer balance)"
   Expenses:Food            -12.50 USD
@@ -178,7 +196,9 @@ const HAS_ACCOUNT: &str = r#"2024-01-01 open Assets:C USD
   key: "value"
   Assets:B     3 X {100 USD, 2024-01-02, "lot-a"}
     pmeta: 1
+    inferred_date: 2024-01-02
   Assets:C  -300 USD
+    inferred_units: -300 USD
 
 2024-01-04 balance Assets:C -300 USD
 
@@ -187,15 +207,20 @@ const HAS_ACCOUNT: &str = r#"2024-01-01 open Assets:C USD
 2024-01-07 * "lunch"
   Expenses:Food   12.50 USD
   Assets:C       -12.50 USD
+    inferred_units: -12.50 USD
 
 2024-02-01 * "sell"
+  lot_check: "v1-4fc906e14d6f71972cd35d72dfcff74a558123271982cd11fa3a65d5db2e4d29"
   Assets:B   -1 X {100 USD, 2024-01-02, "lot-a"} @ 120 USD
+    inferred_lot: 0
   Assets:C  120 USD
   Income:G  -20 USD
+    inferred_units: -20 USD
 
 2024-02-05 * "lunch2"
   Expenses:Food   7.25 USD
   Assets:C       -7.25 USD
+    inferred_units: -7.25 USD
 "#;
 
 fn load(source: &str) -> rustledger_loader::Ledger {
@@ -475,11 +500,11 @@ fn test_print_one_letter_currency_reads_back() {
          2024-01-01 open Assets:Cash G ,H\n\
          \n2024-01-01 commodity G\n\
          \n2024-01-02 * \"buy\"\n  \
-         Assets:Broker   1 X {1 G , 2024-01-02}\n  \
+         Assets:Broker   1 X {1 G , 2024-01-02}\n    inferred_date: 2024-01-02\n  \
          Assets:Broker   1 X {1 G , 2024-01-01}\n  \
-         Assets:Broker   1 X {1 G , 2024-01-02, \"label\"}\n  \
-         Assets:Broker   1 X {1 G , 2024-01-02}\n  \
-         Assets:Broker   1 X {3 G , 2024-01-02}\n  \
+         Assets:Broker   1 X {1 G , 2024-01-02, \"label\"}\n    inferred_date: 2024-01-02\n  \
+         Assets:Broker   1 X {1 G , 2024-01-02}\n    inferred_date: 2024-01-02\n  \
+         Assets:Broker   1 X {3 G , 2024-01-02}\n    inferred_date: 2024-01-02\n  \
          Assets:Broker   1 Y @ 1 G\n  \
          Assets:Cash    -8 G\n"
     );
@@ -553,7 +578,17 @@ fn print_total_cost_survives_three_partial_sales() {
     assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
     let printed = print_ledger(&ledger);
     assert_eq!(printed.matches("{(100 / 3) EUR,").count(), 4, "{printed}");
-    assert_eq!(printed.matches("(-20 / 3) EUR").count(), 3, "{printed}");
+    for row in [
+        "  Income:Gain  (-20 / 3) EUR",
+        "    inferred_units: (-20 / 3) EUR",
+        "    inferred_lot: 0",
+    ] {
+        assert_eq!(
+            printed.lines().filter(|line| *line == row).count(),
+            3,
+            "{printed}"
+        );
+    }
     let reloaded = load(&printed);
     assert!(reloaded.errors.is_empty(), "{:?}", reloaded.errors);
     assert_eq!(print_ledger(&reloaded), printed);

@@ -5,6 +5,11 @@ description: How to write custom WASM plugins for rustledger
 
 # Custom Plugins Guide
 
+**Local fork policy.** Ledger extensions can report findings only. Return
+each input once, unchanged and in order. Examples that generate or modify
+directives describe upstream behavior. This fork rejects those operations.
+See [read-only extensions](../reference/plugins.md).
+
 This guide walks you through creating custom plugins for rustledger using WebAssembly (WASM).
 
 ## Overview

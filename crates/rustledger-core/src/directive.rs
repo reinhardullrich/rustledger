@@ -498,6 +498,7 @@ pub struct TransactionExtras(Option<Box<TransactionExtraFields>>);
     derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
 )]
 struct TransactionExtraFields {
+    execution: Option<crate::ExecutionKey>,
     tags: crate::TagSet,
     links: crate::LinkSet,
     trailing_comments: CommentList,
@@ -525,6 +526,7 @@ impl TransactionExtras {
             Self(None)
         } else {
             Self(Some(Box::new(TransactionExtraFields {
+                execution: None,
                 tags,
                 links,
                 trailing_comments,
@@ -564,7 +566,10 @@ impl TransactionExtras {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.as_deref().is_none_or(|e| {
-            e.tags.is_empty() && e.links.is_empty() && e.trailing_comments.is_empty()
+            e.execution.is_none()
+                && e.tags.is_empty()
+                && e.links.is_empty()
+                && e.trailing_comments.is_empty()
         })
     }
 
@@ -595,7 +600,9 @@ impl fmt::Debug for TransactionExtras {
 
 impl PartialEq for TransactionExtras {
     fn eq(&self, other: &Self) -> bool {
-        self.tags() == other.tags()
+        self.0.as_ref().and_then(|e| e.execution.as_ref())
+            == other.0.as_ref().and_then(|e| e.execution.as_ref())
+            && self.tags() == other.tags()
             && self.links() == other.links()
             && self.trailing_comments() == other.trailing_comments()
     }
@@ -899,6 +906,55 @@ pub enum BookingDecision {
 }
 
 impl Posting {
+    /// Zero written units cannot establish a cost. A bare selector or an
+    /// elided quantity is not an explicit zero.
+    #[must_use]
+    pub fn zero_cost_units_error(&self) -> Option<String> {
+        self.cost.as_ref()?.number.as_ref()?;
+        let units = self.units.as_ref()?;
+        let zero = match units {
+            IncompleteAmount::Complete(a) => a.number.is_zero(),
+            IncompleteAmount::NumberOnly(n) => n.is_zero(),
+            IncompleteAmount::CurrencyOnly(_) => false,
+        };
+        zero.then(|| {
+            format!(
+                "Amount is zero: \"{units}\" held at a cost in posting to {}",
+                self.account
+            )
+        })
+    }
+
+    /// Check the written components independently. For a booked total,
+    /// report the original total rather than its derived unit price.
+    #[must_use]
+    pub fn negative_cost_error(&self) -> Option<String> {
+        use crate::CostNumber;
+        let cost = self.cost.as_ref()?;
+        let (label, value) = match cost.number.as_ref()? {
+            CostNumber::PerUnit { value } => ("per-unit", value),
+            CostNumber::Total { value } => ("total", value),
+            CostNumber::PerUnitFromTotal(b) => ("total", &b.total),
+            CostNumber::Compound { per_unit, total } => {
+                if per_unit.is_sign_negative() {
+                    ("per-unit", per_unit)
+                } else {
+                    ("total", total)
+                }
+            }
+        };
+        value.is_sign_negative().then(|| {
+            let units = self
+                .amount()
+                .map_or_else(|| "?".to_owned(), ToString::to_string);
+            let currency = cost.currency.as_ref().map_or("?", |c| c.as_str());
+            format!(
+                "Cost is negative: {label} cost ({value} {currency}) for {units} in posting to {}",
+                self.account
+            )
+        })
+    }
+
     /// Whether this posting, of `units`, REDUCES the account's inventory:
     /// booking's recorded decision ([`Self::booking`]) when there is one,
     /// otherwise derived from `inventory` (`None` when the account holds
@@ -984,7 +1040,7 @@ impl Posting {
     /// # use rustledger_core::{Posting, Amount, CostSpec, CostNumber, Spanned};
     /// # use rustledger_core::dec;
     /// # let cost = CostSpec { number: Some(CostNumber::PerUnit { value: dec!(150) }),
-    /// #     currency: Some("USD".into()), date: None, label: None, merge: false };
+    /// #     currency: Some("USD".into()), ..CostSpec::empty() };
     /// let spanned: Spanned<Posting> = Spanned::synthesized(
     ///     Posting::new("Assets:Stock", Amount::new(dec!(10), "AAPL"))
     /// );
@@ -1384,7 +1440,7 @@ impl Directive {
 /// Pinned by `cross_file_same_date_directives_keep_include_order` and recorded
 /// in `docs/reference/compatibility.md` (#2149).
 pub fn sort_directives(directives: &mut [Directive]) {
-    directives.sort_by_cached_key(booking_sort_key);
+    directives.sort_by_cached_key(|d| (booking_sort_key(d), crate::execution_key(d)));
 }
 
 /// The canonical booking-order sort key: `(date, priority)`.
@@ -1547,7 +1603,7 @@ impl Serialize for Transaction {
 impl<'de> Deserialize<'de> for Transaction {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let r = TransactionRepr::deserialize(deserializer)?;
-        Ok(Self {
+        let mut tx = Self {
             date: r.date,
             flag: r.flag,
             payee: r.payee,
@@ -1555,11 +1611,40 @@ impl<'de> Deserialize<'de> for Transaction {
             extras: TransactionExtras::from_parts(r.tags, r.links, r.trailing_comments),
             meta: r.meta,
             postings: r.postings,
-        })
+        };
+        tx.refresh_execution().map_err(serde::de::Error::custom)?;
+        Ok(tx)
     }
 }
 
 impl Transaction {
+    /// Parsed execution information. Date-only transactions have none.
+    #[must_use]
+    pub fn execution(&self) -> Option<&crate::ExecutionKey> {
+        self.extras.0.as_ref()?.execution.as_ref()
+    }
+
+    /// A purchase may name either the UTC day or its source clock's day.
+    #[must_use]
+    pub fn is_execution_day(&self, date: NaiveDate) -> bool {
+        date == self.date
+            || matches!(self.meta.get("executed_at"),
+            Some(MetaValue::String(raw)) if raw.get(..10) == Some(date.to_string().as_str()))
+    }
+
+    /// Decode journal fields once at an input or edit boundary.
+    pub fn refresh_execution(&mut self) -> Result<(), String> {
+        let key = crate::ExecutionKey::from_metadata(self.date, &self.meta)?;
+        self.replace_execution(key);
+        Ok(())
+    }
+
+    pub(crate) fn replace_execution(&mut self, key: Option<Box<crate::ExecutionKey>>) {
+        if key.is_some() || self.execution().is_some() {
+            self.extras.fields_mut().execution = key.map(|k| *k);
+        }
+    }
+
     /// Create a new transaction.
     #[must_use]
     pub fn new(date: NaiveDate, narration: impl Into<InternedStr>) -> Self {
@@ -1944,6 +2029,68 @@ pub struct Open {
     pub booking: Option<InternedStr>,
     /// Metadata
     pub meta: MetaMap,
+}
+
+/// Lifecycle of a single account in chronological journal order.
+/// A repeated directive can never replace an earlier accepted decision.
+#[derive(Debug, Clone)]
+pub struct AccountState {
+    /// First accepted opening.
+    pub opened: NaiveDate,
+    /// Last active day, if closed.
+    pub closed: Option<NaiveDate>,
+    /// An empty set allows any currency.
+    pub currencies: rustc_hash::FxHashSet<crate::Currency>,
+    /// Lot matching method resolved at opening.
+    pub booking: crate::BookingMethod,
+}
+
+/// Accounts resolved from an ordered directive stream.
+pub type AccountTable = rustc_hash::FxHashMap<crate::Account, AccountState>;
+
+impl AccountState {
+    /// Register the first opening, including its default method.
+    /// # Errors
+    /// Returns the original opening date on a duplicate.
+    pub fn open(
+        accounts: &mut AccountTable,
+        open: &Open,
+        default: crate::BookingMethod,
+    ) -> Result<(), NaiveDate> {
+        use std::collections::hash_map::Entry;
+        match accounts.entry(open.account.clone()) {
+            Entry::Occupied(old) => Err(old.get().opened),
+            Entry::Vacant(slot) => {
+                slot.insert(Self {
+                    opened: open.date,
+                    closed: None,
+                    currencies: open.currencies.iter().cloned().collect(),
+                    booking: open
+                        .booking
+                        .as_deref()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(default),
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Keep the first closing date. Returns false on a duplicate.
+    #[must_use]
+    pub fn close(&mut self, date: NaiveDate) -> bool {
+        if self.closed.is_some() {
+            return false;
+        }
+        self.closed = Some(date);
+        true
+    }
+
+    /// Both the opening and closing days are active.
+    #[must_use]
+    pub fn active(&self, date: NaiveDate) -> bool {
+        self.opened <= date && self.closed.is_none_or(|end| date <= end)
+    }
 }
 
 impl Open {

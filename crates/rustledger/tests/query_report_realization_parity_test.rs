@@ -204,11 +204,11 @@ fn two_lot_fixture(method: &str) -> String {
 /// two wrong answers and calling it parity. Making booking failures fatal is
 /// what exposed it.
 ///
-/// NONE therefore reduces by price rather than by lot, which is the only shape
-/// that means anything when there are no lots.
+/// This fixture intentionally leaves the original costed positions alone.
+/// Mark that choice on the withdrawal even when booking is disabled.
 fn reduction_for(method: &str) -> &'static str {
     if method == "NONE" {
-        "  Assets:Broker   -5 AAPL @ 180.00 USD"
+        "  Assets:Broker   -5 AAPL @ 180.00 USD\n    allow_uncosted: TRUE"
     } else {
         "  Assets:Broker   -5 AAPL {} @ 180.00 USD"
     }

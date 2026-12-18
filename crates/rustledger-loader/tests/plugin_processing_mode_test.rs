@@ -171,7 +171,7 @@ fn test_raw_mode_runs_no_auto_plugins() {
     );
     assert_eq!(
         codes_of(&load_in(dir.path(), DEFAULT, body, &options)),
-        Vec::<String>::new()
+        ["E1001", "E1001", "PLUGIN_WRITE"]
     );
 }
 

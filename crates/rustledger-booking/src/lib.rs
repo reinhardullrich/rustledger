@@ -42,9 +42,10 @@ pub use interpolate::{
 };
 pub use pad::{
     PadError, PadOrigin, PadPlan, PadResult, PaddedAtCost, Padding, PlannedPadding,
-    SYNTH_PAD_NARRATION_PREFIX, SourcePosition, UnusedPad, is_synthesized_pad, merge_with_padding,
-    merge_with_padding_owned, merge_with_padding_spanned, pad_plan_reads_positions, pad_view,
-    plan_pads, process_pads, process_pads_at,
+    SYNTH_PAD_NARRATION_PREFIX, SourcePosition, UnusedPad, is_synthesized_pad,
+    merge_padding_into_sorted, merge_with_padding, merge_with_padding_owned,
+    merge_with_padding_spanned, pad_plan_reads_positions, pad_view, plan_pads, process_pads,
+    process_pads_at, process_pads_by_ref,
 };
 pub use record::BookingRecord;
 pub use unread::UnreadInventories;

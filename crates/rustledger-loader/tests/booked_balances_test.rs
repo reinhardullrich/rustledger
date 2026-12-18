@@ -145,11 +145,9 @@ fn test_booked_balances_not_kept_unless_asked() {
     assert!(ledger.booked_balances.is_none());
 }
 
-/// A regular plugin that changes the stream (here, adding a transaction's
-/// worth of postings the engine never applied) drops booking's record, and
-/// the inventories with it.
+/// A rejected price insertion cannot invalidate the engine inventory.
 #[test]
-fn test_booked_balances_dropped_when_a_plugin_changes_the_stream() {
+fn test_booked_balances_kept_when_a_plugin_attempts_to_change_the_stream() {
     let ledger = load_source(
         r#"
 plugin "beancount.plugins.implicit_prices"
@@ -161,7 +159,8 @@ plugin "beancount.plugins.implicit_prices"
 "#,
         &report_options(),
     );
-    assert!(ledger.booked_balances.is_none());
+    assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
+    assert_kept_and_equal(&ledger);
 }
 
 /// A plugin that keeps the stream as it was leaves them.

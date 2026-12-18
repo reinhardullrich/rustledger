@@ -37,18 +37,12 @@ fn string_cell(row: &js_sys::Array, i: u32) -> String {
         .unwrap_or_else(|| panic!("cell {i} is not a string: {:?}", row.get(i)))
 }
 
-fn number_cell(row: &js_sys::Array, i: u32) -> f64 {
-    row.get(i)
-        .as_f64()
-        .unwrap_or_else(|| panic!("cell {i} is not a number: {:?}", row.get(i)))
-}
-
 /// Check one surface: `query` runs a query on [`LEDGER`] loaded as `name`.
 fn check(query: impl Fn(&str) -> JsValue, name: &str) {
     let q = "SELECT filename, lineno, location FROM postings LIMIT 1";
     let row = first_row(&query(q), q);
     assert_eq!(string_cell(&row, 0), name, "{name}: filename");
-    assert_eq!(number_cell(&row, 1), 4.0, "{name}: lineno");
+    assert_eq!(string_cell(&row, 1), "4", "{name}: lineno");
     assert_eq!(
         string_cell(&row, 2),
         format!("{name}:4:"),
@@ -57,7 +51,7 @@ fn check(query: impl Fn(&str) -> JsValue, name: &str) {
 
     let q = "SELECT meta('lineno'), entry_meta('filename') LIMIT 1";
     let row = first_row(&query(q), q);
-    assert_eq!(number_cell(&row, 0), 4.0, "{name}: meta('lineno')");
+    assert_eq!(string_cell(&row, 0), "4", "{name}: meta('lineno')");
     assert_eq!(string_cell(&row, 1), name, "{name}: entry_meta('filename')");
 
     // bean-query: `Assets:Bank, -989.00 USD` (10 held, 999.00 asserted).
@@ -125,47 +119,35 @@ fn ledger_from_files_resolves_sources_and_discrepancy() {
     check(|q| ledger.query(q).expect("query"), "main.beancount");
 }
 
-/// A directive a plugin created names the plugin, fresh and restored from
-/// the cache alike (bean-query: `open`, `<auto_accounts>`, 0 and 1). A
-/// restored ledger read NULL: its source map lost the placeholders.
+/// Cache replay cannot enable generated account opens, even if a
+/// plugin would have supplied all missing accounts.
 #[wasm_bindgen_test]
-fn parsed_ledger_names_the_plugin_that_created_a_directive_after_the_cache() {
-    let source = "plugin \"beancount.plugins.auto_accounts\"
-
-2024-01-02 *
-  Assets:Bank     10 USD
-  Equity:Opening
-";
-    let q = "SELECT type, filename, lineno FROM #entries WHERE type = 'open' ORDER BY lineno";
-    let rows = |ledger: &rustledger_wasm::ParsedLedger| -> Vec<(String, String, f64)> {
-        let rows = js_sys::Array::from(&get_field(&ledger.query(q).expect("query"), "rows"));
-        rows.iter()
-            .map(|row| {
-                let row = js_sys::Array::from(&row);
-                (
-                    string_cell(&row, 0),
-                    string_cell(&row, 1),
-                    number_cell(&row, 2),
-                )
-            })
-            .collect()
+fn cached_ledger_preserves_plugin_write_refusal() {
+    let source = "plugin \"beancount.plugins.auto_accounts\"\n2024-01-02 *\n  Assets:Bank 10 USD\n  Equity:Opening\n";
+    let check = |ledger: &rustledger_wasm::ParsedLedger| {
+        let result = ledger.query("SELECT type FROM #entries").expect("query");
+        assert_eq!(
+            js_sys::Array::from(&get_field(&result, "columns")).length(),
+            0
+        );
+        assert_eq!(js_sys::Array::from(&get_field(&result, "rows")).length(), 0);
+        let errors = js_sys::Array::from(&get_field(&result, "errors"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| get_field(&e, "code").as_string().as_deref() == Some("PLUGIN_WRITE")),
+            "{errors:?}"
+        );
     };
-    let want = vec![
-        ("open".to_string(), "<auto_accounts>".to_string(), 0.0),
-        ("open".to_string(), "<auto_accounts>".to_string(), 1.0),
-    ];
     let fresh = rustledger_wasm::ParsedLedger::new(source);
-    assert_eq!(rows(&fresh), want, "fresh");
+    check(&fresh);
     let bytes = fresh.serialize().expect("serialize");
     let restored = rustledger_wasm::ParsedLedger::from_cache(&bytes, source).expect("from cache");
-    assert_eq!(rows(&restored), want, "restored");
+    check(&restored);
 }
 
-/// `queryMultiFile` answers over an include cycle and over an include glob
-/// matching nothing, as bean-query does: no load error but a parse error stops
-/// a query (`LoadError::blocks_queries`, #2861). It returned no rows.
 #[wasm_bindgen_test]
-fn query_multi_file_answers_over_a_cycle_and_an_empty_glob() {
+fn query_multi_file_refuses_a_cycle_and_an_empty_glob() {
     let cases = [
         (
             "include \"txn.beancount\"\n",
@@ -193,9 +175,11 @@ fn query_multi_file_answers_over_a_cycle_and_an_empty_glob() {
         let q = "SELECT filename, lineno FROM postings LIMIT 1";
         let result =
             rustledger_wasm::query_multi_file(files.into(), "main.beancount", q).expect("query");
-        let row = first_row(&result, includes);
-        assert_eq!(string_cell(&row, 0), "txn.beancount", "{includes}");
-        assert_eq!(number_cell(&row, 1), 2.0, "{includes}");
+        assert_eq!(js_sys::Array::from(&get_field(&result, "rows")).length(), 0);
+        assert_eq!(
+            js_sys::Array::from(&get_field(&result, "columns")).length(),
+            0
+        );
         let errors = js_sys::Array::from(&get_field(&result, "errors"));
         assert_eq!(errors.length(), 1, "{includes}: {errors:?}");
     }
@@ -341,11 +325,8 @@ mod query_answer_rule {
         assert!(ran >= 4, "only {ran} source-text cases");
     }
 
-    /// An `include` in source text has no file to read, and is reported as
-    /// missing; `query(source)` answers over it, as over a missing include
-    /// in a file (#2882). It refused, the error being severity-error.
     #[wasm_bindgen_test]
-    fn source_query_answers_over_an_unresolved_include() {
+    fn source_query_refuses_an_unresolved_include() {
         let source = concat!(
             "include \"other.beancount\"\n",
             "2024-01-01 open Assets:Cash\n2024-01-01 open Income:Salary\n",
@@ -355,7 +336,7 @@ mod query_answer_rule {
             name: "include in source text",
             entry: "main.beancount",
             files: &[],
-            rows: Some(&["pay"]),
+            rows: None,
             error: Some("other.beancount"),
             confinement: Confinement::Any,
             disk_only: false,
@@ -372,13 +353,7 @@ mod query_answer_rule {
     }
 }
 
-/// `queryWithHost` treats a `readFile` that throws an error whose `code` is
-/// set and is not `ENOENT` as a file the host could not read, which stops the
-/// query, as `rledger query` and bean-query refuse an include they cannot read
-/// (#2861). Every such throw was "not found", so the query answered without
-/// the file. A throw with no `code`, an `ENOENT` one and a `null` return stay
-/// a missing file, which the query answers over: the contract these entry
-/// points shipped with (v0.22.0).
+/// Missing and unreadable host inputs must both prevent financial output.
 #[wasm_bindgen_test]
 fn query_with_host_refuses_an_include_the_host_cannot_read() {
     // `missing` is the JS the host runs for any path but the entry file.
@@ -419,10 +394,13 @@ fn query_with_host_refuses_an_include_the_host_cannot_read() {
         ("a throw without a code", "throw new Error('not found');"),
         ("null", "return null;"),
     ] {
-        let answered = run(missing);
-        let row = first_row(&answered, label);
-        assert_eq!(string_cell(&row, 0), "pay", "{label}");
-        let errors = js_sys::Array::from(&get_field(&answered, "errors"));
+        let refused = run(missing);
+        assert_eq!(
+            js_sys::Array::from(&get_field(&refused, "rows")).length(),
+            0,
+            "{label}"
+        );
+        let errors = js_sys::Array::from(&get_field(&refused, "errors"));
         assert!(
             errors.length() > 0,
             "{label}: the missing include is reported"

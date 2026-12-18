@@ -1,0 +1,17 @@
+- **Transfer replay and diagnostics.** Older printed transfers with a matching event ID and link now use the same execution order, account checks and lot selection as current exports. Fresh transfers reject conflicting route and lot instructions. A fatal booking error no longer hides a missing include in `rledger check`.
+- Ordinary sales reject orphaned lot selection hints. Transit accounts must preserve individual lots. A failed transfer keeps earlier findings and generated receipts retain the original posting location.
+- Price quotes no longer separate immediate receipts from withdrawals at the same instant. Ordering accounts for inferred quantities. An unrelated pad no longer changes the funding check for a transfer fee.
+- Python checks distinguish Boolean metadata from equal numeric values. Blocked component loads retain diagnostics and withhold entries. Financial sessions validate and book supplied journals in Rust before exposing a snapshot.
+- Component sessions preserve the global booking method through entry replay and text export. They retain validation errors and verify expanded balance adjustments before replay.
+- Purchases reject stale execution references. The engine reserves transit before the first transfer and distinguishes plain links from transfer instructions.
+- Each Python check receives its own copy of the entries and options. A later check cannot undo a write to hide it from Rust.
+- Text and typed entries share validation before booking. Invalid method names, malformed flags and inconsistent split instructions fail before a snapshot is published. Typed dates reject misplaced timestamps.
+- Journal export retains summary accounts and configured checks. Unlocated check failures point to their declaration. ID assignment checks generated receipt IDs before writing.
+- Replacing the last directive or removing its last metadata item keeps the separator required by a single-letter currency.
+- Reject conflicting account roots and stale lot owners. Check saved costs before restoring selectors and recalculate inferred settlements before checking the final balance.
+- A timed transfer or fee cannot rely on a date-only deposit from the same UTC day.
+- File loading and sessions run identical host checks once and withhold figures when a check proposes a write.
+- Reject negative posting prices and duplicate account declarations. Duplicate metadata on a transfer now produces a located diagnostic in the checker and editor.
+- Check saved lot details before rebooking. Require reconciled balances for reports. Keep diagnostic queries available for failed balance assertions.
+- Run native aliases once per configuration. An explicit Python check cannot suppress a native check.
+- Use `assign-ids --all-files` to save a new journal tree with unique IDs across includes.

@@ -179,19 +179,8 @@ pub fn load_result_cached(
 /// tolerating it here also made the CLI contradict itself: one command calls a
 /// file unusable while another reports on it and claims success.
 ///
-/// Scoped deliberately to PARSE errors. Validation errors — an account never
-/// opened, a failed balance assertion — leave the entry stream complete and
-/// the arithmetic sound, so those still report exactly as beancount does. That
-/// is the common messy-ledger case and breaking it would be a real
-/// compatibility loss for no safety gain.
-///
-/// It also refuses, as bean-query does (#2861), when a file that exists could
-/// not be read: a decryption failure or an I/O error other than not-found
-/// (an include naming a directory). bean-query raises an uncaught `OSError`
-/// there and prints no rows; answering would silently leave the file out (a
-/// locked gpg-agent would make every balance zero). Every other load error
-/// (an include of a missing file, an include cycle, a duplicate include, an
-/// empty glob) is reported and the query answers, as bean-query answers.
+/// Missing, denied or cyclic inputs prevent reporting. A duplicate
+/// include of an already-loaded file does not leave any data out.
 ///
 /// This and [`bail_on_booking_errors`] are the CLI's application of the rule
 /// every file-based query surface shares (#2861):
@@ -290,12 +279,19 @@ pub fn bail_on_load_errors(raw: &rustledger_loader::LoadResult, file: &Path) -> 
 /// rejected and the ledger is booked with a method other than the one it
 /// asks for.
 pub fn bail_on_booking_errors(ledger: &rustledger_loader::Ledger, file: &Path) -> Result<()> {
+    if let Some(error) = ledger.errors.iter().find(|e| e.code == "PLUGIN_WRITE") {
+        anyhow::bail!("{}: {}", file.display(), error.message);
+    }
     if let Some(refusal) = ledger.query_refusal() {
+        let site = refusal.location.as_ref().map_or_else(
+            || file.display().to_string(),
+            |loc| format!("{}:{}", loc.file.display(), loc.line),
+        );
         anyhow::bail!(
-            "{}: {}. Run `rledger check {}` to see it.",
+            "invalid ledger options. Run `rledger check {}` for details.\n{site}: {}: {}",
             file.display(),
+            refusal.code,
             refusal.message,
-            file.display(),
         );
     }
     if let Some(error) = ledger
@@ -307,7 +303,7 @@ pub fn bail_on_booking_errors(ledger: &rustledger_loader::Ledger, file: &Path) -
             || file.display().to_string(),
             |loc| format!("{}:{}:{}", loc.file.display(), loc.line, loc.column),
         );
-        if error.code == "E4004" {
+        if error.code != "E3001" {
             anyhow::bail!("{site}: {}: {}", error.code, error.message);
         }
         anyhow::bail!(

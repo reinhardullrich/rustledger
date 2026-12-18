@@ -416,3 +416,19 @@ fn test_edit_preserves_compact_wide_and_rational_amounts() {
         );
     }
 }
+
+#[test]
+fn single_letter_currency_keeps_its_required_separator() {
+    let source = "2000-01-01 commodity G\n  aa: \"\"";
+    let removed = edit_at(source, 1, &Edit::RemoveMeta { key: "aa".into() }).unwrap();
+    assert_eq!(removed.text, "2000-01-01 commodity G\n");
+    let replaced = edit_at(
+        "2000-01-01 commodity EUR",
+        1,
+        &Edit::Replace {
+            entry: directive("2000-01-01 commodity G\n"),
+        },
+    )
+    .unwrap();
+    assert_eq!(replaced.text, removed.text);
+}

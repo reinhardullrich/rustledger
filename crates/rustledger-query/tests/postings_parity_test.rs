@@ -81,6 +81,7 @@ fn fixture() -> Vec<Directive> {
                 .with_synthesized_posting(
                     Posting::new("Assets:Stock", Amount::new(dec!(10), "AAPL")).with_cost(
                         CostSpec {
+                            origin: None,
                             number: Some(CostNumber::PerUnit { value: dec!(150) }),
                             currency: Some("USD".into()),
                             date: None,

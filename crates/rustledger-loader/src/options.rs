@@ -309,6 +309,15 @@ impl OptionWarning {
         Self::is_error_code(self.code)
     }
 
+    // An invalid account mapping can silently change the meaning of a balance.
+    pub(crate) fn blocks_queries(&self) -> bool {
+        // The legacy account_rounding option is inert. It still gets a diagnostic.
+        self.code == "E7008"
+            || (self.code == "E7002"
+                && self.option.starts_with("account_")
+                && self.option != "account_rounding")
+    }
+
     /// [`is_error`](Self::is_error) for a bare code, for a surface that
     /// describes a code without holding a warning (`rledger explain`).
     #[must_use]
@@ -452,6 +461,8 @@ pub struct Options {
     /// them; set by [`Self::declare_plugins`]. Read through
     /// [`Self::builtin_plugins`].
     pub declared_builtin_plugins: Vec<rustledger_core::BuiltinPlugin>,
+    /// Checks to replay alongside raw built-ins, retaining order and config.
+    pub declared_checks: Vec<(String, Option<String>)>,
 
     /// Any other custom options.
     pub custom: FxHashMap<String, String>,
@@ -645,28 +656,82 @@ impl Options {
         self.plugin_processing_mode != "raw"
     }
 
-    /// Record the plugins the ledger declares, `plugins` (each one's module
-    /// name and config) in the order the load runs them
-    /// (`crate::plugins_in_run_order`), leaving out a plugin forced onto the
-    /// Python runtime (`python:`). Only beancount's built-ins are kept
-    /// ([`rustledger_core::BuiltinPlugin::from_module`]): the others run as
-    /// plugins, and say nothing about the built-in checks. Nor is a built-in
-    /// given a config: beancount fails to apply it (its functions take
-    /// none), so it does not run; the plugin pass reports that.
-    ///
-    /// Replaces what an earlier call recorded. Every surface that builds
-    /// these options beside its plugin declarations calls it: the loader for
-    /// a load (and a load restored from its cache), and the LSP and WASM for
-    /// a single buffer's.
+    /// Record plugin declarations in run order. Only unconfigured native
+    /// built-ins affect built-in processing. In raw mode those have their
+    /// own export field and must not also run as ordinary checks.
     pub fn declare_plugins<'a>(
         &mut self,
         plugins: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
     ) {
-        self.declared_builtin_plugins = plugins
-            .into_iter()
-            .filter(|(_, config)| config.is_none())
-            .filter_map(|(name, _)| rustledger_core::BuiltinPlugin::from_module(name))
-            .collect();
+        self.declared_builtin_plugins.clear();
+        self.declared_checks.clear();
+        for (name, config) in plugins {
+            if config.is_none()
+                && let Some(plugin) = rustledger_core::BuiltinPlugin::from_module(name)
+            {
+                self.declared_builtin_plugins.push(plugin);
+                if !self.adds_default_plugins() {
+                    continue;
+                }
+            }
+            self.declared_checks
+                .push((name.to_owned(), config.map(str::to_owned)));
+        }
+    }
+
+    /// Additional journal options needed to reproduce summaries and checks.
+    #[must_use]
+    pub fn journal_settings(&self) -> Vec<(String, String)> {
+        let defaults = Self::default();
+        let mut settings = Vec::new();
+        for (name, value, default) in [
+            (
+                "account_previous_balances",
+                &self.account_previous_balances,
+                &defaults.account_previous_balances,
+            ),
+            (
+                "account_previous_earnings",
+                &self.account_previous_earnings,
+                &defaults.account_previous_earnings,
+            ),
+            (
+                "account_previous_conversions",
+                &self.account_previous_conversions,
+                &defaults.account_previous_conversions,
+            ),
+            (
+                "account_current_earnings",
+                &self.account_current_earnings,
+                &defaults.account_current_earnings,
+            ),
+        ] {
+            if value != default {
+                settings.push((name.to_owned(), value.clone()));
+            }
+        }
+        for (name, value) in [
+            ("title", &self.title),
+            ("account_rounding", &self.account_rounding),
+            (
+                "account_current_conversions",
+                &self.account_current_conversions,
+            ),
+            ("account_unrealized_gains", &self.account_unrealized_gains),
+            ("conversion_currency", &self.conversion_currency),
+        ] {
+            if let Some(value) = value
+                && !(name == "account_current_conversions" && value == DEFAULT_CURRENT_CONVERSIONS)
+            {
+                settings.push((name.to_owned(), value.clone()));
+            }
+        }
+        settings.extend(
+            self.documents
+                .iter()
+                .map(|dir| ("documents".to_owned(), dir.clone())),
+        );
+        settings
     }
 
     /// How many times the load runs each of beancount's built-in plugins:
@@ -758,6 +823,7 @@ impl Options {
             documents: Vec::new(),
             plugin_processing_mode: "default".to_string(),
             declared_builtin_plugins: Vec::new(),
+            declared_checks: Vec::new(),
             custom: FxHashMap::default(),
             set_options: FxHashSet::default(),
             warnings: Vec::new(),
@@ -1037,9 +1103,8 @@ impl Options {
     ///
     /// Stricter than Python: bean-query answers here, with the figures
     /// booked under the kept method. We refuse because those figures
-    /// silently use a booking method the ledger did not ask for. The other
-    /// rejected options keep their default and answer: none of them changes
-    /// which lots a sale consumes.
+    /// silently use a booking method the ledger did not ask for. The ledger
+    /// separately refuses invalid account mappings.
     ///
     /// Part of the query rule `Ledger::blocks_queries` applies.
     #[must_use]

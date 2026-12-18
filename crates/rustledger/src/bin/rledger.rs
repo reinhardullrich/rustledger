@@ -107,6 +107,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Save a new journal copy with permanent IDs for timed entries.
+    AssignIds {
+        file: PathBuf,
+        /// Copy the journal and relative includes into a new output directory.
+        #[arg(long)]
+        all_files: bool,
+        /// New file path or, with --all-files, new directory. No overwrites.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Validate beancount files
     #[command(alias = "c")]
     Check {
@@ -471,6 +481,46 @@ fn main() -> ExitCode {
     let profile_ref = profile.as_deref();
 
     match cli.command {
+        Commands::AssignIds {
+            file,
+            output,
+            all_files,
+        } => {
+            let save = || -> anyhow::Result<()> {
+                use std::io::Write;
+                if all_files {
+                    let copies =
+                        rustledger_loader::assign_journal_ids(&file).map_err(anyhow::Error::msg)?;
+                    std::fs::create_dir(&output)?;
+                    for (relative, text) in copies {
+                        let dest = output.join(relative);
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        let mut copy = std::fs::File::create_new(dest)?;
+                        copy.write_all(text.as_bytes())?;
+                        copy.sync_all()?;
+                    }
+                    return Ok(());
+                }
+                let source = std::fs::read_to_string(file)?;
+                let text =
+                    rustledger_loader::assign_event_ids(&source).map_err(anyhow::Error::msg)?;
+                let dir = output
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(std::path::Path::new("."));
+                let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+                temp.write_all(text.as_bytes())?;
+                temp.as_file().sync_all()?;
+                temp.persist_noclobber(&output)?;
+                Ok(())
+            };
+            match save() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => exit_with_error(&e, 2),
+            }
+        }
         Commands::Check { mut args } => {
             // If no file specified, try to get from config
             if args.file.is_none() && args.generate_completions.is_none() {
@@ -556,6 +606,7 @@ fn main() -> ExitCode {
                 &format,
                 args.no_pager,
                 args.no_cache,
+                args.timezone.as_deref(),
             ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => exit_with_error(&e, 1),

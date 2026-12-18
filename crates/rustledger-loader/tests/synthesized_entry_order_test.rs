@@ -1,9 +1,4 @@
-//! Plugin-inserted entries with no source location sort before same-date,
-//! same-type entries from the file, as beancount sorts them (#2553).
-//!
-//! Beancount's `entry_sortkey` is `(date, type order, lineno)`, and an entry a
-//! plugin inserts carries `lineno` 0, so it comes first. rledger keyed on the
-//! sentinel file id `u16::MAX` and put such entries last.
+//! Rejected account insertions cannot change the order of written entries.
 
 use rustledger_core::Directive;
 use rustledger_loader::{LoadOptions, load};
@@ -17,6 +12,7 @@ fn opens_in_order(source: &str) -> Vec<String> {
         .expect("create tempfile");
     f.write_all(source.as_bytes()).expect("write fixture");
     let ledger = load(f.path(), &LoadOptions::default()).expect("the ledger loads");
+    assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
     ledger
         .directives
         .iter()
@@ -27,24 +23,16 @@ fn opens_in_order(source: &str) -> Vec<String> {
         .collect()
 }
 
-/// beancount 3.2.3 `PRINT` of this ledger:
-///
-/// ```text
-/// 2024-01-01 open Expenses:Food
-/// 2024-01-01 open Assets:Cash
-/// ```
 #[test]
-fn auto_accounts_open_sorts_before_same_date_written_open() {
+fn auto_accounts_cannot_insert_a_same_day_open() {
     let opens = opens_in_order(
         "plugin \"beancount.plugins.auto_accounts\"\n\
          2024-01-01 open Assets:Cash\n\
          2024-01-01 * \"x\"\n  Assets:Cash  -1 USD\n  Expenses:Food\n",
     );
-    assert_eq!(opens, ["Expenses:Food", "Assets:Cash"]);
+    assert_eq!(opens, ["Assets:Cash"]);
 }
 
-/// Entries the file wrote keep their file order among themselves; only the
-/// inserted one moves ahead of them.
 #[test]
 fn written_entries_keep_file_order_around_an_inserted_one() {
     let opens = opens_in_order(
@@ -53,5 +41,5 @@ fn written_entries_keep_file_order_around_an_inserted_one() {
          2024-01-01 open Assets:Alpha\n\
          2024-01-01 * \"x\"\n  Assets:Zeta  -1 USD\n  Expenses:Food\n",
     );
-    assert_eq!(opens, ["Expenses:Food", "Assets:Zeta", "Assets:Alpha"]);
+    assert_eq!(opens, ["Assets:Zeta", "Assets:Alpha"]);
 }

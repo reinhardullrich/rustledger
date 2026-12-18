@@ -235,6 +235,37 @@ pub enum ExtractError {
     UnvaluableInput(String),
 }
 
+// Transit belongs to a portfolio only for this particular pair of
+// endpoints. A shared account can simultaneously hold unrelated movements.
+use rustledger_core::{Account, MetaValue, Transaction};
+type Route = (Account, Account);
+
+fn transit_route(tx: &Transaction, account: &Account) -> Option<Route> {
+    if tx.meta.is_empty()
+        || !matches!(tx.meta.get("transfer_via"),Some(MetaValue::Account(a)) if a==account)
+    {
+        return None;
+    }
+    match (
+        tx.meta.get("transfer_source"),
+        tx.meta.get("transfer_destination"),
+    ) {
+        (Some(MetaValue::Account(a)), Some(MetaValue::Account(b))) => Some((a.clone(), b.clone())),
+        _ => None,
+    }
+}
+
+fn classify(scope: &Scope, account: &Account, route: Option<&Route>) -> AccountRole {
+    if let Some((a, b)) = route
+        && scope.classify(a.as_str()) == AccountRole::Investment
+        && scope.classify(b.as_str()) == AccountRole::Investment
+    {
+        AccountRole::Investment
+    } else {
+        scope.classify(account.as_str())
+    }
+}
+
 /// Extract the full cash-flow series (external boundary-crossing flows plus the
 /// terminal market value of the position still held) for `scope`, in
 /// `reporting_currency`, valued as of `end_date`.
@@ -336,7 +367,11 @@ pub fn extract_flows(
         // cheaper than allocating a per-transaction buffer for every directive.
         let touches_portfolio = txn.postings.iter().any(|posting| {
             !matches!(
-                scope.classify(posting.account.as_str()),
+                classify(
+                    scope,
+                    &posting.account,
+                    transit_route(txn, &posting.account).as_ref()
+                ),
                 AccountRole::External
             )
         });
@@ -351,7 +386,12 @@ pub fn extract_flows(
         // external cash account negative → an outflow) without a manual negation.
         let mut net = Number::ZERO;
         for posting in &txn.postings {
-            if scope.classify(posting.account.as_str()) != AccountRole::External {
+            if classify(
+                scope,
+                &posting.account,
+                transit_route(txn, &posting.account).as_ref(),
+            ) != AccountRole::External
+            {
                 continue;
             }
             // An elided/uninterpolated external leg of a portfolio-touching
@@ -486,7 +526,7 @@ fn investment_value_at(
 #[derive(Default)]
 struct NetUnits {
     per_account: std::collections::BTreeMap<
-        rustledger_core::Account,
+        (Account, Option<Route>),
         std::collections::BTreeMap<rustledger_core::Currency, Number>,
     >,
     /// Accounts with an elided/uninterpolated posting: a leg's units are unknown,
@@ -502,7 +542,10 @@ impl NetUnits {
             if let Some(IncompleteAmount::Complete(amount)) = &posting.units {
                 *self
                     .per_account
-                    .entry(posting.account.clone())
+                    .entry((
+                        posting.account.clone(),
+                        transit_route(txn, &posting.account),
+                    ))
                     .or_default()
                     .entry(amount.currency.clone())
                     .or_default() += amount.number.clone();
@@ -546,8 +589,8 @@ fn value_investment_scope(
         }
     }
     let mut total = Number::ZERO;
-    for (account, commodities) in &holdings.per_account {
-        if scope.classify(account.as_str()) != AccountRole::Investment {
+    for ((account, route), commodities) in &holdings.per_account {
+        if classify(scope, account, route.as_ref()) != AccountRole::Investment {
             continue;
         }
         for (commodity, units) in commodities {

@@ -1,8 +1,4 @@
-//! Directives the `check_closing` and `close_tree` plugins and document
-//! discovery create have the placeholder location beancount gives them, so
-//! `rledger check` reports an error on one where `bean-check` does, instead
-//! of at `<unknown>` (#2713). Each expected header is `bean-check`'s (beancount
-//! 3.2.3) for the same ledger; the messages after it are rledger's own.
+//! Rejected edits refer to the plugin declaration. Discovered documents keep their own locations.
 
 use std::path::Path;
 use std::process::Command;
@@ -22,7 +18,7 @@ fn check(ledger: &Path) -> String {
 
 /// `bean-check`: `<check_closing>:0: Balance failed for 'Assets:Brokerage'`.
 #[test]
-fn check_closing_balance_is_reported_at_its_placeholder() {
+fn check_closing_balance_is_reported_at_the_declaration() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = dir.path().join("ledger.beancount");
     std::fs::write(
@@ -40,7 +36,9 @@ fn check_closing_balance_is_reported_at_its_placeholder() {
     .unwrap();
     let out = check(&ledger);
     assert!(
-        out.contains("<check_closing>:0: error[E2001]: Balance failed for Assets:Brokerage"),
+        out.contains("PLUGIN_WRITE")
+            && out.contains("ledger.beancount:1:1")
+            && out.contains("check_closing"),
         "{out}"
     );
     assert!(!out.contains("<unknown>"), "{out}");
@@ -49,7 +47,7 @@ fn check_closing_balance_is_reported_at_its_placeholder() {
 /// `bean-check`: `<beancount.plugins.close_tree>:0: Unopened account
 /// Assets:Bank:Sub is being closed`.
 #[test]
-fn close_tree_close_is_reported_at_its_placeholder() {
+fn close_tree_close_is_reported_at_the_declaration() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = dir.path().join("ledger.beancount");
     std::fs::write(
@@ -62,7 +60,9 @@ fn close_tree_close_is_reported_at_its_placeholder() {
     .unwrap();
     let out = check(&ledger);
     assert!(
-        out.contains("<beancount.plugins.close_tree>:0: error[") && out.contains("Assets:Bank:Sub"),
+        out.contains("PLUGIN_WRITE")
+            && out.contains("ledger.beancount:1:1")
+            && out.contains("close_tree"),
         "{out}"
     );
     assert!(!out.contains("<unknown>"), "{out}");

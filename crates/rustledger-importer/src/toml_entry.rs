@@ -166,10 +166,11 @@ pub struct ImporterEntry {
     /// output as content instead).
     #[serde(default)]
     pub preprocess: Option<Vec<String>>,
-    /// `SimpleFIN` only: the time zone a timestamp's date is taken in, an IANA
-    /// name (`America/New_York`) or a UTC offset (`-05:00`). `--timezone`
-    /// outranks it; without either, the system's time zone. A timestamp of
-    /// exactly `12:00:00` UTC is a date with no time, the same in every zone.
+    /// CSV uses an IANA source zone to resolve local times. Without a zone
+    /// the importer keeps the original calendar date and warns.
+    /// `SimpleFIN` accepts an IANA name or a UTC offset and defaults to UTC.
+    /// Exactly `12:00:00` UTC represents a calendar date in this feed.
+    /// The command line option `--timezone` takes precedence.
     pub timezone: Option<String>,
     /// `SimpleFIN` only: the account each leg of a transfer between two
     /// mapped accounts, and a payment onto a liability, posts its contra to.
@@ -524,6 +525,9 @@ pub fn build_config_from_entry(entry: &ImporterEntry) -> Result<ImporterConfig> 
             CsvConfigBuilder::date_column_index,
             |b, n| b.date_column(n),
         );
+    }
+    if let Some(z) = &entry.timezone {
+        builder = builder.timezone(z);
     }
     if let Some(ref fmt) = entry.date_format {
         builder = builder.date_format(fmt);

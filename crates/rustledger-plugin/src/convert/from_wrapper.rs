@@ -47,7 +47,7 @@ pub(super) fn data_to_transaction(
         .map(|(k, v)| (k.clone(), data_to_meta_value(v)))
         .collect();
 
-    Ok(Transaction {
+    let mut tx = Transaction {
         date,
         flag,
         payee: data.payee.as_ref().map(|p| p.as_str().into()),
@@ -59,7 +59,10 @@ pub(super) fn data_to_transaction(
         ),
         meta,
         postings,
-    })
+    };
+    tx.decode_timeline()
+        .map_err(ConversionError::InvalidTimeline)?;
+    Ok(tx)
 }
 
 pub(super) fn data_to_posting(data: &PostingData) -> Result<Posting, ConversionError> {
@@ -209,6 +212,7 @@ pub(super) fn data_to_cost(
         .map_err(|_| ConversionError::InvalidDate(data.date.clone().unwrap_or_default()))?;
 
     Ok(CostSpec {
+        origin: None,
         number,
         currency: data.currency.as_ref().map(|c| c.clone().into()),
         date,

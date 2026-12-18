@@ -1368,6 +1368,7 @@ impl Inventory {
         // This prevents the booking engine from expanding the posting into multiple
         // postings (one per original lot), which would be incorrect for {*}.
         let make_avg_cost = || Cost {
+            origin: None,
             number: avg_cost.clone(),
             currency: cost_currency.clone(),
             date: None,

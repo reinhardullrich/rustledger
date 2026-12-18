@@ -95,6 +95,8 @@ pub struct Ledger {
     schemars(extend("required" = ["operating_currencies", "title"]))
 )]
 pub struct LedgerOptions {
+    #[serde(skip)]
+    pub(crate) use_total_cost_lot_matching: bool,
     /// Explicit display settings for PRINT, retained in the binary cache only.
     #[serde(skip)]
     pub(crate) display_precision: Vec<(String, u32)>,
@@ -102,6 +104,12 @@ pub struct LedgerOptions {
     pub(crate) render_commas: bool,
     #[serde(skip)]
     pub(crate) raw_plugins: Option<Vec<String>>,
+    /// Additional journal options for summary accounts and evidence.
+    #[serde(skip)]
+    pub(crate) settings: Vec<(String, String)>,
+    /// Ordered checks and their configuration for journal replay.
+    #[serde(skip)]
+    pub(crate) checks: Vec<(String, Option<String>)>,
     /// Operating currencies.
     pub operating_currencies: Vec<String>,
     /// Ledger title. Emitted as JSON `null` when no title is set
@@ -744,9 +752,9 @@ pub struct QueryResult {
     /// The load's errors and warnings, then the query's own.
     ///
     /// A result with `columns` is an answer, whatever `errors` holds: a query
-    /// answers over a failed balance assertion, an include of a missing file,
+    /// answers over a failed balance assertion,
     /// a plugin's error or an option diagnostic, and reports them here
-    /// (#2861, #2882). A refusal (a parse or booking failure, or a query that
+    /// (#2861, #2882). A refusal (incomplete inputs, a parse or booking failure, or a query that
     /// does not parse or run) has no `columns`. Tell the two apart by
     /// `columns`, not by whether `errors` is empty.
     pub errors: Vec<Error>,

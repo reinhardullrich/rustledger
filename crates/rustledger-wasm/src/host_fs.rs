@@ -162,12 +162,8 @@ impl FileSystem for HostFs {
                 .map(|host| (host.read_file.clone(), host.receiver.clone()))
         });
         let (f, receiver) = pair.ok_or_else(|| not_found(path, "no host filesystem installed"))?;
-        // A throw carrying an error `code` other than `ENOENT` (Node's `fs`
-        // sets `EACCES`, `EISDIR`, ...) is a file the host could not read, NOT a
-        // missing one: calling it missing let a query answer without the file
-        // (#2861), where `rledger query` and bean-query refuse an include they
-        // cannot read. A throw without a `code` stays "not found", the contract
-        // these entry points shipped with (v0.22.0).
+        // Preserve the host error category for diagnostics. Either
+        // kind of failure prevents answering with a partial ledger.
         let value = f
             .call1(&receiver, &JsValue::from_str(&display))
             .map_err(|thrown| read_failure(path, &thrown))?;
@@ -281,10 +277,7 @@ fn textual_normalize(path: &str) -> PathBuf {
     })
 }
 
-/// The load error for a `readFile` that threw `thrown`: an I/O error, which
-/// stops a query (`LoadError::blocks_queries`, #2861), when it carries an
-/// error `code` other than `ENOENT` (as Node's `fs` sets one), else
-/// not-found, as every throw was before.
+/// Keep the host's missing-file and I/O diagnostics distinct.
 fn read_failure(path: &Path, thrown: &JsValue) -> LoadError {
     let message = thrown
         .as_string()
@@ -327,20 +320,17 @@ mod tests {
     use super::textual_normalize;
     use std::path::PathBuf;
 
-    /// A `readFile` that threw an error `code` other than `ENOENT` is a file
-    /// the host could not read, which stops a query (#2861). With no `code`
-    /// it stays not-found, which a query answers over, as the shipped
-    /// contract promised; so does `ENOENT`.
+    /// Both missing and unreadable files block a snapshot.
     #[test]
-    fn test_read_failure_blocks_only_on_a_code_other_than_enoent() {
+    fn every_read_failure_blocks_queries() {
         use std::path::Path;
         let blocks = |code| {
             super::read_failure_from(Path::new("x.beancount"), code, "boom").blocks_queries()
         };
-        assert!(!blocks(Some("ENOENT")));
+        assert!(blocks(Some("ENOENT")));
         assert!(blocks(Some("EACCES")));
         assert!(blocks(Some("EISDIR")));
-        assert!(!blocks(None));
+        assert!(blocks(None));
     }
 
     #[test]

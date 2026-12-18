@@ -251,6 +251,8 @@ pub enum DuplicateReason {
     /// the same account,
     /// commodity and amount; the date and text may differ.
     IdLink(String),
+    /// The same CSV source row and money, independent of timezone resolution.
+    CsvRow,
     /// Same date, account, commodity and amount, and identical payee/narration.
     ExactText,
     /// Same date, account, commodity and amount, and similar payee/narration.
@@ -284,6 +286,7 @@ impl std::fmt::Display for DuplicateReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::IdLink(link) => write!(f, "same id link ^{link}"),
+            Self::CsvRow => f.write_str("same CSV row and amount"),
             Self::ExactText => f.write_str("same date, amount and text"),
             Self::FuzzyText => f.write_str("same date and amount, similar text"),
             Self::AmountOnly => {
@@ -419,17 +422,13 @@ pub fn find_import_duplicates(
     let mut matched: Vec<Option<(usize, DuplicateReason)>> = vec![None; new.len()];
 
     // Visit new rows in a canonical content order (input order only among
-    // identical rows), and candidates likewise (see `Index::build`, ranked by `TxnKey::rank`), so the
+    // identical rows), and candidates likewise (see `Index::build`, ranked by `TxnKey`), so the
     // rows that survive are a function of the two statements' CONTENTS: the
     // order rows appear in the file or the ledger cannot change which
     // transactions are kept. Without this, the greedy fuzzy pass let an
     // earlier row claim the entry a later, better row needed.
-    let ranks: Vec<_> = new_keys
-        .iter()
-        .map(|k| k.as_ref().map(|(k, _)| k.rank()))
-        .collect();
     let mut order: Vec<usize> = (0..new.len()).collect();
-    order.sort_by(|&a, &b| ranks[a].cmp(&ranks[b]));
+    order.sort_by_key(|&i| new_keys[i].as_ref().map(|(key, _)| key));
 
     // Pass 1: shared id links. The id decides whatever the date or text say,
     // but the money must agree. Older ledgers may have lossy id links.
@@ -450,6 +449,48 @@ pub fn find_import_duplicates(
                 consumed[ex] = true;
                 matched[new_i] = Some((ex, DuplicateReason::IdLink((*id).to_string())));
                 break 'ids;
+            }
+        }
+    }
+
+    // A timezone correction can move the same source row across midnight.
+    // Old unresolved imports have the original clock but no saved event ID.
+    for &new_i in &order {
+        if matched[new_i].is_some() {
+            continue;
+        }
+        let Some((key, in_scope)) = &new_keys[new_i] else {
+            continue;
+        };
+        let Some((clock, event)) = key.csv else {
+            continue;
+        };
+        let index = index_for(*in_scope);
+        for id in event.into_iter().chain([clock]) {
+            let Some(bucket) = index.csv_rows.get(id) else {
+                continue;
+            };
+            if let Some(&ex) = bucket.iter().find(|&&ex| {
+                if consumed[ex] {
+                    return false;
+                }
+                let Some(ek) = &index.keys[ex] else {
+                    return false;
+                };
+                let Some((old_clock, old_event)) = ek.csv else {
+                    return false;
+                };
+                let same_row = match (event, old_event) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => clock == old_clock && key.text == ek.text,
+                };
+                same_row
+                    && !ids_conflict(&key.ids, &ek.ids)
+                    && same_money(&key.amounts, &ek.amounts)
+            }) {
+                consumed[ex] = true;
+                matched[new_i] = Some((ex, DuplicateReason::CsvRow));
+                break;
             }
         }
     }
@@ -475,7 +516,10 @@ pub fn find_import_duplicates(
                     let Some(ek) = &index.keys[ex] else {
                         continue;
                     };
-                    if ids_conflict(&key.ids, &ek.ids) {
+                    if key.csv != ek.csv
+                        || key.execution != ek.execution
+                        || ids_conflict(&key.ids, &ek.ids)
+                    {
                         continue;
                     }
                     let hit = if exact {
@@ -517,12 +561,7 @@ pub fn find_import_duplicates(
                 transacted_date(t).is_some() && !crate::feed::pending_markers(t).is_empty()
             })
             .collect();
-        let ranks: Vec<_> = scoped
-            .keys
-            .iter()
-            .map(|k| k.as_ref().map(TxnKey::rank))
-            .collect();
-        pending.sort_by(|&a, &b| ranks[a].cmp(&ranks[b]));
+        pending.sort_by_key(|&i| &scoped.keys[i]);
         pending
     };
     if !pending.is_empty() {
@@ -615,7 +654,10 @@ pub fn find_import_duplicates(
                     continue;
                 }
                 let Some(ek) = &index.keys[ex] else { continue };
-                if ids_conflict(&key.ids, &ek.ids) {
+                if key.csv != ek.csv
+                    || key.execution != ek.execution
+                    || ids_conflict(&key.ids, &ek.ids)
+                {
                     continue;
                 }
                 let days = key
@@ -725,6 +767,7 @@ struct Index<'a> {
     keys: Vec<Option<TxnKey<'a>>>,
     by_amount: HashMap<AmountKey<'a>, Vec<usize>>,
     by_id: HashMap<&'a str, Vec<usize>>,
+    csv_rows: HashMap<&'a str, Vec<usize>>,
 }
 
 impl<'a> Index<'a> {
@@ -748,10 +791,14 @@ impl<'a> Index<'a> {
             existing.iter().map(|t| TxnKey::of(t, account)).collect();
         let mut by_amount: HashMap<AmountKey<'a>, Vec<usize>> = HashMap::default();
         let mut by_id: HashMap<&'a str, Vec<usize>> = HashMap::default();
+        let mut csv_rows: HashMap<&'a str, Vec<usize>> = HashMap::default();
         for (i, key) in keys.iter().enumerate() {
             let Some(key) = key else { continue };
             for amount in &key.amounts {
                 by_amount.entry(amount.clone()).or_default().push(i);
+            }
+            if let Some((clock, event)) = key.csv {
+                csv_rows.entry(event.unwrap_or(clock)).or_default().push(i);
             }
             for id in &key.ids {
                 by_id.entry(id).or_default().push(i);
@@ -760,15 +807,19 @@ impl<'a> Index<'a> {
         // Candidates in canonical content order (index order among equals),
         // so the ledger's directive order cannot decide which entry a row
         // claims.
-        let ranks: Vec<_> = keys.iter().map(|k| k.as_ref().map(TxnKey::rank)).collect();
-        for bucket in by_amount.values_mut().chain(by_id.values_mut()) {
+        for bucket in by_amount
+            .values_mut()
+            .chain(by_id.values_mut())
+            .chain(csv_rows.values_mut())
+        {
             // Stable, so index order breaks ties between identical entries.
-            bucket.sort_by(|&a, &b| ranks[a].cmp(&ranks[b]));
+            bucket.sort_by_key(|&i| &keys[i]);
         }
         Self {
             keys,
             by_amount,
             by_id,
+            csv_rows,
         }
     }
 }
@@ -836,28 +887,21 @@ struct AmountKey<'a> {
 }
 
 /// A transaction's dedup comparison key, computed once per transaction.
+/// Field order sets the canonical rank, independent of input order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct TxnKey<'a> {
-    /// One entry per distinct posting on the scoped account, plus the
-    /// account's net per commodity when it has several postings (or the first
-    /// posting when unscoped). Usually exactly one.
-    amounts: Vec<AmountKey<'a>>,
-    /// Links in an id namespace (see [`id_namespace`]).
-    ids: Vec<&'a str>,
     /// Lowercased payee + narration.
     text: String,
+    /// Links in an id namespace (see [`id_namespace`]).
+    ids: Vec<&'a str>,
+    /// One entry per distinct posting plus the account net per commodity.
+    amounts: Vec<AmountKey<'a>>,
+    execution: Option<&'a rustledger_core::ExecutionKey>,
+    /// The original clock and, when available, the persistent row ID.
+    csv: Option<(&'a str, Option<&'a str>)>,
 }
 
 impl<'a> TxnKey<'a> {
-    /// A content-only ordering key (borrowed, so ranking allocates nothing):
-    /// sorting by it makes the match independent of input order.
-    const fn rank(&self) -> (&str, &[&'a str], &[AmountKey<'a>]) {
-        (
-            self.text.as_str(),
-            self.ids.as_slice(),
-            self.amounts.as_slice(),
-        )
-    }
-
     /// `None` when the transaction makes no posting to `account` (or, unscoped,
     /// has no postings): it cannot be a duplicate of anything the importer
     /// produced.
@@ -923,9 +967,15 @@ impl<'a> TxnKey<'a> {
             .map(rustledger_core::Link::as_str)
             .filter(|l| id_namespace(l).is_some())
             .collect();
+        let field = |key| match txn.meta.get(key) {
+            Some(rustledger_core::MetaValue::String(s)) => Some(s.as_str()),
+            _ => None,
+        };
         Some(Self {
+            csv: field("source_time").map(|clock| (clock, field("event_id"))),
             amounts,
             ids,
+            execution: txn.execution(),
             text: txn_text(txn),
         })
     }

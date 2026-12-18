@@ -76,10 +76,11 @@ pub(crate) fn is_flag_token(token: &crate::SyntaxToken) -> bool {
 }
 pub use convert::{
     PARALLEL_MIN_REGION_BYTES, PARALLEL_PARSE_THREADS, PARALLEL_REGION_BYTES,
-    PARALLEL_REGIONS_PER_FILE, StreamedBuild, direct_parse_stats, parallel_parse_stats,
-    parallel_region_bytes, parse_red_only, parse_streamed_parallel, parse_streamed_parallel_with,
-    parse_streamed_with, parse_streamed_without_occurrences, parse_via_cst, parse_via_cst_opts,
-    transaction_holds_invalid_token, treeless_fallback_stats, treeless_parse_stats,
+    PARALLEL_REGIONS_PER_FILE, StreamedBuild, VALID_BOOKING_METHODS, direct_parse_stats,
+    parallel_parse_stats, parallel_region_bytes, parse_red_only, parse_streamed_parallel,
+    parse_streamed_parallel_with, parse_streamed_with, parse_streamed_without_occurrences,
+    parse_via_cst, parse_via_cst_opts, transaction_holds_invalid_token, treeless_fallback_stats,
+    treeless_parse_stats,
 };
 pub(crate) use convert::{parse_date_token, token_has_stray_bom};
 // Formatter exports do NOT re-export through `cst` — the sole

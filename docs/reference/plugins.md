@@ -5,138 +5,57 @@ description: Plugin architecture, built-in plugins, and custom plugin developmen
 
 # Plugins Reference
 
-rustledger supports a flexible plugin system for validation and transformation of your ledger data.
-
 ## Plugin Architecture
 
-rustledger supports three types of plugins:
+Only the Rust engine changes accounting state. Journal plugins receive a
+detached view of successfully booked entries and can return diagnostics.
+A check cannot open or rename accounts, edit tags or metadata, move a posting,
+generate a forecast, inject a quote, or change execution order. This applies
+to built-in checks, Python and WebAssembly.
 
-| Type | Performance | Use Case |
-|------|-------------|----------|
-| **Native Rust** | Fastest | Built-in plugins, core functionality |
-| **WASM** | Fast | Custom plugins, external development |
-| **Python** | Slow (10-100x) | Legacy compatibility, migration path |
+## Using Plugins
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Beancount File                       │
-│  plugin "beancount.plugins.auto_accounts"               │
-│  plugin "my_custom_plugin.wasm"                         │
-└─────────────────────────────────────────────────────────┘
-                          │
-                          ▼
-┌─────────────────────────────────────────────────────────┐
-│                   Plugin Loader                         │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐       │
-│  │   Native    │ │    WASM     │ │   Python    │       │
-│  │  Registry   │ │   Runtime   │ │   Runtime   │       │
-│  │  (33 plugins)│ │ (Wasmtime)  │ │(CPython-WASI)│      │
-│  └─────────────┘ └─────────────┘ └─────────────┘       │
-└─────────────────────────────────────────────────────────┘
-                          │
-                          ▼
-┌─────────────────────────────────────────────────────────┐
-│              Plugin Interface (PluginInput)             │
-│  - directives: Vec<DirectiveWrapper>                    │
-│  - options: PluginOptions                               │
-│  - config: Option<String>                               │
-└─────────────────────────────────────────────────────────┘
-                          │
-                          ▼
-┌─────────────────────────────────────────────────────────┐
-│              Plugin Output (PluginOutput)               │
-│  - ops: Vec<PluginOp>  (Keep/Modify/Insert/Delete)      │
-│  - errors: Vec<PluginError>                             │
-└─────────────────────────────────────────────────────────┘
-```
-
-`PluginOp` is an ordered operation list — not a replacement directive
-list — so transformed directives can inherit the source span / `file_id`
-of the input they came from. See [Custom Plugins Guide](../guides/custom-plugins.md)
-for the variants and conventions.
-
-### Plugin Loading
-
-Plugins are specified in your beancount file using the `plugin` directive:
+A journal may request checks such as
 
 ```beancount
-; Built-in plugin (by name)
-plugin "beancount.plugins.auto_accounts"
-
-; WASM plugin (by path)
-plugin "/path/to/my_plugin.wasm"
-
-; Plugin with configuration
-plugin "split_expenses" "alice bob"
-```
-
-### Plugin Execution Order
-
-The loader splits plugin execution around booking. Document discovery
-(`document_discovery`, driven by `option "documents"`), which beancount
-runs before every other plugin and whose documents carry no amounts, runs
-BEFORE Early validation and BEFORE booking. Every declared plugin,
-`auto_accounts` included, runs AFTER booking and BEFORE Late validation,
-in the order the file declares them, as beancount runs them, so
-cost-spec-reading plugins (`implicit_prices`, `sellgains`, `unrealized`,
-etc.) see filled-in `cost.number_per` values from the booker. Early
-validation judges posting accounts against the stream plus the opens
-`auto_accounts` will insert, so it needs no plugin to run out of order.
-Account checks run in Late validation, on what the plugins produced, so a
-directive a plugin renames or inserts is validated as beancount validates
-it.
-
-The full pipeline is:
-
-```
-sort → synth-plugins → Early validation → booking
-     → regular-plugins → Late validation → finalize
-```
-
-Native plugins declare their pass by implementing exactly one of two
-marker subtraits — `SynthPlugin` (only `document_discovery`) or
-`RegularPlugin` (every other plugin) — both of which extend the base
-`NativePlugin` capability. The registry stores them in two
-separately-typed `Vec`s, and the loader looks up the right kind via
-`find_synth` / `find_regular`. The loader uses the `PluginPass` enum
-(`PreBookingSynth`, `PostBooking`) to select which subset of plugins to
-run on each pass. The LSP, which books its own buffers, runs both passes
-around its booking, as the loader does; callers that hand in
-already-booked input (FFI, standalone tests) run only the `PostBooking`
-pass.
-
-Within the post-booking pass, plugins execute in the order they appear in
-your file. This matters because:
-
-- Transformation plugins modify directives that subsequent plugins see
-- A plugin declared before `auto_accounts` does not see the accounts it
-  opens, and `auto_accounts` opens none for a transaction booking refused
-- Validation plugins should typically run after transformation plugins
-
-```beancount
-; auto_accounts runs where it is declared: plugins after it see its opens.
-plugin "beancount.plugins.auto_accounts"
-
-; implicit_prices reads booked cost specs.
-plugin "beancount.plugins.implicit_prices"
-
-; Validation plugins run last.
 plugin "beancount.plugins.check_commodity"
 plugin "beancount.plugins.noduplicates"
 ```
 
-## Using Plugins
+Run `rledger check ledger.beancount -f json`. A journal extension that tries
+to write produces `PLUGIN_WRITE` at its declaration. The loader keeps the
+original data for diagnostics and blocks queries and reports. Filtering a
+diagnostic does not authorize an edit. Remove the transforming declaration,
+review its intended effect and write the desired changes explicitly. For
+example, enter a real `open` directive for an account and a dated `price` for
+a quote. A forecast belongs in a separate scenario.
 
-Enable plugins in your beancount file:
+### Plugin Execution Order
 
-```beancount
-plugin "beancount.plugins.auto_accounts"
-plugin "beancount.plugins.implicit_prices"
-```
+The Rust document walker may append document references before validation.
+It cannot create financial entries. The engine validates the original account
+names, books the journal and runs checks against the same snapshot. A later
+check cannot see a change proposed by an earlier check. Late validation and
+reports use the original booking results. Built-in pad and balance rules
+remain engine operations.
+
+### Plugin Loading
+
+The plugin ABI still represents edits for compatibility with existing guests
+and detached tests. A ledger host accepts only `Keep(0)` through `Keep(n-1)`
+in order. Python checks should return the original entries and their list of
+findings. The bridge recognizes unchanged entries and discards the returned
+copies. A standalone `check --plugin` invocation can report diagnostics only.
+
+An importer is a separate interface. It can propose entries for review.
+Running a check never imports them. A custom report can use read-only query
+results and format them independently. A GUI and a Python report designer
+are outside this interface.
 
 ## Built-in Plugins
 
-rustledger includes 33 native plugins. Here are the most commonly used:
+The registry includes historical Beancount transformations for compatibility
+testing. A registered name alone grants no permission to edit a journal.
 
 ### Validation Plugins
 
@@ -158,6 +77,12 @@ rustledger includes 33 native plugins. Here are the most commonly used:
 | `unique_prices` | One price per commodity per day |
 
 ### Transformation Plugins
+
+**Historical reference only.** The following table and the transformation
+examples below describe proposals a legacy plugin can produce. The fork
+rejects them on load. This includes checks that create balance directives
+such as `check_closing` and `check_drained` and composite checks that use them.
+Use `option "documents"` for the engine's document walker.
 
 | Plugin | Description |
 |--------|-------------|
@@ -278,6 +203,9 @@ without the plugin runtimes).
 </details>
 
 ## Plugin Details
+
+The descriptions below document individual algorithms, including historical
+write operations. Only read-only checks are usable in this fork's journals.
 
 ### auto_accounts
 

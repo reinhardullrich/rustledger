@@ -180,9 +180,9 @@ impl ErrorCode {
             // names no lot is "No position matches"; a priced reduction in
             // another currency than its cost matches no lot it can book
             // either (#2571).
-            B::CostPriceCurrencyMismatch { .. } | B::NoLotInInferredCostCurrency { .. } => {
-                Some(Self::NoMatchingLot)
-            }
+            B::UncostedWithdrawal { .. }
+            | B::CostPriceCurrencyMismatch { .. }
+            | B::NoLotInInferredCostCurrency { .. } => Some(Self::NoMatchingLot),
             // A hole in `apply`'s rollback guard (#3260): the engine's own
             // fault, not a fact about any directive, whatever the posting's
             // failure was.

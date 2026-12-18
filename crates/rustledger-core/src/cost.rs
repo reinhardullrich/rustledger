@@ -64,6 +64,9 @@ pub struct Cost {
     pub date: Option<NaiveDate>,
     /// Lot label (optional, for explicit lot identification)
     pub label: Option<String>,
+    /// Independent acquisition identity, including through transfers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Box<crate::LotOrigin>>,
 }
 
 impl Cost {
@@ -78,6 +81,7 @@ impl Cost {
             currency: currency.into(),
             date: None,
             label: None,
+            origin: None,
         }
     }
 
@@ -507,6 +511,9 @@ pub struct CostSpec {
     pub date: Option<NaiveDate>,
     /// Lot label (if specified)
     pub label: Option<String>,
+    /// Independent acquisition identity, including through transfers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Box<crate::LotOrigin>>,
     /// Whether to merge with existing lot (average cost)
     pub merge: bool,
 }
@@ -582,6 +589,7 @@ impl CostSpec {
             && self.currency.is_none()
             && self.date.is_none()
             && self.label.is_none()
+            && self.origin.is_none()
             && !self.merge
     }
 
@@ -611,6 +619,9 @@ impl CostSpec {
         if let Some(d) = &self.date
             && cost.date.as_ref() != Some(d)
         {
+            return false;
+        }
+        if self.origin.is_some() && self.origin != cost.origin {
             return false;
         }
         // Check label
@@ -650,9 +661,14 @@ impl CostSpec {
         };
 
         Some(Cost {
+            origin: self.origin.clone(),
             number,
             currency,
-            date: self.date.or(Some(date)),
+            date: if matches!(self.origin.as_deref(), Some(crate::LotOrigin::Pooled)) {
+                None
+            } else {
+                self.date.or(Some(date))
+            },
             label: self.label.clone(),
         })
     }
@@ -972,8 +988,10 @@ mod tests {
 
     #[test]
     fn test_cost_spec_empty() {
-        let spec = CostSpec::empty();
+        let mut spec = CostSpec::empty();
         assert!(spec.is_empty());
+        spec.origin = Some(Box::new(crate::LotOrigin::Pooled));
+        assert!(!spec.is_empty());
     }
 
     #[test]

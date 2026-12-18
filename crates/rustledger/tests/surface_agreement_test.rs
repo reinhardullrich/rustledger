@@ -60,12 +60,25 @@ fn test_check_reports_the_shared_findings() {
             "{context}"
         );
 
-        // The E1004 the other surfaces dropped is real: the lint finds it.
+        // A refusal blocks lint output. Otherwise lint exposes the E1004 check hides.
         let lint = Command::new(&bin)
             .args(["lint", "closed-nonempty"])
             .arg(&path)
             .output()
             .expect("run rledger lint");
+        if case
+            .findings
+            .iter()
+            .any(|finding| finding.code == "PLUGIN_WRITE")
+        {
+            assert_eq!(lint.status.code(), Some(2), "{context}");
+            assert!(lint.stdout.is_empty(), "{context}");
+            assert!(
+                String::from_utf8_lossy(&lint.stderr).contains("PLUGIN_WRITE"),
+                "{context}"
+            );
+            continue;
+        }
         let lint_out = String::from_utf8_lossy(&lint.stdout);
         assert_eq!(
             lint_out.contains("Cannot close account Assets:Bank with non-zero balance"),

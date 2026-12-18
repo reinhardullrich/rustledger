@@ -51,74 +51,15 @@
 //! - Unknown fields are refused, so a misspelt field is not silently
 //!   ignored.
 
-use rustledger_core::NaiveDate;
 use rustledger_core::Number;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 pub use crate::statement_record::{AccountSourceKey, STATEMENT_RECORD_VERSION as RECORD_VERSION};
 
 /// The `kind` of a feed snapshot.
 pub const FEED_KIND: &str = "feed";
 
-/// A moment: a date with no time, or an exact instant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Moment {
-    /// A day, with no time: its date is the same in every time zone.
-    Date(NaiveDate),
-    /// An exact instant, whose date depends on the time zone.
-    Instant(jiff::Timestamp),
-}
-
-impl Moment {
-    /// The moment's date in `tz`: a [`Moment::Date`] as is, an instant
-    /// converted.
-    #[must_use]
-    pub fn date_in(&self, tz: &jiff::tz::TimeZone) -> NaiveDate {
-        match self {
-            Self::Date(d) => *d,
-            Self::Instant(ts) => tz.to_datetime(*ts).date(),
-        }
-    }
-}
-
-impl std::fmt::Display for Moment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Date(d) => write!(f, "{d}"),
-            Self::Instant(ts) => write!(f, "{ts}"),
-        }
-    }
-}
-
-impl std::str::FromStr for Moment {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, String> {
-        if s.len() == 10 {
-            return s
-                .parse::<NaiveDate>()
-                .map(Self::Date)
-                .map_err(|e| format!("invalid date {s:?}: {e}"));
-        }
-        s.parse::<jiff::Timestamp>()
-            .map(Self::Instant)
-            .map_err(|e| format!("invalid instant {s:?}: {e}"))
-    }
-}
-
-impl Serialize for Moment {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for Moment {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        String::deserialize(d)?
-            .parse()
-            .map_err(serde::de::Error::custom)
-    }
-}
+pub use rustledger_core::Moment;
 
 /// Who produced a record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

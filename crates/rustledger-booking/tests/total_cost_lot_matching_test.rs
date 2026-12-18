@@ -20,6 +20,7 @@ fn share(total: Number, units: Number) -> Number {
 
 fn spec(number: Option<CostNumber>) -> CostSpec {
     CostSpec {
+        origin: None,
         number,
         currency: Some("USD".into()),
         date: None,

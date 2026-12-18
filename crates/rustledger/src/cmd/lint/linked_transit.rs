@@ -302,13 +302,13 @@ pub fn run_with_writer<W: std::io::Write>(
         anyhow::ensure!(
             rustledger_parser::is_valid_account_name(account),
             "--account {account}: not a valid account name \
-             (expected two or more `:`-separated components, such as Assets:Transit)"
+             (expected two or more `:`-separated components, such as Assets:Clearing)"
         );
     }
     let accounts: BTreeSet<&str> = args.account.iter().map(String::as_str).collect();
     let mut seen_accounts: BTreeSet<&str> = BTreeSet::new();
     let mut any_link_matches = false;
-    let mut groups: BTreeMap<String, BTreeMap<(PathBuf, usize), Leg>> = BTreeMap::new();
+    let mut groups: BTreeMap<String, BTreeMap<super::load::TransactionKey, Leg>> = BTreeMap::new();
     let mut reported: Vec<Reported> = Vec::new();
     // Every transaction's site; plugin-inserted transactions with no source
     // location are numbered across inputs, so that none is merged with
@@ -635,7 +635,7 @@ mod tests {
     /// Opens for every account the tests post to, so validation passes on a
     /// well-formed leg.
     const OPENS: &str = "\
-        2000-01-01 open Assets:Transit\n\
+        2000-01-01 open Assets:Clearing\n\
         2000-01-01 open Assets:OtherTransit\n\
         2000-01-01 open Assets:Cash\n\
         2000-01-01 open Assets:Bank\n\
@@ -665,13 +665,13 @@ mod tests {
         let cases = [
             (
                 "xfer-match",
-                "Assets:Transit 100.00 USD",
-                "Assets:Transit -100 USD",
+                "Assets:Clearing 100.00 USD",
+                "Assets:Clearing -100 USD",
             ),
             (
                 "xfer-reverse",
-                "Assets:Transit -0.01 USD",
-                "Assets:Transit 0.010 USD",
+                "Assets:Clearing -0.01 USD",
+                "Assets:Clearing 0.010 USD",
             ),
         ];
         let mut source = String::new();
@@ -680,7 +680,7 @@ mod tests {
             source.push_str(&transaction(link, b, "Assets:Cash"));
         }
         write_ledger(&path, source).unwrap();
-        let report = inspect(vec![path], &["Assets:Transit"]).unwrap();
+        let report = inspect(vec![path], &["Assets:Clearing"]).unwrap();
         for (link, _, _) in cases {
             assert_status(&report, link, "matched");
             let locations = finding(&report, link)["locations"]
@@ -692,23 +692,43 @@ mod tests {
     }
 
     #[test]
-    fn test_run_with_writer_zero_filled_leg_is_ambiguous() {
-        // Booking prunes the elided `Assets:Cash` it fills from a zero
-        // residual (as beancount does), so each leg books to one posting
-        // and is no simple two-posting transfer.
+    fn test_run_with_writer_zero_filled_leg_is_a_mismatch() {
+        // The inferred zero remains available for rebooking. Treat it
+        // like the same pair of explicit zero postings.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("main.bean");
         write_ledger(
             &path,
             format!(
                 "{}{}",
-                transaction("xfer-zero", "Assets:Transit 0 USD", "Assets:Cash"),
-                transaction("xfer-zero", "Assets:Transit 0 USD", "Assets:Cash"),
+                transaction("xfer-zero", "Assets:Clearing 0 USD", "Assets:Cash"),
+                transaction("xfer-zero", "Assets:Clearing 0 USD", "Assets:Cash"),
             ),
         )
         .unwrap();
-        let report = inspect(vec![path], &["Assets:Transit"]).unwrap();
-        assert_status(&report, "xfer-zero", "ambiguous");
+        let report = inspect(vec![path], &["Assets:Clearing"]).unwrap();
+        assert_status(&report, "xfer-zero", "mismatch");
+    }
+
+    #[test]
+    fn generated_receipt_is_distinct_from_its_departure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.bean");
+        write_ledger(
+            &path,
+            r#"2025-01-01 * "Fund"
+  Assets:Cash 5 BTC
+  Equity:Capital
+2025-01-02 * "Send"
+  transfer_id: "one"
+  received: 2025-01-03
+  Assets:Cash -1 BTC
+  Assets:Bank 1 BTC
+"#,
+        )
+        .unwrap();
+        let report = inspect(vec![path.clone(), path], &["Assets:Transit"]).unwrap();
+        assert_status(&report, "xfer-one", "matched");
     }
 
     #[test]
@@ -719,13 +739,13 @@ mod tests {
         // One transaction only.
         source.push_str(&transaction(
             "xfer-missing",
-            "Assets:Transit 2 USD",
+            "Assets:Clearing 2 USD",
             "Assets:Cash",
         ));
         // Two transactions, only one through the transit account.
         source.push_str(&transaction(
             "xfer-no-second-leg",
-            "Assets:Transit 2 USD",
+            "Assets:Clearing 2 USD",
             "Assets:Cash",
         ));
         source.push_str(&transaction(
@@ -737,7 +757,7 @@ mod tests {
         // that never touches a transit account.
         source.push_str(&transaction(
             "unrelated",
-            "Assets:Transit 2 USD",
+            "Assets:Clearing 2 USD",
             "Assets:Cash",
         ));
         source.push_str(&transaction(
@@ -746,7 +766,7 @@ mod tests {
             "Equity:Capital",
         ));
         write_ledger(&path, source).unwrap();
-        let report = inspect(vec![path], &["Assets:Transit"]).unwrap();
+        let report = inspect(vec![path], &["Assets:Clearing"]).unwrap();
         assert_status(&report, "xfer-missing", "missing");
         assert_status(&report, "xfer-no-second-leg", "missing");
         let links: Vec<&str> = report["findings"]
@@ -766,46 +786,46 @@ mod tests {
         // A price on a leg.
         source.push_str(&transaction(
             "xfer-price",
-            "Assets:Transit 2 USD @ 2 EUR",
+            "Assets:Clearing 2 USD @ 2 EUR",
             "Assets:Cash",
         ));
         source.push_str(&transaction(
             "xfer-price",
-            "Assets:Transit -2 USD",
+            "Assets:Clearing -2 USD",
             "Assets:Cash",
         ));
         // A fee: three postings.
         source.push_str(
-            "2024-01-01 * \"fee\" ^xfer-fee\n  Assets:Transit 2 USD\n  Assets:Cash -3 USD\n  Expenses:Fee 1 USD\n",
+            "2024-01-01 * \"fee\" ^xfer-fee\n  Assets:Clearing 2 USD\n  Assets:Cash -3 USD\n  Expenses:Fee 1 USD\n",
         );
         source.push_str(&transaction(
             "xfer-fee",
-            "Assets:Transit -2 USD",
+            "Assets:Clearing -2 USD",
             "Assets:Cash",
         ));
         // Two transit postings on one leg.
         source.push_str(
-            "2024-01-01 * \"multiple\" ^xfer-multi\n  Assets:Transit 1 USD\n  Assets:Transit 1 USD\n  Assets:Cash -2 USD\n",
+            "2024-01-01 * \"multiple\" ^xfer-multi\n  Assets:Clearing 1 USD\n  Assets:Clearing 1 USD\n  Assets:Cash -2 USD\n",
         );
         source.push_str(&transaction(
             "xfer-multi",
-            "Assets:Transit -2 USD",
+            "Assets:Clearing -2 USD",
             "Assets:Cash",
         ));
         // Three transactions on one link.
         for _ in 0..3 {
             source.push_str(&transaction(
                 "xfer-three",
-                "Assets:Transit 2 USD",
+                "Assets:Clearing 2 USD",
                 "Assets:Cash",
             ));
         }
         // Two scoped links on one transaction.
         source.push_str(
-            "2024-01-01 * \"two links\" ^xfer-a ^xfer-b\n  Assets:Transit 2 USD\n  Assets:Cash\n",
+            "2024-01-01 * \"two links\" ^xfer-a ^xfer-b\n  Assets:Clearing 2 USD\n  Assets:Cash\n",
         );
         write_ledger(&path, source).unwrap();
-        let report = inspect(vec![path], &["Assets:Transit"]).unwrap();
+        let report = inspect(vec![path], &["Assets:Clearing"]).unwrap();
         let links = [
             "xfer-price",
             "xfer-fee",
@@ -831,18 +851,18 @@ mod tests {
         let parent = dir.path().join("main.bean");
         write_ledger(
             &child,
-            transaction("xfer-shared", "Assets:Transit 3 USD", "Assets:Cash"),
+            transaction("xfer-shared", "Assets:Clearing 3 USD", "Assets:Cash"),
         )
         .unwrap();
         fs::write(
             &parent,
             format!(
                 "include \"child.bean\"\n{}",
-                transaction("xfer-shared", "Assets:Transit -3 USD", "Assets:Cash")
+                transaction("xfer-shared", "Assets:Clearing -3 USD", "Assets:Cash")
             ),
         )
         .unwrap();
-        let report = inspect(vec![parent.clone(), child, parent], &["Assets:Transit"]).unwrap();
+        let report = inspect(vec![parent.clone(), child, parent], &["Assets:Clearing"]).unwrap();
         assert_status(&report, "xfer-shared", "matched");
         let locations = finding(&report, "xfer-shared")["locations"]
             .as_array()
@@ -856,12 +876,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("main.bean");
         write_ledger(&path, "2024-01-01 * \"broken\"\n  not an account\n").unwrap();
-        let err = inspect(vec![path.clone()], &["Assets:Transit"]).unwrap_err();
+        let err = inspect(vec![path.clone()], &["Assets:Clearing"]).unwrap_err();
         assert!(err.to_string().contains("load errors"), "{err:#}");
         // An unknown plugin is a plugin failure: refused, not inspected with
         // the plugin silently skipped.
         write_ledger(&path, "plugin \"example\"\n").unwrap();
-        let err = inspect(vec![path], &["Assets:Transit"]).unwrap_err();
+        let err = inspect(vec![path], &["Assets:Clearing"]).unwrap_err();
         assert!(err.to_string().contains("processing failed"), "{err:#}");
     }
 
@@ -874,14 +894,14 @@ mod tests {
             concat!(
                 "2026-01-02 * \"Send\" ^xfer-a\n",
                 "  Assets:Cash     -100.00 USD\n",
-                "  Assets:Transit\n",
+                "  Assets:Clearing\n",
                 "2026-01-03 * \"Receive\" ^xfer-a\n",
-                "  Assets:Transit  -100.00 USD\n",
+                "  Assets:Clearing  -100.00 USD\n",
                 "  Assets:Bank\n",
             ),
         )
         .unwrap();
-        let report = inspect(vec![path], &["Assets:Transit"]).unwrap();
+        let report = inspect(vec![path], &["Assets:Clearing"]).unwrap();
         assert_eq!(report["findings"][0]["link"], "xfer-a", "{report}");
         assert_eq!(report["findings"][0]["status"], "matched", "{report}");
     }
@@ -896,14 +916,14 @@ mod tests {
                 "plugin \"beancount.plugins.auto_accounts\"\n",
                 "2026-01-02 * \"Send\" ^xfer-a\n",
                 "  Assets:Cash     -100.00 USD\n",
-                "  Assets:Transit\n",
+                "  Assets:Clearing\n",
                 "2026-01-03 * \"Receive\" ^xfer-a\n",
-                "  Assets:Transit  -90.00 USD\n",
+                "  Assets:Clearing  -90.00 USD\n",
                 "  Assets:Bank\n",
             ),
         )
         .unwrap();
-        let report = inspect(vec![path], &["Assets:Transit"]).unwrap();
+        let report = inspect(vec![path], &["Assets:Clearing"]).unwrap();
         assert_eq!(report["findings"][0]["status"], "mismatch", "{report}");
     }
 
@@ -919,14 +939,14 @@ mod tests {
             concat!(
                 "2026-01-02 * \"Send\" ^xfer-a\n",
                 "  Assets:Cash     -100.00 USD\n",
-                "  Assets:Transit\n",
+                "  Assets:Clearing\n",
                 "2026-01-03 * \"Receive\" ^xfer-a\n",
-                "  Assets:Transit\n",
+                "  Assets:Clearing\n",
                 "  Assets:Bank\n",
             ),
         )
         .unwrap();
-        let err = inspect(vec![path], &["Assets:Transit"]).unwrap_err();
+        let err = inspect(vec![path], &["Assets:Clearing"]).unwrap_err();
         assert!(err.to_string().contains("processing failed"), "{err:#}");
     }
 
@@ -935,28 +955,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("main.bean");
         write_ledger(&path, "include \"missing.bean\"\n").unwrap();
-        assert!(inspect(vec![path.clone()], &["Assets:Transit"]).is_err());
+        assert!(inspect(vec![path.clone()], &["Assets:Clearing"]).is_err());
         write_ledger(&path, "").unwrap();
         assert!(inspect(vec![path.clone()], &[]).is_err());
         let args = Args {
             files: vec![path],
             link_prefix: String::new(),
-            account: vec!["Assets:Transit".into()],
+            account: vec!["Assets:Clearing".into()],
             fail_on: Vec::new(),
             format: OutputFormat::Json,
         };
         assert!(run_with_writer(&args, &mut Vec::new(), None, &mut Vec::new()).is_err());
     }
 
-    /// A matched pair on `Assets:Transit`, for the configuration tests.
+    /// A matched pair on `Assets:Clearing`, for the configuration tests.
     fn matched_pair(dir: &std::path::Path) -> PathBuf {
         let path = dir.join("main.bean");
         write_ledger(
             &path,
             format!(
                 "{}{}",
-                transaction("xfer-a", "Assets:Transit 5 USD", "Assets:Cash"),
-                transaction("xfer-a", "Assets:Transit -5 USD", "Assets:Cash"),
+                transaction("xfer-a", "Assets:Clearing 5 USD", "Assets:Cash"),
+                transaction("xfer-a", "Assets:Clearing -5 USD", "Assets:Cash"),
             ),
         )
         .unwrap();
@@ -970,10 +990,10 @@ mod tests {
         for bad in [
             "Transit",
             "assets:transit",
-            "Assets:Transit:",
+            "Assets:Clearing:",
             "Assets Transit",
         ] {
-            let err = inspect(vec![path.clone()], &["Assets:Transit", bad]).unwrap_err();
+            let err = inspect(vec![path.clone()], &["Assets:Clearing", bad]).unwrap_err();
             assert!(
                 err.to_string()
                     .contains(&format!("--account {bad}: not a valid account name")),
@@ -987,13 +1007,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = matched_pair(dir.path());
         let (report, warnings) =
-            inspect_with_warnings(vec![path], "^xfer-", &["Assets:Transit"]).unwrap();
+            inspect_with_warnings(vec![path], "^xfer-", &["Assets:Clearing"]).unwrap();
         assert_eq!(report["findings"][0]["status"], "matched", "{report}");
         assert_eq!(codes(&warnings), vec![warning_codes::LINK_PREFIX_CARET]);
         assert!(warnings[0].message.contains("using xfer-"), "{warnings:?}");
         let dir = tempfile::tempdir().unwrap();
         let path = matched_pair(dir.path());
-        assert!(inspect_with_warnings(vec![path], "^", &["Assets:Transit"]).is_err());
+        assert!(inspect_with_warnings(vec![path], "^", &["Assets:Clearing"]).is_err());
     }
 
     #[test]
@@ -1001,21 +1021,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = matched_pair(dir.path());
         let (report, warnings) =
-            inspect_with_warnings(vec![path.clone()], "xfer-", &["Assets:Transit"]).unwrap();
+            inspect_with_warnings(vec![path.clone()], "xfer-", &["Assets:Clearing"]).unwrap();
         assert_eq!(report["findings"][0]["status"], "matched", "{report}");
         assert!(warnings.is_empty(), "{warnings:?}");
 
         let (report, warnings) =
-            inspect_with_warnings(vec![path.clone()], "xfer-", &["Assets:Transitt"]).unwrap();
+            inspect_with_warnings(vec![path.clone()], "xfer-", &["Assets:Clearingg"]).unwrap();
         assert_eq!(report["findings"], serde_json::json!([]), "{report}");
         assert_eq!(codes(&warnings), vec![warning_codes::ACCOUNT_NOT_IN_LEDGER]);
         assert!(
-            warnings[0].message.contains("Assets:Transitt"),
+            warnings[0].message.contains("Assets:Clearingg"),
             "{warnings:?}"
         );
 
         let (_, warnings) =
-            inspect_with_warnings(vec![path], "transfer-", &["Assets:Transit"]).unwrap();
+            inspect_with_warnings(vec![path], "transfer-", &["Assets:Clearing"]).unwrap();
         assert_eq!(
             codes(&warnings),
             vec![warning_codes::NO_LINK_MATCHES_PREFIX]
@@ -1029,7 +1049,7 @@ mod tests {
         let args = Args {
             files: vec![path],
             link_prefix: "^xfer-".into(),
-            account: vec!["Assets:Transit".into(), "Assets:Transitt".into()],
+            account: vec!["Assets:Clearing".into(), "Assets:Clearingg".into()],
             fail_on: Vec::new(),
             format: OutputFormat::Text,
         };
@@ -1039,7 +1059,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(err).unwrap(),
             "warning: --link-prefix ^xfer-: links are matched without the leading ^; using xfer-\n\
-             warning: --account Assets:Transitt: the ledger never opens or posts to this account\n"
+             warning: --account Assets:Clearingg: the ledger never opens or posts to this account\n"
         );
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -1067,16 +1087,16 @@ mod tests {
                 // Unbalanced: the transit amounts agree, the leg does not.
                 "2026-01-02 * \"Send\" ^xfer-unbalanced\n",
                 "  Assets:Cash     -100.00 USD\n",
-                "  Assets:Transit    90.00 USD\n",
+                "  Assets:Clearing    90.00 USD\n",
                 "2026-01-03 * \"Receive\" ^xfer-unbalanced\n",
-                "  Assets:Transit   -90.00 USD\n",
+                "  Assets:Clearing   -90.00 USD\n",
                 "  Assets:Bank       90.00 USD\n",
                 // A leg on an account that was never opened.
                 "2026-01-02 * \"Send\" ^xfer-unopened\n",
                 "  Assets:Ghost    -5 USD\n",
-                "  Assets:Transit   5 USD\n",
+                "  Assets:Clearing   5 USD\n",
                 "2026-01-03 * \"Receive\" ^xfer-unopened\n",
-                "  Assets:Transit  -5 USD\n",
+                "  Assets:Clearing  -5 USD\n",
                 "  Assets:Bank      5 USD\n",
                 // A leg on the transit account after it was closed.
                 "2026-02-01 close Assets:OtherTransit\n",
@@ -1096,7 +1116,7 @@ mod tests {
         let (report, warnings) = inspect_with_warnings(
             vec![path],
             "xfer-",
-            &["Assets:Transit", "Assets:OtherTransit"],
+            &["Assets:Clearing", "Assets:OtherTransit"],
         )
         .unwrap();
         for (link, code) in [
@@ -1143,14 +1163,14 @@ mod tests {
             format!(
                 "plugin \"beancount.plugins.check_commodity\"\n\
                  2000-01-01 commodity USD\n{OPENS}{}{}{}",
-                transaction("xfer-a", "Assets:Transit 5 CHF", "Assets:Cash"),
-                transaction("xfer-a", "Assets:Transit -5 CHF", "Assets:Cash"),
+                transaction("xfer-a", "Assets:Clearing 5 CHF", "Assets:Cash"),
+                transaction("xfer-a", "Assets:Clearing -5 CHF", "Assets:Cash"),
                 "2024-02-01 * \"Elsewhere\"\n  Assets:Cash  -1 EUR\n  Assets:Bank\n",
             ),
         )
         .unwrap();
         let (report, warnings) =
-            inspect_with_warnings(vec![path], "xfer-", &["Assets:Transit"]).unwrap();
+            inspect_with_warnings(vec![path], "xfer-", &["Assets:Clearing"]).unwrap();
         assert_eq!(finding(&report, "xfer-a")["status"], "matched", "{report}");
         let messages: Vec<&str> = warnings.iter().map(|w| w.message.as_str()).collect();
         assert!(
@@ -1165,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn test_run_with_writer_inserted_transactions_at_a_shared_location_are_ambiguous() {
+    fn test_inserted_transactions_are_refused_before_matching() {
         // forecast's copies keep the template's location, so two copies of
         // one leg are at one place; merged as one transaction read twice,
         // they matched the receiving leg.
@@ -1178,24 +1198,16 @@ mod tests {
                 concat!(
                     "2026-01-02 # \"Send [MONTHLY REPEAT 2 TIMES]\" ^xfer-f\n",
                     "  Assets:Cash     -10 USD\n",
-                    "  Assets:Transit   10 USD\n",
+                    "  Assets:Clearing   10 USD\n",
                     "2026-01-03 * \"Receive\" ^xfer-f\n",
-                    "  Assets:Transit  -10 USD\n",
+                    "  Assets:Clearing  -10 USD\n",
                     "  Assets:Bank      10 USD\n",
                 ),
             ),
         )
         .unwrap();
-        let report = inspect(vec![path], &["Assets:Transit"]).unwrap();
-        let found = finding(&report, "xfer-f");
-        assert_eq!(found["status"], "ambiguous", "{found}");
-        assert!(
-            found["reason"]
-                .as_str()
-                .unwrap()
-                .contains("share one source location"),
-            "{found}"
-        );
+        let error = inspect(vec![path], &["Assets:Clearing"]).unwrap_err();
+        assert!(error.to_string().contains("read-only"), "{error:#}");
 
         // effective_date inserts the moved posting's transaction at its
         // parent's location, with the parent's links.
@@ -1204,30 +1216,22 @@ mod tests {
             &path,
             format!(
                 "plugin \"beancount_reds_plugins.effective_date.effective_date\" \
-                 \"{{'Assets:Transit': {{'earlier': 'Liabilities:Hold:Transit', \
+                 \"{{'Assets:Clearing': {{'earlier': 'Liabilities:Hold:Transit', \
                  'later': 'Assets:Hold:Transit'}}}}\"\n{OPENS}{}",
                 concat!(
                     "2026-01-02 * \"Send\" ^xfer-e\n",
                     "  Assets:Cash     -100.00 USD\n",
-                    "  Assets:Transit   100.00 USD\n",
+                    "  Assets:Clearing   100.00 USD\n",
                     "    effective_date: 2026-01-05\n",
                     "2026-01-06 * \"Receive\" ^xfer-e\n",
-                    "  Assets:Transit  -100.00 USD\n",
+                    "  Assets:Clearing  -100.00 USD\n",
                     "  Assets:Bank\n",
                 ),
             ),
         )
         .unwrap();
-        let report = inspect(vec![path], &["Assets:Transit"]).unwrap();
-        let found = finding(&report, "xfer-e");
-        assert_eq!(found["status"], "ambiguous", "{found}");
-        assert!(
-            found["reason"]
-                .as_str()
-                .unwrap()
-                .contains("share one source location"),
-            "{found}"
-        );
+        let error = inspect(vec![path], &["Assets:Clearing"]).unwrap_err();
+        assert!(error.to_string().contains("read-only"), "{error:#}");
     }
 
     #[test]
@@ -1237,27 +1241,27 @@ mod tests {
         let cases = [
             (
                 "xfer-amount",
-                "Assets:Transit 100.00 USD",
-                "Assets:Transit -90.00 USD",
+                "Assets:Clearing 100.00 USD",
+                "Assets:Clearing -90.00 USD",
                 "amount: 100.00 USD vs -90.00 USD",
             ),
             (
                 "xfer-currency",
-                "Assets:Transit 100 USD",
-                "Assets:Transit -100 EUR",
+                "Assets:Clearing 100 USD",
+                "Assets:Clearing -100 EUR",
                 "currency: 100 USD vs -100 EUR",
             ),
             (
                 "xfer-direction",
-                "Assets:Transit 100 USD",
-                "Assets:Transit 100 USD",
+                "Assets:Clearing 100 USD",
+                "Assets:Clearing 100 USD",
                 "direction: 100 USD vs 100 USD (same sign)",
             ),
             (
                 "xfer-account",
-                "Assets:Transit 100 USD",
+                "Assets:Clearing 100 USD",
                 "Assets:OtherTransit -100 USD",
-                "account: Assets:Transit vs Assets:OtherTransit",
+                "account: Assets:Clearing vs Assets:OtherTransit",
             ),
         ];
         let mut source = String::new();
@@ -1268,16 +1272,16 @@ mod tests {
         // Both sides explicit, so booking keeps the zero postings.
         source.push_str(&transaction(
             "xfer-zero",
-            "Assets:Transit 0 USD",
+            "Assets:Clearing 0 USD",
             "Assets:Cash 0 USD",
         ));
         source.push_str(&transaction(
             "xfer-zero",
-            "Assets:Transit 0 USD",
+            "Assets:Clearing 0 USD",
             "Assets:Cash 0 USD",
         ));
         write_ledger(&path, source).unwrap();
-        let report = inspect(vec![path], &["Assets:Transit", "Assets:OtherTransit"]).unwrap();
+        let report = inspect(vec![path], &["Assets:Clearing", "Assets:OtherTransit"]).unwrap();
         for (link, _, _, reason) in cases
             .iter()
             .map(|&(link, a, b, reason)| (link, a, b, reason))
@@ -1291,7 +1295,7 @@ mod tests {
         assert_eq!(
             finding(&report, "xfer-amount")["locations"][1]["transit"],
             serde_json::json!([{
-                "account": "Assets:Transit",
+                "account": "Assets:Clearing",
                 "amount": {"number": "-90.00", "currency": "USD"}
             }]),
             "{report}"
@@ -1306,17 +1310,17 @@ mod tests {
             &path,
             format!(
                 "{}{}{}{}",
-                transaction("xfer-a", "Assets:Transit 5 USD", "Assets:Cash"),
-                transaction("xfer-a", "Assets:Transit -5 USD", "Assets:Cash"),
-                transaction("xfer-b", "Assets:Transit 5 USD", "Assets:Cash"),
-                transaction("xfer-b", "Assets:Transit -4 USD", "Assets:Cash"),
+                transaction("xfer-a", "Assets:Clearing 5 USD", "Assets:Cash"),
+                transaction("xfer-a", "Assets:Clearing -5 USD", "Assets:Cash"),
+                transaction("xfer-b", "Assets:Clearing 5 USD", "Assets:Cash"),
+                transaction("xfer-b", "Assets:Clearing -4 USD", "Assets:Cash"),
             ),
         )
         .unwrap();
         let args = Args {
             files: vec![path.clone()],
             link_prefix: "xfer-".into(),
-            account: vec!["Assets:Transit".into()],
+            account: vec!["Assets:Clearing".into()],
             fail_on: Vec::new(),
             format: OutputFormat::Text,
         };
@@ -1331,7 +1335,7 @@ mod tests {
             )
         );
         // The JSON keeps the match, and the counts.
-        let report = inspect(vec![path], &["Assets:Transit"]).unwrap();
+        let report = inspect(vec![path], &["Assets:Clearing"]).unwrap();
         assert_eq!(report["findings"].as_array().unwrap().len(), 2, "{report}");
         assert_eq!(
             report["counts"],
@@ -1353,15 +1357,15 @@ mod tests {
             &dir.path().join("real/main.bean"),
             format!(
                 "{}{}{}2030-01-01 close Assets:Cash\n",
-                transaction("xfer-a", "Assets:Transit 5 USD", "Assets:Bank"),
-                transaction("xfer-a", "Assets:Transit -5 USD", "Assets:Bank"),
+                transaction("xfer-a", "Assets:Clearing 5 USD", "Assets:Bank"),
+                transaction("xfer-a", "Assets:Clearing -5 USD", "Assets:Bank"),
                 transaction("other", "Assets:Cash 1 USD", "Equity:Capital"),
             ),
         )
         .unwrap();
         let path = dir.path().join("link/main.bean");
 
-        let report = inspect(vec![path.clone()], &["Assets:Transit"]).unwrap();
+        let report = inspect(vec![path.clone()], &["Assets:Clearing"]).unwrap();
         let mut closed = Vec::new();
         let _ = super::super::closed_nonempty::run_with_writer(
             &super::super::closed_nonempty::Args {
@@ -1387,9 +1391,9 @@ mod tests {
             &path,
             format!(
                 "{}{}{}",
-                transaction("xfer-a", "Assets:Transit 5 USD", "Assets:Cash"),
-                transaction("xfer-a", "Assets:Transit -5 USD", "Assets:Cash"),
-                transaction("xfer-b", "Assets:Transit 5 USD", "Assets:Cash"),
+                transaction("xfer-a", "Assets:Clearing 5 USD", "Assets:Cash"),
+                transaction("xfer-a", "Assets:Clearing -5 USD", "Assets:Cash"),
+                transaction("xfer-b", "Assets:Clearing 5 USD", "Assets:Cash"),
             ),
         )
         .unwrap();
@@ -1397,7 +1401,7 @@ mod tests {
             let args = Args {
                 files: vec![path.clone()],
                 link_prefix: "xfer-".into(),
-                account: vec!["Assets:Transit".into()],
+                account: vec!["Assets:Clearing".into()],
                 fail_on,
                 format: OutputFormat::Json,
             };
@@ -1471,20 +1475,20 @@ mod tests {
         let path = dir.path().join("main.bean");
         let ledger = |pattern: &str| {
             format!(
-                "plugin \"rename_accounts\" \"{{'{pattern}': 'Assets:Transit'}}\"\n\
+                "plugin \"rename_accounts\" \"{{'{pattern}': 'Assets:Clearing'}}\"\n\
                  {OPENS}{}{}",
-                transaction("xfer-a", "Assets:Transit 5 USD", "Assets:Cash"),
-                transaction("xfer-a", "Assets:Transit -5 USD", "Assets:Cash"),
+                transaction("xfer-a", "Assets:Clearing 5 USD", "Assets:Cash"),
+                transaction("xfer-a", "Assets:Clearing -5 USD", "Assets:Cash"),
             )
         };
         fs::write(&path, ledger("Assets:Cash(")).unwrap();
-        let err = inspect(vec![path.clone()], &["Assets:Transit"]).unwrap_err();
+        let err = inspect(vec![path.clone()], &["Assets:Clearing"]).unwrap_err();
         assert!(err.to_string().contains("processing failed"), "{err:#}");
         assert!(err.to_string().contains("rename_accounts"), "{err:#}");
         // The pattern fixed, the rename runs and each leg has two transit
         // postings.
         fs::write(&path, ledger("Assets:Cash")).unwrap();
-        let report = inspect(vec![path], &["Assets:Transit"]).unwrap();
-        assert_status(&report, "xfer-a", "ambiguous");
+        let error = inspect(vec![path], &["Assets:Clearing"]).unwrap_err();
+        assert!(error.to_string().contains("read-only"), "{error:#}");
     }
 }

@@ -460,8 +460,7 @@ fn test_lint_closed_nonempty_refuses_failed_processing_with_exit_2() {
 }
 
 /// `lint cross-group` exits 2 with an `error:` line, and prints no report,
-/// when it cannot answer: a configuration it refuses, and plugin-inserted
-/// transactions that cross groups at a location they share.
+/// when it cannot answer: an invalid configuration or a refused forecast.
 #[test]
 fn test_lint_cross_group_refusals_exit_2() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -484,8 +483,7 @@ fn test_lint_cross_group_refusals_exit_2() {
         (
             ["A=Assets:UnitA", "B=Assets:UnitB"],
             format!(
-                "error: {}:4: cannot audit transactions touching groups A, B: several \
-                 transactions share one source location (a plugin inserted one)\n",
+                "error: {0}: cannot inspect a ledger whose processing failed: {0}:1: PLUGIN_WRITE: plugin 'forecast': ledger plugins are read-only. Entries cannot be added, changed, removed or reordered\n",
                 ledger.display()
             ),
         ),
@@ -1372,10 +1370,14 @@ plugin \"auto_accounts\"
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let json: serde_json::Value = serde_json::from_str(&stdout).expect("should produce valid JSON");
-    assert_eq!(
-        json["error_count"], 0,
-        "auto_accounts should make file pass: {json}"
-    );
+    assert_eq!(json["error_count"], 3, "{json}");
+    let codes: Vec<_> = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["PLUGIN_WRITE", "E1001", "E1001"]);
 }
 
 /// Native plugins must also execute through the query path (process.rs).
@@ -1406,12 +1408,9 @@ plugin \"auto_accounts\"
         .output()
         .expect("failed to run rledger query");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // auto_accounts should have created opens — accounts should appear
-    assert!(
-        stdout.contains("Assets:Cash") && stdout.contains("Expenses:Food"),
-        "query should see accounts from auto_accounts plugin: {stdout}"
-    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("read-only"));
 }
 
 // --- Group 2: Python plugin execution ---

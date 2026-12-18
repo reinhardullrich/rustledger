@@ -406,7 +406,8 @@ def _serialize_meta(meta):
     out = []
     for k, v in meta.items():
         original = wire.get(k)
-        if original is not None and original[0] == v:
+        # bool is a subclass of int. Equal values need not have the same ledger type.
+        if original is not None and type(original[0]) is type(v) and original[0] == v:
             out.append([k, original[1]])
             continue
         if original is None and (k in ('filename', 'lineno') or str(k).startswith('__')):
@@ -866,10 +867,9 @@ def run_plugin(module, plugin_name, entries_file, options_json, config=None,
     Mirrors `beancount.loader.run_transformations`: every item of the
     module's `__plugins__` is applied in order, a string naming a function
     of the module (looked up with getattr) and anything else being the
-    callable itself. Each one receives the entries the previous one
-    returned, plus the config string when the `plugin` directive has one.
-    An exception in one function is reported and the next function gets
-    the entries as they were before it, as in beancount.
+    callable itself. Each check gets its own copy of the Rust snapshot
+    and options. A proposed write ends the chain for Rust to validate.
+    Module state and the order of diagnostics are preserved.
 
     Where this differs from beancount, it reports instead of passing or
     crashing:
@@ -922,15 +922,29 @@ def run_plugin(module, plugin_name, entries_file, options_json, config=None,
                 f'"{_entry_point_name(item)}", which is not a function')
         callbacks.append((_entry_point_name(item), callback))
 
-    entries = load_entries(entries_file)
-    inputs = list(entries)
-    options = json.loads(options_json) if options_json else {}
-    args = () if config is None else (config,)
+    def snapshot(entry):
+        # Match same_python_entry in the Rust host. Only these fields
+        # are sets in Python. Keep posting order and JSON value types.
+        data = _directive_to_dict(entry)
+        for key in ('tags', 'links', 'currencies'):
+            if key in data:
+                data[key].sort()
+        return json.dumps(data, default=str, sort_keys=True)
 
+    if not callbacks:
+        return None, serialize_errors([])
+    # Keep the streaming path for a single check. For several checks,
+    # keep only immutable input lines between calls, never plugin objects.
+    lines = tuple(line for line in entries_file if line.strip()) if len(callbacks) > 1 else None
+    args = () if config is None else (config,)
     errors = []
-    for name, callback in callbacks:
+    for index, (name, callback) in enumerate(callbacks):
+        entries = load_entries(entries_file if lines is None else lines)
+        inputs = list(entries)
+        options = json.loads(options_json) if options_json else {}
         try:
             entries, plugin_errors = callback(entries, options, *args)
+            errors.extend(plugin_errors or [])
         except MemoryError:
             errors.append(ValidationError(
                 None,
@@ -938,14 +952,25 @@ def run_plugin(module, plugin_name, entries_file, options_json, config=None,
                 f'sandbox memory limit (MemoryError; rledger raises it with '
                 f'--plugin-max-memory-mb or [plugins] max_memory_mb)',
                 None))
-            continue
         except Exception as e:
             errors.append(ValidationError(
                 None,
                 f'Error applying plugin "{plugin_name}" ({name}): {type(e).__name__}: {e}',
                 None))
-            continue
-        errors.extend(plugin_errors or [])
+
+        if index + 1 == len(callbacks):
+            break
+        # A later callback must never be able to hide a proposed change.
+        # Compare one wire entry at a time, including in-place changes to
+        # nested metadata. Rust makes the final read-only decision.
+        entries = list(entries)
+        if len(entries) != len(inputs) or any(
+            (entry is not original and entry.meta is not original.meta) or
+            snapshot(entry) != snapshot(_dict_to_directive(json.loads(line)))
+            for entry, original, line in zip(entries, inputs, lines)
+        ):
+            break
+        del entries, inputs
 
     return (entries, inputs), serialize_errors(errors)
 

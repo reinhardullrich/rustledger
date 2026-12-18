@@ -1,7 +1,6 @@
 //! Diagnostics handler for publishing parse and validation errors.
 
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
-use rustledger_booking::BookingEngine;
 use rustledger_core::Directive;
 use rustledger_loader::{
     ErrorSeverity, LedgerError, LoadOptions, Options as LoaderOptions, Plugin, SourceMap,
@@ -9,7 +8,9 @@ use rustledger_loader::{
 };
 use rustledger_parser::{ParseError, ParseResult, Span, Spanned};
 use rustledger_plugin::NativePluginRegistry;
-use rustledger_validate::{Severity, ValidationError, ValidationOptions, ValidationSession};
+use rustledger_validate::ValidationOptions;
+#[cfg(test)]
+use rustledger_validate::ValidationSession;
 
 use super::utils::{LineIndex, PositionEncoding};
 use crate::ledger_state::LedgerState;
@@ -82,7 +83,7 @@ fn build_validation_options_from_file(
     // converter — so a standalone buffer honors the same options as `check`,
     // including `inferred_tolerance_default` and the `name_*` account-type
     // overrides, instead of a hand-maintained subset (issue #1648).
-    let options = loader_options_from_buffer(file_options, plugins);
+    let options = loader_options_from_buffer(file_options, plugins, |_| None);
 
     let vo = rustledger_loader::validation_options_from_options(&options).with_document_roots(
         rustledger_loader::resolve_document_dirs(&options.documents, base_dir),
@@ -100,10 +101,11 @@ fn build_validation_options_from_file(
 fn loader_options_from_buffer(
     file_options: &[(String, String, Span)],
     plugins: &[(String, Option<String>, Span)],
+    site: impl Fn(Span) -> Option<rustledger_loader::OptionSite>,
 ) -> LoaderOptions {
     let mut options = LoaderOptions::new();
-    for (key, value, _span) in file_options {
-        options.set(key, value);
+    for (key, value, span) in file_options {
+        options.set_scoped_at(key, value, true, site(*span));
     }
     options.declare_plugins(
         plugins
@@ -323,36 +325,9 @@ fn ledger_errors_in_file<'e>(
 
 /// Run validation on parsed directives and convert errors to LSP diagnostics.
 ///
-/// The `rledger check` pipeline is:
-/// sort → synth-plugins → Early validation → book → regular-plugins → Late validation → finalize.
-///
-/// This function runs the same phases in the same order, `sort → synth →
-/// Early → book → regular → Late`, on the entry set `check` gives each:
-/// synth plugins and Early validation see every transaction as written,
-/// regular plugins and Late only those booking accepted (#2510, #2626). It
-/// is not `rustledger_loader::process` itself, which is the canonical
-/// behavior.
-///
-/// The input is raw directives for every file: open buffers from their fresh
-/// parse, every other file from [`LedgerState::raw_directives`], the
-/// loader's output before sorting, booking or plugins. Feeding the other
-/// files from the processed ledger instead ran their plugins a second time
-/// (an inserting plugin's entries appeared twice) and booked their
-/// transactions twice (#2654). `finalize` does not run here, as the next
-/// paragraph explains.
-///
-/// Reviewed 2026-07 (duplication sweep, "finalize consumers" family):
-/// keeping this separate pipeline is deliberate — the overlay model swaps
-/// per-buffer directive sets that `process()` (which starts from a raw
-/// `LoadResult`) cannot ingest, and `finalize`'s only current step that
-/// touches directive VALUES (`normalize_prices`, `@@`→`@`) runs AFTER
-/// Late validation in the loader too, so its absence here does not
-/// change diagnostics. If `finalize` ever gains a step that feeds
-/// validation, this function must mirror it — grep for this comment.
-///
-/// Running plugins after booking (rather than before) keeps
-/// plugin-transformed directives (e.g., `effective_date` splitting
-/// transactions across dates) visible to Late validation (#793).
+/// Run the loader on raw directives with live buffers overlaid. This keeps
+/// timestamp normalization, transfer expansion, booking and validation in
+/// the same order as `check` and avoids running plugins twice (#2654).
 ///
 /// # Arguments
 /// * `directives` - Owned directive list to validate. The caller is
@@ -400,37 +375,8 @@ pub fn validation_errors_to_diagnostics(
 /// validations per keystroke, which starved the single-threaded LSP main loop
 /// and made completions time out on large multi-file ledgers.
 pub(crate) struct LedgerValidation {
-    /// Validation errors across ALL files (unfiltered; each carries `file_id`).
-    errors: Vec<ValidationError>,
-    /// Booking failures across ALL files, labeled and worded as
-    /// `rledger check` words them (#2510).
-    booking_errors: Vec<BookingDiagnostic>,
-    /// Loader plugin errors across ALL files, each with the file id of its
-    /// location ([`ledger_error_file_id`]): the file and line `rledger check`
-    /// reports it at (#2957). One with no location, or a placeholder one,
-    /// has `None` and is shown in the main file.
+    errors: Vec<LedgerError>,
     plugin_errors: Vec<(Option<u16>, LedgerError)>,
-}
-
-/// A booking failure, ready to show.
-///
-/// Not a [`ValidationError`]: that type's code is an [`ErrorCode`], and a
-/// failure no validation code describes is labeled `BOOK`. `rledger check`
-/// labels every failure with the same code (#2510, #2631).
-///
-/// [`ErrorCode`]: rustledger_validate::ErrorCode
-struct BookingDiagnostic {
-    /// [`ErrorCode::booking_failure_code_str`]: a validation code or `BOOK`.
-    ///
-    /// [`ErrorCode::booking_failure_code_str`]: rustledger_validate::ErrorCode::booking_failure_code_str
-    code: &'static str,
-    /// [`BookingError::diagnostic_message`], the words `check` uses.
-    ///
-    /// [`BookingError::diagnostic_message`]: rustledger_booking::BookingError::diagnostic_message
-    message: String,
-    /// The posting the failure names, else the transaction.
-    span: Span,
-    file_id: u16,
 }
 
 // Per-thread count of `run_ledger_validation` invocations, for the #1799
@@ -449,6 +395,7 @@ thread_local! {
 /// matters here: the overlay appends open buffers last, so sorting on date
 /// and type alone booked a same-date buy in an included file before a sale
 /// in the main file that `check` books first.
+#[cfg(test)]
 fn sort_into_booking_order(directives: &mut [Spanned<Directive>]) {
     directives.sort_by_cached_key(rustledger_loader::canonical_sort_key);
 }
@@ -464,262 +411,68 @@ thread_local! {
 }
 
 pub(crate) fn run_ledger_validation(
-    mut booked_directives: Vec<Spanned<Directive>>,
+    directives: Vec<Spanned<Directive>>,
     validation_options: ValidationOptions,
     plugin_ctx: Option<&PluginContext<'_>>,
 ) -> LedgerValidation {
     #[cfg(test)]
     LEDGER_VALIDATION_RUNS.with(|c| c.set(c.get() + 1));
 
-    sort_into_booking_order(&mut booked_directives);
-
-    // The phases run in `rledger check`'s order, on the entry set `check`
-    // gives each one: synth plugins and Early validation before booking, on
-    // every transaction as written; regular plugins and Late validation after
-    // it, without the transactions booking refused. `check` sets a refused
-    // transaction aside before its regular plugins run, so the LSP running
-    // them over one gave plugin diagnostics `check` never does (#2626), and
-    // Early validation after booking missed an E1001 for a posting booking
-    // interpolates to zero and prunes.
-    let load_options = lsp_load_options();
-    let mut plugin_errors = Vec::new();
-    // Synth pass first (document discovery). `auto_accounts` runs in the
-    // regular pass, where it is declared; Early reads its opens from the
-    // loader's provisional view below, as `rledger check` does.
-    let mut plugins_ok = match plugin_ctx {
-        Some(ctx) => run_plugin_pass(
-            &mut booked_directives,
-            ctx,
-            &load_options,
-            &mut plugin_errors,
-            rustledger_loader::PluginPass::PreBookingSynth,
-        ),
-        None => true,
-    };
-    // What the synth pass inserted (opens, documents) back in booking order.
-    sort_into_booking_order(&mut booked_directives);
-
-    // Early validation (account lifecycle, structure) on the directives as
-    // written. See `rustledger_validate::Phase` for the architecture
-    // rationale.
-    let today = jiff::ZonedDateTime::now().date();
-    let session = ValidationSession::new(validation_options.clone());
-    let early_view = plugin_ctx.and_then(|ctx| {
-        rustledger_loader::early_validation_view(
-            &booked_directives,
-            ctx.plugins,
-            ctx.file_options,
-            &load_options,
-            ctx.source_map,
-        )
-    });
-    let (mut session, mut errors) =
-        session.run_early_spanned(early_view.as_deref().unwrap_or(&booked_directives), today);
-
-    // Run booking/interpolation on transactions before validation.
-    // This fills in missing amounts (auto-balancing) so validation sees the complete picture.
-    //
-    // Use the loader's roots and lot selection when classifying sales.
-    let account_types = plugin_ctx
-        .map(|ctx| ctx.file_options.to_account_types())
+    let mut options = lsp_load_options();
+    options.booking_method = validation_options.default_booking_method;
+    let mut file_options = plugin_ctx
+        .map(|ctx| ctx.file_options.clone())
         .unwrap_or_default();
-    let mut booking_engine = BookingEngine::with_method(validation_options.default_booking_method)
-        .with_account_types(account_types)
-        // And the experimental `use_total_cost_lot_matching` (beancount#1055),
-        // which `validation_options_from_options` carries for exactly this: a
-        // total-only sale books here as `rledger check` books it.
-        .with_total_cost_lot_matching(validation_options.total_cost_lot_matching)
-        // Mark the postings booking interpolates for the regular plugins, as
-        // the loader does (#2653), when they will run; their pass removes
-        // the marks before Late validation.
-        .with_interpolated_marks(plugin_ctx.is_some() && plugins_ok);
-    booking_engine.register_account_methods(booked_directives.iter().map(|s| &s.value));
-    // Booking failures, surfaced as diagnostics below.
-    //
-    // `rledger check` reports these itself (`run_booking` pushes the error
-    // and drops the transaction before Late validation). The LSP used to drop
-    // the error on the floor and let validation re-derive something from the
-    // un-interpolated transaction, which produced a DIFFERENT and misleading
-    // message for the same file — "does not balance: residual 1e29 USD" where
-    // `check` said the posting amount could not be computed (#1863). The
-    // balance validator now declines to judge a transaction with unfilled
-    // postings, so without this the transaction would go silent instead.
-    //
-    // Code, message and position come from the same helpers the loader's
-    // booking pass uses, so a failure reads the same here as in `check`
-    // (#2510). Each entry keeps the bare failure text beside it for the
-    // de-duplication against validator restatements below.
-    let mut booking_errors: Vec<(BookingDiagnostic, String)> = Vec::new();
-    // Which directives are transactions booking refused, by index, so the
-    // regular plugins and Late validation can leave them out below.
-    let mut failed = vec![false; booked_directives.len()];
-    for (index, spanned) in booked_directives.iter_mut().enumerate() {
-        let (span, file_id) = (spanned.span, spanned.file_id);
-        let Directive::Transaction(txn) = &mut spanned.value else {
-            continue;
-        };
-        match booking_engine.book_interpolate_apply_recorded(txn) {
-            Ok(applied) => {
-                if let Some(message) = booking_engine.gain_discrepancy(txn, &applied) {
-                    if let Some(ctx) = plugin_ctx {
-                        let mut warning = LedgerError::warning("E3005", message)
-                            .with_source_span((span.start(), span.end()), file_id);
-                        if let Some(location) = ctx.source_map.locate(file_id, span.start()) {
-                            warning = warning.with_location(location);
-                        }
-                        plugin_errors.push(warning);
-                    } else {
-                        errors.push(ValidationError::with_location(
-                            rustledger_validate::ErrorCode::GainDiscrepancy,
-                            message,
-                            txn.date,
-                            spanned,
-                        ));
-                    }
-                }
-            }
-            // Leave the transaction as written; it is set aside below.
-            Err(e) => {
-                failed[index] = true;
-                // Early validation, which always runs here, reported this
-                // refusal as E3002 on the posting beancount names; one
-                // diagnostic for one cause, as `check` gives (#2998). Not
-                // looked up, as the loader does (`restated_e3002`): the
-                // validator reports that E3002 whenever this holds, pinned
-                // by rustledger-validate's
-                // `e3002_agrees_with_ambiguous_elision_wherever_booking_defers_to_it`.
-                if e.restates_ambiguous_elision(txn) {
-                    continue;
-                }
-                booking_errors.push((
-                    BookingDiagnostic {
-                        code: rustledger_validate::ErrorCode::booking_failure_code_str(&e),
-                        message: e.diagnostic_message(txn),
-                        span: e.posting_span(txn).unwrap_or(span),
-                        file_id,
-                    },
-                    e.to_string(),
-                ));
-            }
-        }
-    }
-
-    // Regular plugins and Late validation (currency constraints, balance
-    // residuals, inventories, balance assertions) skip the transactions
-    // booking refused, as `rledger check` does: it drops a failed
-    // transaction before its regular plugins and Late. Validating one here judged amounts booking never
-    // resolved: a bare-price posting whose price could not be computed drew
-    // three E3001 "does not balance" diagnostics beside its `BOOK` (#2510),
-    // and its units still moved the balance an assertion checks.
-    //
-    // The session reports the account errors early held for each refused
-    // transaction, which late never sees, and only for those: a
-    // transaction a regular plugin deleted or replaced is not reported
-    // (#2686).
-    if failed.contains(&true) {
-        for (refused, _) in booked_directives
-            .iter()
-            .zip(&failed)
-            .filter(|(_, failed)| **failed)
-        {
-            session.note_refused_by_booking(refused);
-        }
-        let mut index = 0;
-        booked_directives.retain(|_| {
-            index += 1;
-            !failed[index - 1]
-        });
-    }
-    // Regular plugins (effective_date, etc.) transform directives before
-    // Late validation, as in `check`.
-    if let Some(ctx) = plugin_ctx
-        && plugins_ok
-    {
-        plugins_ok = run_plugin_pass(
-            &mut booked_directives,
-            ctx,
-            &load_options,
-            &mut plugin_errors,
-            rustledger_loader::PluginPass::PostBooking,
-        );
-    }
-    // Each plugin error with the file its location names, so it is published
-    // where `check` reports it (#2957).
-    //
-    // Its line is the one the loader's `build_wrappers` gave the plugin, from
-    // `ctx.source_map`. In a loaded ledger that is the ledger's map, the text
-    // of each file as last loaded from disk, not the live buffer, so in a
-    // buffer with unsaved edits that add or remove lines the line drifts off
-    // its entry until the ledger next reloads. Load errors' `include` lines
-    // (`LedgerState::load_errors`) come from the same loaded text and drift
-    // the same way (see `ledger_error_to_diagnostic`).
-    let plugin_errors_out = match plugin_ctx {
-        Some(ctx) if plugins_ok => plugin_errors
-            .into_iter()
-            .map(|err| (ledger_error_file_id(&err, ctx.source_map), err))
-            .collect(),
-        _ => Vec::new(),
-    };
-    #[cfg(test)]
-    LAST_LATE_DIRECTIVES.with(|c| c.borrow_mut().clone_from(&booked_directives));
-    let (session, late_errs) = session.run_late_spanned(&booked_directives, today);
-    errors.extend(late_errs);
-    errors.extend(session.finalize());
-    // Advisory-only diagnostics (E1004, closing an account with a balance)
-    // are not shown, as `rledger check` and bean-check do not report them;
-    // `rledger lint closed-nonempty` does (#2937).
-    errors.retain(|e| !e.code.is_advisory_only());
-    // A validator could re-derive a booking failure word for word (an
-    // inventory error was reported both here and by
-    // `update_inventories`); with failed transactions out of Late that no
-    // longer happens, but keep one if it ever does.
-    //
-    // Matching on the rendered message is deliberate: it is the only signal
-    // precise enough to tell a restatement from a genuinely different finding
-    // (the two carry different spans, and several postings of one transaction
-    // legitimately share a code and date). If the wordings ever diverge the
-    // duplicate simply reappears — noise, never a lost diagnostic.
-    let seen: std::collections::HashSet<(&'static str, &str)> = errors
-        .iter()
-        .map(|e| (e.code.code(), e.message.as_str()))
-        .collect();
-    let booking_errors = booking_errors
-        .into_iter()
-        .filter(|(d, bare)| !seen.contains(&(d.code, bare.as_str())))
-        .map(|(d, _)| d)
-        .collect();
-
-    LedgerValidation {
-        errors,
-        booking_errors,
-        plugin_errors: plugin_errors_out,
-    }
-}
-
-/// Run one plugin pass over `directives`; `false` (after logging) when the
-/// pass failed outright, in which case its errors are not shown.
-fn run_plugin_pass(
-    directives: &mut Vec<Spanned<Directive>>,
-    ctx: &PluginContext<'_>,
-    load_options: &LoadOptions,
-    plugin_errors: &mut Vec<rustledger_loader::LedgerError>,
-    pass: rustledger_loader::PluginPass,
-) -> bool {
-    match rustledger_loader::run_plugins(
+    file_options.use_total_cost_lot_matching = validation_options.total_cost_lot_matching;
+    let raw = rustledger_loader::LoadResult {
         directives,
-        ctx.plugins,
-        ctx.file_options,
-        load_options,
-        ctx.source_map,
-        plugin_errors,
-        pass,
-    ) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!("Plugin execution failed in LSP: {e}");
-            false
+        options: file_options,
+        source_map: plugin_ctx
+            .map(|ctx| ctx.source_map.clone())
+            .unwrap_or_default(),
+        plugins: plugin_ctx
+            .map(|ctx| ctx.plugins.to_vec())
+            .unwrap_or_default(),
+        errors: Vec::new(),
+        display_context: Default::default(),
+    };
+    let mut result = LedgerValidation {
+        errors: Vec::new(),
+        plugin_errors: Vec::new(),
+    };
+    match rustledger_loader::process_for_editor(raw, &options, validation_options) {
+        Ok(ledger) => {
+            #[cfg(test)]
+            LAST_LATE_DIRECTIVES.with(|c| c.borrow_mut().clone_from(&ledger.directives));
+            for error in ledger.errors {
+                if error.phase == "plugin" {
+                    result
+                        .plugin_errors
+                        .push((ledger_error_file_id(&error, &ledger.source_map), error));
+                } else if !rustledger_validate::is_advisory_only_code(&error.code) {
+                    result.errors.push(error);
+                }
+            }
         }
+        Err(rustledger_loader::ProcessError::Timeline {
+            diagnostic,
+            earlier,
+            ..
+        }) => {
+            result.errors.extend(earlier);
+            let mut error = *diagnostic;
+            if error.file_id.is_none()
+                && let Some(ctx) = plugin_ctx
+            {
+                error.file_id = ledger_error_file_id(&error, ctx.source_map);
+            }
+            result.errors.push(error)
+        }
+        Err(error) => result
+            .errors
+            .push(LedgerError::error("LOAD", error.to_string())),
     }
+    result
 }
 
 /// The loader options every LSP plugin and load path uses.
@@ -853,25 +606,11 @@ pub(crate) fn map_validation_to_diagnostics(
             .filter(|e| {
                 current_file_id.is_none_or(|fid| e.file_id == Some(fid) || e.file_id.is_none())
             })
-            .map(|e| validation_error_to_diagnostic(e, source, &line_index)),
-    );
-    result.extend(
-        validation
-            .booking_errors
-            .iter()
-            .filter(|e| current_file_id.is_none_or(|fid| e.file_id == fid))
             .map(|e| {
-                let (start, end) = span_to_range(e.span, source, &line_index);
-                Diagnostic {
-                    range: Range { start, end },
-                    severity: Some(DiagnosticSeverity::ERROR),
-                    code: Some(lsp_types::NumberOrString::String(e.code.to_string())),
-                    source: Some("rustledger".to_string()),
-                    message: e.message.clone(),
-                    related_information: None,
-                    tags: None,
-                    code_description: None,
-                    data: None,
+                if e.source_span.is_none() && e.location.is_some() {
+                    ledger_error_to_diagnostic(e, Some(source), encoding)
+                } else {
+                    validation_error_to_diagnostic(e, source, &line_index)
                 }
             }),
     );
@@ -901,30 +640,26 @@ fn span_to_range(span: Span, source: &str, line_index: &LineIndex) -> (Position,
 /// so its signature (which takes `source` to trim over-long directive spans)
 /// can evolve without a breaking change.
 pub(crate) fn validation_error_to_diagnostic(
-    error: &ValidationError,
+    error: &LedgerError,
     source: &str,
     line_index: &LineIndex,
 ) -> Diagnostic {
     // Get position from span if available, otherwise use start of file
-    let ((start, end), has_location) = error.span.map_or_else(
+    let ((start, end), has_location) = error.source_span.map_or_else(
         // No span available - put at start of file and note in message
         || ((Position::new(0, 0), Position::new(0, 0)), false),
-        |span| (span_to_range(span, source, line_index), true),
+        |(a, b)| (span_to_range(Span::new(a, b), source, line_index), true),
     );
 
-    // Map severity to LSP severity
-    let severity = match error.code.severity() {
-        Severity::Error => DiagnosticSeverity::ERROR,
-        Severity::Warning => DiagnosticSeverity::WARNING,
-        Severity::Info => DiagnosticSeverity::INFORMATION,
-    };
-
-    // Build message with context if available
-    let mut message = if let Some(ctx) = &error.context {
-        format!("{} ({})\n  context: {}", error.message, error.date, ctx)
-    } else {
-        format!("{} ({})", error.message, error.date)
-    };
+    let severity = ledger_error_severity(error);
+    let mut message = error.message.clone();
+    if let Some((date, context)) = error.validation_details() {
+        use std::fmt::Write as _;
+        let _ = write!(message, " ({date})");
+        if let Some(context) = context {
+            let _ = write!(message, "\n  context: {context}");
+        }
+    }
 
     // A suggested fix (e.g. E8001's documents-folder hint, #2650).
     if let Some(hint) = &error.hint {
@@ -940,9 +675,7 @@ pub(crate) fn validation_error_to_diagnostic(
     Diagnostic {
         range: Range { start, end },
         severity: Some(severity),
-        code: Some(lsp_types::NumberOrString::String(
-            error.code.code().to_string(),
-        )),
+        code: Some(lsp_types::NumberOrString::String(error.code.clone())),
         source: Some("rustledger".to_string()),
         message,
         related_information: None,
@@ -950,42 +683,6 @@ pub(crate) fn validation_error_to_diagnostic(
         code_description: None,
         data: None,
     }
-}
-
-/// Maximum file size (in bytes) for which validation will be run.
-/// For larger files, only parse errors are reported to keep the LSP responsive.
-/// 500KB is a generous limit - most beancount files are much smaller.
-const MAX_VALIDATION_FILE_SIZE: usize = 500 * 1024;
-
-/// Returns true iff [`all_diagnostics`] will actually invoke the
-/// validator (rather than emit only parse-error diagnostics or nothing).
-///
-/// Called by [`all_diagnostics`] to gate the validator AND by
-/// [`super::code_lens::handle_code_lens`] to gate the verdict source
-/// fed into the balance lens. Both call sites are structurally
-/// locked-step: changes to the predicate flow into the validator
-/// pipeline AND the lens's "cache trustable?" check together, with no
-/// duplicated-condition drift.
-///
-/// `pub(crate)` because the two callers above are the only legitimate
-/// consumers. External callers (FFI, hypothetical future crates) that
-/// imported this predicate would tie themselves to an internal
-/// contract whose semantics may shift as the validator's skip
-/// conditions evolve.
-///
-/// The codeLens path needs this to distinguish "validator ran and
-/// found no errors at this line" (render `✓`) from "validator declined
-/// to run" (render neutrally, never `✓`). Without it a balance lens
-/// would silently mislabel an unvalidated assertion as passing — the
-/// inverse of the dead-link UX that #1264 closed.
-///
-/// Only the size cap stops it. A parse error does not: the entries that did
-/// parse are validated, as `rledger check` (the validating loader's
-/// `process`) and bean-check validate them (#2949). This used to decline on
-/// any parse error, so one syntax error hid every other finding.
-#[must_use]
-pub(crate) fn validation_would_run(source: &str) -> bool {
-    source.len() <= MAX_VALIDATION_FILE_SIZE
 }
 
 /// Build the effective directive list for validation by overlaying one or
@@ -1077,9 +774,6 @@ fn build_live_directive_overlay(
 
 /// Get all diagnostics (parse errors + validation errors) for a parse result.
 ///
-/// Validation is skipped for files larger than `MAX_VALIDATION_FILE_SIZE` to
-/// avoid blocking the LSP main loop on very large files.
-///
 /// # Arguments
 /// * `result` - Parse result for the current file
 /// * `source` - Source text of the current file
@@ -1127,16 +821,21 @@ pub fn all_diagnostics(
         (None, &[][..])
     };
     let mut diagnostics = parse_errors_to_diagnostics(result, source, encoding);
+    // Keep the option sites for blocking loader diagnostics as well as
+    // warnings. The multi-file path already has sites from the loader.
+    let mut local_options = std::cell::LazyCell::new(|| {
+        let line_index = LineIndex::new(source, encoding);
+        loader_options_from_buffer(&result.options, &result.plugins, |span| {
+            Some(rustledger_loader::OptionSite {
+                file: current_file_path
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                line: line_index.offset_to_position(span.start()).0 as usize + 1,
+            })
+        })
+    });
 
-    // [`validation_would_run`] is the single source of truth for whether
-    // the validator runs (under the size cap; a parse error does not stop it,
-    // #2949). It's
-    // re-used by `handle_code_lens` to render the balance lens neutrally
-    // when validation was skipped, instead of mistaking an empty
-    // diagnostic vec for "validator approved." Calling it here keeps
-    // the two sites structurally locked-step instead of relying on a
-    // humans-must-remember comment.
-    if validation_would_run(source) {
+    {
         // Get full directives from ledger state if available, then
         // apply a live overlay of every fresh in-memory parse we have.
         //
@@ -1252,7 +951,6 @@ pub fn all_diagnostics(
         // Single-file: build entirely from ParseResult's plugin declarations.
         //
         let merged_plugins: Vec<Plugin>;
-        let single_file_options: LoaderOptions;
         let single_file_source_map: SourceMap;
 
         let plugin_ctx = if let Some(ls) = ledger_state
@@ -1269,14 +967,7 @@ pub fn all_diagnostics(
                 .chain(parse_result_to_plugins(&result.plugins, current_fid))
                 .collect();
 
-            // Not only for `plugin` lines: `option "documents"` runs document
-            // discovery, an implicit synth plugin, as `check` runs it
-            // (`rustledger_loader::run_plugins`). Without a `plugin` line it
-            // was skipped, so a ledger's discovered documents and their
-            // warnings were missing.
-            if merged_plugins.is_empty() && ledger.options.documents.is_empty() {
-                None
-            } else {
+            {
                 Some(PluginContext {
                     plugins: &merged_plugins,
                     file_options: &ledger.options,
@@ -1286,12 +977,7 @@ pub fn all_diagnostics(
         } else {
             // Single-file mode: build plugin list from ParseResult
             merged_plugins = parse_result_to_plugins(&result.plugins, 0);
-            single_file_options = loader_options_from_buffer(&result.options, &result.plugins);
-            // As for a loaded ledger above: `option "documents"` alone runs
-            // document discovery too.
-            if merged_plugins.is_empty() && single_file_options.documents.is_empty() {
-                None
-            } else {
+            {
                 // Build a SourceMap with the current buffer so run_plugins()
                 // can attach filename/line info to wrappers and reconstruct
                 // spans when converting back. Its path is the buffer's own,
@@ -1313,7 +999,7 @@ pub fn all_diagnostics(
                 };
                 Some(PluginContext {
                     plugins: &merged_plugins,
-                    file_options: &single_file_options,
+                    file_options: &local_options,
                     source_map: &single_file_source_map,
                 })
             }
@@ -1328,15 +1014,6 @@ pub fn all_diagnostics(
             encoding,
         );
         diagnostics.extend(validation_diagnostics);
-    } else {
-        // The size cap is the only reason validation is skipped, and this
-        // log is the only signal a human gets when a giant file silently
-        // stops validating.
-        tracing::debug!(
-            "Skipping validation for large file ({} bytes > {} limit)",
-            source.len(),
-            MAX_VALIDATION_FILE_SIZE
-        );
     }
 
     // Emit option warnings (E7001–E7011), at the severity
@@ -1367,17 +1044,7 @@ pub fn all_diagnostics(
     } else {
         // Single-file fallback: validate parsed options to generate warnings,
         // each at its option's line in this buffer.
-        let line_index = LineIndex::new(source, encoding);
-        let mut opts = LoaderOptions::default();
-        for (key, value, span) in &result.options {
-            let site = rustledger_loader::OptionSite {
-                file: current_file_path
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                line: line_index.offset_to_position(span.start()).0 as usize + 1,
-            };
-            opts.set_scoped_at(key, value, true, Some(site));
-        }
+        let opts = std::cell::LazyCell::force_mut(&mut local_options);
         // `Options::set` no longer checks that `documents` roots exist:
         // it has no base dir, so it could only ask about the LSP process's
         // CWD, which is wherever the editor happened to launch us (#1999).
@@ -1504,6 +1171,9 @@ pub(crate) fn ledger_diagnostics_multi(
     targets: &[FileDiagTarget<'_>],
     encoding: PositionEncoding,
 ) -> Vec<Vec<Diagnostic>> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
     let Some(ledger) = ledger_state.ledger() else {
         return targets
             .iter()
@@ -1523,11 +1193,7 @@ pub(crate) fn ledger_diagnostics_multi(
         .iter()
         .map(|(fid, parsed)| (*fid, parsed.directives.as_slice()))
         .collect();
-    // `option "documents"` alone runs document discovery, as in
-    // `all_diagnostics`.
-    let plugin_ctx = if merged_plugins.is_empty() && ledger.options.documents.is_empty() {
-        None
-    } else {
+    let plugin_ctx = {
         Some(PluginContext {
             plugins: &merged_plugins,
             file_options: &ledger.options,
@@ -1535,14 +1201,8 @@ pub(crate) fn ledger_diagnostics_multi(
         })
     };
 
-    // ---- ONE whole-ledger book + validate, but ONLY if some target will use
-    // it. When every target fails `validation_would_run` (all exceed the
-    // size cap), the whole-ledger book + plugin +
-    // validate would be thrown away, so skip it entirely rather than block the
-    // main loop on discarded work (Copilot review). The expensive directive
-    // overlay is built inside this branch too. ----
-    let any_target_validates = targets.iter().any(|t| validation_would_run(t.source));
-    let validation = if any_target_validates {
+    // Validate the shared overlay once for all targets, regardless of size.
+    let validation = {
         // Raw, not processed, as in `all_diagnostics` (#2654).
         let full_directives_raw = ledger_state.raw_directives();
         let booked_directives: Vec<Spanned<Directive>> =
@@ -1562,12 +1222,6 @@ pub(crate) fn ledger_diagnostics_multi(
         let validation_options =
             build_validation_options_from_loader(&ledger.options, &ledger.source_map, buffers);
         run_ledger_validation(booked_directives, validation_options, plugin_ctx.as_ref())
-    } else {
-        LedgerValidation {
-            errors: Vec::new(),
-            booking_errors: Vec::new(),
-            plugin_errors: Vec::new(),
-        }
     };
 
     // The option diagnostics, mapped once for every target.
@@ -1578,23 +1232,13 @@ pub(crate) fn ledger_diagnostics_multi(
         .iter()
         .map(|t| {
             let mut diags = parse_errors_to_diagnostics(t.parse, t.source, encoding);
-            if validation_would_run(t.source) {
-                diags.extend(map_validation_to_diagnostics(
-                    &validation,
-                    t.source,
-                    Some(t.file_id),
-                    plugin_ctx.as_ref(),
-                    encoding,
-                ));
-            } else {
-                // Parity with `all_diagnostics`: the only human signal that a
-                // too-large file silently skipped validation.
-                tracing::debug!(
-                    "Skipping validation for large file ({} bytes > {} limit)",
-                    t.source.len(),
-                    MAX_VALIDATION_FILE_SIZE
-                );
-            }
+            diags.extend(map_validation_to_diagnostics(
+                &validation,
+                t.source,
+                Some(t.file_id),
+                plugin_ctx.as_ref(),
+                encoding,
+            ));
             // Option warnings (E7001–E7011), each in the file its option is
             // in and on its line (#2925), and load errors, each include
             // failure on its `include` line (#2959); one with no location
@@ -1780,7 +1424,8 @@ mod tests {
             .find(|e| e.code.code() == "E8001")
             .expect("stmt.pdf is not next to the buffer");
         let line_index = LineIndex::new(source, PositionEncoding::Utf8);
-        let diagnostic = validation_error_to_diagnostic(error, source, &line_index);
+        let error = rustledger_loader::validation_error_to_ledger_error(error, &SourceMap::new());
+        let diagnostic = validation_error_to_diagnostic(&error, source, &line_index);
         assert!(
             diagnostic
                 .message
@@ -2913,7 +2558,7 @@ include "credit_card.beancount"
         assert!(result.errors.is_empty(), "Should have no parse errors");
 
         // all_diagnostics() now runs plugins in single-file mode, so
-        // auto_accounts should auto-generate the missing opens.
+        // Attempts to generate missing opens must be diagnosed.
         let diags = all_diagnostics(
             &result,
             source,
@@ -2925,16 +2570,14 @@ include "credit_card.beancount"
         );
         let codes: Vec<_> = diags.iter().map(get_code).collect();
 
-        assert!(
-            !codes.iter().any(|c| c == "E1001"),
-            "With auto_accounts plugin running, should NOT have E1001. Got: {codes:?}"
-        );
+        assert!(codes.iter().any(|c| c == "PLUGIN_WRITE"), "{codes:?}");
+        assert!(codes.iter().any(|c| c == "E1001"), "{codes:?}");
     }
 
     /// Test that validation_errors_to_diagnostics with PluginContext
     /// actually transforms directives via native plugins.
     #[test]
-    fn test_plugin_context_transforms_directives() {
+    fn test_plugin_context_cannot_transform_directives() {
         let source = r#"plugin "auto_accounts"
 
 2024-01-15 * "Paycheck"
@@ -2959,7 +2602,7 @@ include "credit_card.beancount"
             "Without plugins, should have E1001 for unopened accounts. Got: {without_codes:?}"
         );
 
-        // Now: validate WITH plugin context — auto_accounts should fix E1001
+        // An attempted automatic open cannot suppress E1001.
         let plugins = vec![Plugin {
             name: "auto_accounts".to_string(),
             config: None,
@@ -2985,9 +2628,10 @@ include "credit_card.beancount"
         );
         let with_codes: Vec<_> = with_plugins.iter().map(get_code).collect();
         assert!(
-            !with_codes.iter().any(|c| c == "E1001"),
-            "With auto_accounts plugin, should NOT have E1001. Got: {with_codes:?}"
+            with_codes.iter().any(|c| c == "PLUGIN_WRITE"),
+            "{with_codes:?}"
         );
+        assert!(with_codes.iter().any(|c| c == "E1001"), "{with_codes:?}");
     }
 
     /// Regression test for issue #793: effective_date plugin must prevent
@@ -2999,7 +2643,7 @@ include "credit_card.beancount"
     /// With the plugin, the posting is split into a holding pattern and
     /// the balance assertion passes.
     #[test]
-    fn test_effective_date_plugin_prevents_false_balance_error_issue_793() {
+    fn test_effective_date_cannot_change_written_balances() {
         // This is the exact reproduction case from issue #793.
         // The effective_date plugin config maps Assets postings through
         // Equity:Transfer as a holding account.
@@ -3054,12 +2698,8 @@ include "credit_card.beancount"
             .iter()
             .filter(|d| get_code(d) == "E2001")
             .collect();
-        assert!(
-            balance_errors.is_empty(),
-            "Issue #793 regression: effective_date plugin should prevent false \
-             balance errors. Got E2001 diagnostics: {balance_errors:?}\n\
-             All codes: {codes:?}"
-        );
+        assert!(!balance_errors.is_empty(), "{codes:?}");
+        assert!(codes.iter().any(|code| code == "PLUGIN_WRITE"), "{codes:?}");
     }
 
     /// Test that non-native plugins emit an info diagnostic in the LSP.
@@ -3209,15 +2849,15 @@ include "credit_card.beancount"
             .filter(|d| get_code(d) != "E8006")
             .map(|d| (get_code(d), d.message.clone()))
             .collect();
-        assert_eq!(
-            others,
-            [(
-                "E8001".to_string(),
-                "Plugin not found: \"autoaccounts\"".to_string()
-            )],
-            "only the typo is an error; nothing skipped was resolved or run, \
-             and auto_accounts ran (no E1001)"
-        );
+        assert_eq!(others.iter().filter(|(code, _)| code == "E1001").count(), 2);
+        let mut plugins: Vec<_> = others
+            .into_iter()
+            .filter(|(code, _)| code != "E1001")
+            .collect();
+        plugins.sort();
+        assert_eq!(plugins.len(), 2);
+        assert!(plugins[0].0 == "E8001" && plugins[0].1.contains("autoaccounts"));
+        assert_eq!(plugins[1].0, "PLUGIN_WRITE");
 
         // The journal load (`LedgerState::load`) uses the same options.
         let path = dir.path().join("main.beancount");
@@ -3232,14 +2872,9 @@ include "credit_card.beancount"
             .filter(|e| e.phase == "plugin")
             .map(|e| (e.code.clone(), e.message.clone()))
             .collect();
-        assert_eq!(
-            plugin_errors,
-            [(
-                "E8001".to_string(),
-                "Plugin not found: \"autoaccounts\"".to_string()
-            )],
-            "the journal load must skip them too"
-        );
+        let mut plugin_errors = plugin_errors;
+        plugin_errors.sort();
+        assert_eq!(plugin_errors, plugins);
     }
 
     /// Test that plugin errors are converted to LSP diagnostics.
@@ -3269,12 +2904,10 @@ plugin "auto_accounts"
             PositionEncoding::Utf16,
         );
 
-        // auto_accounts should still work — no E1001
+        // Keep the refusal and the underlying account errors.
         let codes: Vec<_> = diagnostics.iter().map(get_code).collect();
-        assert!(
-            !codes.iter().any(|c| c == "E1001"),
-            "auto_accounts should still auto-generate opens. Got: {codes:?}"
-        );
+        assert!(codes.iter().any(|c| c == "PLUGIN_WRITE"), "{codes:?}");
+        assert!(codes.iter().any(|c| c == "E1001"), "{codes:?}");
     }
 
     /// `option "documents"` runs document discovery, as `rledger check` runs
@@ -3329,6 +2962,25 @@ plugin "auto_accounts"
                 "with {plugin:?}"
             );
         }
+    }
+
+    #[test]
+    fn blocking_currency_error_is_located_at_the_option() {
+        let src =
+            "; header\noption \"conversion_currency\" \"bad X\"\n2025-01-01 open Assets:Cash\n";
+        let diagnostics = all_diagnostics(
+            &parse(src),
+            src,
+            None,
+            None,
+            None,
+            &[],
+            PositionEncoding::Utf16,
+        );
+        let invalid = diagnostics.iter().find(|d| matches!(&d.code,Some(lsp_types::NumberOrString::String(code)) if code=="E7002")).unwrap();
+        assert_eq!(invalid.range.start.line, 1);
+        assert!(invalid.range.end.character > 0);
+        assert!(!invalid.message.contains("unknown"));
     }
 
     /// Companion to the multi-file case: the SINGLE-FILE site, reached when
@@ -3515,33 +3167,40 @@ plugin "auto_accounts"
             after - before
         );
 
-        // ...and ZERO validations when every target fails `validation_would_run`
-        // (here: all targets exceed the size cap; a parse error no longer stops
-        // validation, #2949), since the result would be discarded anyway
-        // (Copilot review).
-        let bad_source: SourceText = "; padding\n"
-            .repeat(MAX_VALIDATION_FILE_SIZE / 10 + 1)
-            .into();
-        assert!(
-            bad_source.len() > MAX_VALIDATION_FILE_SIZE,
-            "fixture must be too large"
-        );
-        let bad_parse = parse(&bad_source);
-        let bad_targets: Vec<FileDiagTarget<'_>> = files
+        // A whole set of large, edited buffers still needs a single pass.
+        let sources: Vec<_> = files.iter().map(|(fid, _)| format!(
+            ";{}\n2024-01-01 open Assets:Bank{fid} USD\n2024-01-02 balance Assets:Bank{fid} 1 USD\n",
+            "x".repeat(512 * 1024)
+        )).collect();
+        let parses: Vec<_> = sources.iter().map(|s| parse(s)).collect();
+        let view: Vec<_> = files
             .iter()
-            .map(|(fid, _)| FileDiagTarget {
-                file_id: *fid,
-                source: &bad_source,
-                parse: &bad_parse,
+            .zip(&parses)
+            .map(|((fid, _), p)| (*fid, p))
+            .collect();
+        let large: Vec<_> = view
+            .iter()
+            .zip(&sources)
+            .map(|(&(file_id, parse), source)| FileDiagTarget {
+                file_id,
+                source,
+                parse,
             })
             .collect();
         let before = LEDGER_VALIDATION_RUNS.with(std::cell::Cell::get);
-        let _ = ledger_diagnostics_multi(&ls, &[], &bad_targets, PositionEncoding::Utf16);
-        let after = LEDGER_VALIDATION_RUNS.with(std::cell::Cell::get);
+        let results = ledger_diagnostics_multi(&ls, &view, &large, PositionEncoding::Utf16);
+        assert_eq!(results.len(), large.len());
+        for diags in results {
+            assert!(
+                diags.iter().any(|d| d.range.start.line == 2
+                    && d.code == Some(lsp_types::NumberOrString::String("E2001".into()))),
+                "{diags:?}"
+            );
+        }
+        assert!(ledger_diagnostics_multi(&ls, &view, &[], PositionEncoding::Utf16).is_empty());
         assert_eq!(
-            after - before,
-            0,
-            "no target can use validation (all are too large), so it must not run"
+            LEDGER_VALIDATION_RUNS.with(std::cell::Cell::get) - before,
+            1
         );
     }
 
@@ -3598,9 +3257,10 @@ plugin "auto_accounts"
             "the unbalanced transaction after it is validated: {main_codes:?}"
         );
         assert!(
-            !main_codes.iter().any(|c| c == "E1001"),
-            "auto_accounts, declared in the buffer, opens its accounts: {main_codes:?}"
+            main_codes.iter().any(|c| c == "PLUGIN_WRITE"),
+            "{main_codes:?}"
         );
+        assert!(main_codes.iter().any(|c| c == "E1001"), "{main_codes:?}");
     }
 
     /// A booking failure must reach the editor as the SAME diagnostic
@@ -3999,6 +3659,115 @@ plugin "auto_accounts"
         let lsp: Vec<String> = diags.iter().map(get_code).collect();
         assert_eq!(lsp, ["E1001"], "{diags:?}");
         assert!(diags[0].message.contains("Expenses:Unopened"), "{diags:?}");
+    }
+
+    #[test]
+    fn editor_keeps_balance_context_outside_the_wire_message() {
+        let src = "2024-01-01 open Assets:A\n2024-01-03 balance Assets:A 2 USD\n";
+        let findings = all_diagnostics(
+            &parse(src),
+            src,
+            None,
+            None,
+            None,
+            &[],
+            PositionEncoding::Utf16,
+        );
+        let balance = findings.iter().find(|d| get_code(d) == "E2001").unwrap();
+        assert!(balance.message.contains("2024-01-03"), "{balance:?}");
+        assert!(balance.message.contains("context:"), "{balance:?}");
+    }
+
+    #[test]
+    fn editor_books_transfers_and_normalizes_execution_metadata() {
+        let diagnostics = |src: &str| {
+            all_diagnostics(
+                &parse(src),
+                src,
+                None,
+                None,
+                None,
+                &[],
+                PositionEncoding::Utf16,
+            )
+        };
+        let head = r#"2025-01-01 open Assets:A BTC "FIFO"
+2025-01-01 open Assets:B BTC "FIFO"
+2025-01-01 open Assets:Cash EUR
+2025-01-01 open Income:Gain EUR
+"#;
+        let buy = "2025-01-01T10:00:00Z * \"buy\"\n  Assets:A 1 BTC {10 EUR}\n  Assets:Cash\n";
+        let movement = "2025-01-02T10:00:00Z * \"move\"\n  transfer_id: \"m\"\n  received: \"2025-01-03T10:00:00Z\"\n  Assets:A -1 BTC\n  Assets:B 1 BTC\n";
+        let sale = "2025-01-04T10:00:00Z * \"sale\"\n  Assets:B -1 BTC {} @ 100 EUR\n  Assets:Cash 100 EUR\n  Income:Gain\n";
+        let valid = diagnostics(&format!("{head}{buy}{movement}{sale}"));
+        assert!(valid.is_empty(), "{valid:?}");
+        for (src, line) in [
+            (format!("{head}{movement}"), 4),
+            (format!("{head}{buy}{buy}"), 7),
+        ] {
+            let findings = diagnostics(&src);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(get_code(&findings[0]), "BOOK");
+            assert_eq!(findings[0].range.start.line, line);
+        }
+        let sale_before = sale
+            .replace("2025-01-04T10", "2025-01-01T11")
+            .replace("Assets:B -1 BTC {}", "Assets:A -1 BTC {70 EUR}");
+        let unfunded = movement.replace("1 BTC", "2 BTC");
+        let findings = diagnostics(&format!("{head}{buy}{sale_before}{unfunded}"));
+        assert!(
+            findings
+                .iter()
+                .any(|d| get_code(d) == "E4001" && d.range.start.line == 8),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|d| get_code(d) == "BOOK" && d.range.start.line == 11),
+            "{findings:?}"
+        );
+        let shifted = buy.replace(
+            "2025-01-01T10:00:00Z * \"buy\"",
+            "2025-01-01 * \"buy\"\n  executed_at: \"2025-01-01T00:01:00+02:00\"",
+        );
+        let findings = diagnostics(&format!("{head}{shifted}"));
+        assert!(
+            findings.iter().any(|d| get_code(d) == "E1001"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn failed_initial_transfer_keeps_include_graph_for_unsaved_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.bean");
+        let text = "2025-01-01 open Assets:A\n2025-01-01 open Assets:B\ninclude \"move.bean\"\n";
+        let entry =
+            "2025-01-02 * \"move\"\n  transfer_id: \"m\"\n  Assets:A -1 BTC\n  Assets:B 1 BTC\n";
+        std::fs::write(&main, text).unwrap();
+        std::fs::write(dir.path().join("move.bean"), entry).unwrap();
+        let mut state = LedgerState::new();
+        state.load(&main).unwrap();
+        assert!(state.ledger().unwrap().blocks_queries());
+        let check = |src: &str| {
+            all_diagnostics(
+                &parse(src),
+                src,
+                Some(&state),
+                Some(1),
+                None,
+                &[],
+                PositionEncoding::Utf16,
+            )
+        };
+        let errors = check(entry);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(get_code(&errors[0]), "BOOK");
+        let fixed = check(&format!(
+            "2025-01-01 open Equity:Start\n2025-01-01 * \"Fund\"\n  Assets:A 1 BTC\n  Equity:Start\n{entry}"
+        ));
+        assert!(fixed.is_empty(), "{fixed:?}");
     }
 
     /// A diagnostic's `(code, file, line)`.
@@ -4427,19 +4196,10 @@ plugin "auto_accounts"
             ledger
                 .directives
                 .iter()
-                // At its `<auto_accounts>` placeholder location (#2713).
-                .any(|d| !rustledger_parser::is_source_file_id(d.file_id)),
-            "auto_accounts must synthesize an entry: {:?}",
-            ledger.directives
+                .all(|d| rustledger_parser::is_source_file_id(d.file_id))
         );
-        assert!(
-            ledger
-                .errors
-                .iter()
-                .any(|e| e.message.contains("(2024-01-05, \"")),
-            "booking must refuse a transaction: {:?}",
-            ledger.errors
-        );
+        assert!(ledger.errors.iter().any(|e| e.code == "PLUGIN_WRITE"));
+        assert!(ledger.errors.iter().any(|e| e.is_booking_failure()));
         let identity = |d: &Spanned<Directive>| {
             (
                 d.file_id,
@@ -4485,7 +4245,17 @@ plugin "auto_accounts"
                 .filter(|d| matches!(d.value, Directive::Price(_)))
                 .count()
         };
-        assert_eq!(count_prices(&ledger.directives), 1, "{:?}", ledger.errors);
+        assert_eq!(count_prices(&ledger.directives), 0);
+        assert_eq!(
+            ledger
+                .errors
+                .iter()
+                .filter(|e| e.code == "PLUGIN_WRITE")
+                .count(),
+            1,
+            "{:?}",
+            ledger.errors
+        );
 
         let mut state = LedgerState::new();
         state.load(&main).expect("load");
@@ -4505,7 +4275,7 @@ plugin "auto_accounts"
             &[],
             PositionEncoding::Utf16,
         );
-        assert_eq!(late_prices(), 1, "all_diagnostics");
+        assert_eq!(late_prices(), 0, "all_diagnostics");
 
         // The multi-file path, the main file open.
         let targets = [FileDiagTarget {
@@ -4519,7 +4289,7 @@ plugin "auto_accounts"
             &targets,
             PositionEncoding::Utf16,
         );
-        assert_eq!(late_prices(), 1, "ledger_diagnostics_multi");
+        assert_eq!(late_prices(), 0, "ledger_diagnostics_multi");
     }
 
     /// Drift guard: a plugin declared in more than one file runs once, as
@@ -4559,7 +4329,17 @@ plugin "auto_accounts"
                 .count()
         };
         let ledger = rustledger_loader::load(&main, &lsp_load_options()).expect("load");
-        assert_eq!(count_prices(&ledger.directives), 2, "{:?}", ledger.errors);
+        assert_eq!(count_prices(&ledger.directives), 0);
+        assert_eq!(
+            ledger
+                .errors
+                .iter()
+                .filter(|e| e.code == "PLUGIN_WRITE")
+                .count(),
+            2,
+            "{:?}",
+            ledger.errors
+        );
 
         let mut state = LedgerState::new();
         state.load(&main).expect("load");
@@ -4584,7 +4364,7 @@ plugin "auto_accounts"
                 &[],
                 PositionEncoding::Utf16,
             );
-            assert_eq!(late_prices(), 2, "all_diagnostics, file {fid} open");
+            assert_eq!(late_prices(), 0, "all_diagnostics, file {fid} open");
         }
 
         // The multi-file path, every file open.
@@ -4599,7 +4379,7 @@ plugin "auto_accounts"
             parse: &parses[0],
         }];
         let _ = ledger_diagnostics_multi(&state, &view, &targets, PositionEncoding::Utf16);
-        assert_eq!(late_prices(), 2, "ledger_diagnostics_multi");
+        assert_eq!(late_prices(), 0, "ledger_diagnostics_multi");
     }
 
     /// A BOM-led invalid token where a directive's argument belongs is one

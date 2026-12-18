@@ -4,7 +4,9 @@ use std::path::Path;
 use wasm_bindgen::prelude::*;
 
 use rustledger_core::Directive;
-use rustledger_loader::{LoadError, LoadOptions, Loader, VirtualFileSystem, process};
+use rustledger_loader::{
+    LoadError, LoadOptions, Loader, VirtualFileSystem, process_for_diagnostics,
+};
 use rustledger_parser::{ParseResult as ParserResult, parse as parse_beancount};
 
 use crate::types::{Error, LedgerOptions, Severity};
@@ -221,7 +223,7 @@ pub struct ProcessedLedger {
     /// transaction failed to book
     /// ([`rustledger_loader::LedgerError::blocks_queries`], the rule the
     /// file-based query surfaces share, #2861, #2882), or it did not load at
-    /// all. Every other load error, a plugin's or an unresolved include's, is
+    /// all. Unresolved includes block figures. Nonblocking findings are
     /// reported beside the rows. This is the query rule, not the soundness
     /// gate [`has_fatal`] reads, which also stops on a plugin's error.
     pub query_blocked: bool,
@@ -424,7 +426,7 @@ pub fn load_and_book(source: &str) -> ProcessedLedger {
         ..Default::default()
     };
 
-    match process(raw, &load_options) {
+    match process_for_diagnostics(raw, &load_options) {
         Ok(ledger) => {
             // The whole query rule (`Ledger::blocks_queries`), read before the
             // fields move out: a blocking error, or a rejected
@@ -622,6 +624,13 @@ pub fn run_validation(load: &ProcessedLedger) -> Vec<Error> {
         .collect()
 }
 
+pub(crate) fn blocks_financial_output(error: &Error) -> bool {
+    error
+        .code
+        .as_deref()
+        .is_some_and(rustledger_loader::LedgerError::validation_blocks_queries)
+}
+
 /// Serialize a value to `JsValue` using JSON-compatible settings.
 ///
 /// This ensures:
@@ -791,9 +800,12 @@ pub fn extract_options(options: &[(String, String, rustledger_parser::Span)]) ->
 /// Extract [`LedgerOptions`] from loader's [`rustledger_loader::Options`] struct.
 pub(crate) fn extract_loader_options(options: &rustledger_loader::Options) -> LedgerOptions {
     LedgerOptions {
+        use_total_cost_lot_matching: options.use_total_cost_lot_matching,
         title: options.title.clone(),
         render_commas: options.render_commas,
         raw_plugins: options.raw_plugins(),
+        settings: options.journal_settings(),
+        checks: options.declared_checks.clone(),
         display_precision: options.display_precision.clone().into_iter().collect(),
         operating_currencies: options.operating_currency.clone(),
     }
@@ -802,10 +814,13 @@ pub(crate) fn extract_loader_options(options: &rustledger_loader::Options) -> Le
 impl LedgerOptions {
     pub(crate) fn journal(&self) -> rustledger_query::executor::JournalOptions {
         rustledger_query::executor::JournalOptions {
+            use_total_cost_lot_matching: self.use_total_cost_lot_matching,
             display_precision: self.display_precision.iter().cloned().collect(),
             operating_currency: self.operating_currencies.clone(),
             render_commas: self.render_commas,
             raw_plugins: self.raw_plugins.clone(),
+            settings: self.settings.clone(),
+            checks: self.checks.clone(),
         }
     }
 }
@@ -1082,27 +1097,19 @@ mod warning_severity_tests {
     /// `test_a_plugin_directives_finding_maps_to_no_source_line`
     /// (`rustledger-ffi-component/src/convert.rs`) pins the same rule there.
     #[test]
-    fn test_a_plugin_directives_finding_maps_to_no_source_line() {
+    fn test_refused_balance_points_to_plugin_line() {
         const SOURCE: &str = "plugin \"beancount.plugins.check_closing\"\n\
              2024-01-01 open Assets:A\n\
              2024-01-01 open Income:X\n\
              2024-01-02 * \"x\"\n  Assets:A  10 USD\n    closing: TRUE\n  Income:X\n";
         let load = load_and_book(SOURCE);
-        let errors = run_validation(&load);
-        let balance = errors
+        let errors = load.reported_errors();
+        let error = errors
             .iter()
-            .find(|e| e.message.starts_with("Balance failed for Assets:A"))
-            .unwrap_or_else(|| panic!("check_closing's balance fails: {errors:?}"));
-        assert_eq!(
-            (
-                balance.line,
-                balance.column,
-                balance.end_line,
-                balance.file.as_deref()
-            ),
-            (None, None, None, None),
-            "{balance:?}"
-        );
+            .find(|e| e.message.contains("read-only"))
+            .unwrap();
+        assert_eq!(error.line, Some(1));
+        assert!(run_validation(&load).is_empty());
     }
 }
 

@@ -89,6 +89,8 @@ pub struct LedgerOptions {
     pub declared_precision: HashMap<String, u32>,
     /// Built-in plugin names for raw processing, absent for standard processing.
     pub raw_plugins: Option<Vec<String>>,
+    /// Ordered checks and their configuration for journal replay.
+    pub checks: Vec<(String, Option<String>)>,
     /// Whether to render commas in numbers.
     pub render_commas: bool,
     /// Account for rounding errors.
@@ -137,6 +139,7 @@ impl Default for LedgerOptions {
             display_precision: HashMap::new(),
             declared_precision: HashMap::new(),
             raw_plugins: None,
+            checks: Vec::new(),
             render_commas: false,
             account_rounding: None,
             // beancount's defaults: leaves under `name_equity` (#2408).

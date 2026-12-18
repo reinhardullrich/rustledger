@@ -83,6 +83,10 @@ posting and the exact cost per share.
 
 ## What else changed?
 
+- **[Timed trades and transfers](docs/guides/timed-transfers.md).** Order
+  executions in UTC down to a nanosecond. Record a departure and one receipt
+  in a single transaction. A daily report can show assets still in transit
+  at year-end in one timezone and already received in another.
 - **Holdings and gains.** Lot merges and average costs are calculated separately
   for each broker account. Position sums replay trades in booking order even
   when a subquery sorts them differently. Holdings show open long and short
@@ -108,6 +112,10 @@ posting and the exact cost per share.
   exact numeric cells as strings. Spreadsheet CSV rounds currency amounts to
   their display precision, so tiny amounts may appear as zero. Annualized
   returns and XIRR are numerical estimates for reports.
+- **Read-only plugins.** Only the Rust engine books transactions. Native,
+  Python and WebAssembly checks can return diagnostics. If a journal plugin
+  proposes any change, `PLUGIN_WRITE` blocks reports and queries. Write opens,
+  prices and account names explicitly. See [the plugin policy](docs/reference/plugins.md).
 - **Integrations.** The Rust API replaces `Decimal` with `Number`. Python
   plugins receive `fractions.Fraction` for ledger amounts. Plugin interfaces
   and WebAssembly bindings have changed. See the [migration notes](changelog.d/breaking/exact-numbers.md)

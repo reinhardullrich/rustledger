@@ -12,6 +12,21 @@ retired when phase 4.1 landed the opinionated CST-backed formatter
 the canonical form is a closed property over each AST shape rather
 than a byte-fingerprint of arbitrary input files.
 
+## Fork and upstream reference
+
+The active [parser baseline](parser-corpus.manifest) records this fork’s
+exact numbers. Its first refresh changed 41 output hashes on the same
+751 inputs. In 34 journals whole values now use `Number`. Six journals
+preserve recurring fractions, and one keeps all digits of nine prices.
+The syntax tree baseline is unchanged.
+
+The [original parser baseline](upstream/parser-corpus.manifest) is a frozen
+copy from upstream commit `8c06823b06b73eedb7115ba9382954692e27fa5b`.
+Its SHA-256 is `f2a792a9d83ac123a054d56f44a8e2dbed90cc4af5bd09b4e9cb04df30a6ec88`.
+Keep it separate from baseline regeneration. To compare the implementations,
+run each revision with its own baseline against the same input files.
+Check for missing files and changed source hashes in both logs.
+
 ## Contract
 
 One file, rebuilt from the corpus on every CI run. Each line is:

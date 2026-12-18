@@ -18,6 +18,7 @@ fn date(day: u32) -> rustledger_core::NaiveDate {
 
 fn spec(number: Option<CostNumber>) -> CostSpec {
     CostSpec {
+        origin: None,
         number,
         currency: Some("USD".into()),
         date: None,

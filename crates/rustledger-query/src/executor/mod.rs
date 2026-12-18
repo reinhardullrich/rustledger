@@ -136,6 +136,8 @@ impl<'a> BalanceDiscrepancies<'a> {
 /// never become permanent options when exporting a ledger.
 #[derive(Clone, Debug, Default)]
 pub struct JournalOptions {
+    /// Preserve the source's matching rule for stated total costs.
+    pub use_total_cost_lot_matching: bool,
     /// Currency scales specified by the author.
     pub display_precision: std::collections::BTreeMap<String, u32>,
     /// The first currency is the default for returns.
@@ -144,15 +146,22 @@ pub struct JournalOptions {
     pub render_commas: bool,
     /// None selects standard processing. Some lists the built-ins enabled in raw mode.
     pub raw_plugins: Option<Vec<String>>,
+    /// Additional journal options for summary accounts and evidence.
+    pub settings: Vec<(String, String)>,
+    /// Ordered checks and their configuration for journal replay.
+    pub checks: Vec<(String, Option<String>)>,
 }
 
 impl From<&rustledger_loader::Options> for JournalOptions {
     fn from(options: &rustledger_loader::Options) -> Self {
         Self {
+            use_total_cost_lot_matching: options.use_total_cost_lot_matching,
             display_precision: options.display_precision.clone().into_iter().collect(),
             operating_currency: options.operating_currency.clone(),
             render_commas: options.render_commas,
             raw_plugins: options.raw_plugins(),
+            settings: options.journal_settings(),
+            checks: options.declared_checks.clone(),
         }
     }
 }

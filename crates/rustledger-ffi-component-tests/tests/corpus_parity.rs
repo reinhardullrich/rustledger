@@ -278,6 +278,18 @@ fn corpus_loads_identically_via_native_and_component() -> Result<()> {
             continue;
         }
 
+        // The native diagnostic loader retains partial directives internally.
+        // Only a successful financial load may expose them to the host.
+        if native.blocks_queries()
+            || rustledger_ffi_wasi::helpers::load_query_source(&src).blocks_queries()
+        {
+            if !loaded.entries.is_empty() || loaded.errors.is_empty() {
+                mismatches.push(format!(
+                    "{rel}: blocked ledger must return diagnostics without entries"
+                ));
+            }
+            continue;
+        }
         if loaded.entries.len() != native.directives.len() {
             mismatches.push(format!(
                 "{rel}: entry count native={} component={}",

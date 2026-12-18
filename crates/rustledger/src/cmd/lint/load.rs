@@ -298,6 +298,14 @@ impl ErrorIndex {
     }
 }
 
+/// A validated transfer receipt shares its departure's source span.
+/// Keep error attribution on that span, but count each leg independently.
+pub type TransactionKey = (PathBuf, usize, bool);
+
+fn is_receipt(d: &Spanned<Directive>) -> bool {
+    d.value.meta().contains_key("transfer_receipt")
+}
+
 /// Where a transaction of the booked ledger is, and whether that tells it
 /// apart from every other.
 pub struct TransactionSite {
@@ -305,7 +313,7 @@ pub struct TransactionSite {
     /// every include of it) and span start. A transaction read twice (an
     /// included file also given as an input) has one key; a plugin-inserted
     /// one with no source location has a key of its own.
-    pub key: (PathBuf, usize),
+    pub key: TransactionKey,
     /// The file to print, as the lints print paths.
     pub file: String,
     /// The 1-based line to print (0 when a plugin gave none).
@@ -335,11 +343,15 @@ pub struct TransactionSites {
 impl TransactionSites {
     /// The sites of `ledger`'s transactions.
     pub fn for_ledger<'a>(&'a mut self, ledger: &'a Ledger) -> LedgerSites<'a> {
-        let mut per_location: HashMap<(u16, usize), usize> = HashMap::new();
+        let mut per_location: HashMap<(u16, usize, bool), usize> = HashMap::new();
         for directive in &ledger.directives {
             if matches!(directive.value, Directive::Transaction(_)) {
                 *per_location
-                    .entry((directive.file_id, directive.span.start()))
+                    .entry((
+                        directive.file_id,
+                        directive.span.start(),
+                        is_receipt(directive),
+                    ))
                     .or_default() += 1;
             }
         }
@@ -357,7 +369,7 @@ pub struct LedgerSites<'a> {
     /// How many transactions each source location of the ledger holds:
     /// more than one means a plugin inserted a transaction at its parent's
     /// location.
-    per_location: HashMap<(u16, usize), usize>,
+    per_location: HashMap<(u16, usize, bool), usize>,
     /// The run's count of transactions with no source location.
     unlocated: &'a mut usize,
 }
@@ -371,10 +383,18 @@ impl LedgerSites<'_> {
             let (_, last) = span_lines(source, directive.span);
             let shared = self
                 .per_location
-                .get(&(directive.file_id, directive.span.start()))
+                .get(&(
+                    directive.file_id,
+                    directive.span.start(),
+                    is_receipt(directive),
+                ))
                 .is_some_and(|&count| count > 1);
             TransactionSite {
-                key: (source.path.clone(), directive.span.start()),
+                key: (
+                    source.path.clone(),
+                    directive.span.start(),
+                    is_receipt(directive),
+                ),
                 file: source.path.display().to_string(),
                 line,
                 lines: Some((source.path.clone(), line, last)),
@@ -393,7 +413,11 @@ impl LedgerSites<'_> {
                     |(name, line)| (name.display().to_string(), line as usize),
                 );
             TransactionSite {
-                key: (PathBuf::from(format!("<unlocated {}>", *self.unlocated)), 0),
+                key: (
+                    PathBuf::from(format!("<unlocated {}>", *self.unlocated)),
+                    0,
+                    false,
+                ),
                 file,
                 line,
                 lines: None,
@@ -484,7 +508,7 @@ mod tests {
         let err = load_booked(&path).unwrap_err().to_string();
         assert!(
             err.starts_with(&format!(
-                "{}: cannot inspect a ledger whose processing failed: E800",
+                "{0}: cannot inspect a ledger whose processing failed: {0}:1: E800",
                 path.display()
             )),
             "{err}"

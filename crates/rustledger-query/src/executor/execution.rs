@@ -49,6 +49,85 @@ const JOURNAL_PAYEE_MAXWIDTH: i64 = 48;
 /// See [`JOURNAL_PAYEE_MAXWIDTH`].
 const JOURNAL_NARRATION_MAXWIDTH: i64 = 80;
 
+impl super::JournalOptions {
+    /// Append the options needed to rebook a journal in another session.
+    ///
+    /// # Errors
+    /// Invalid precision or an unknown raw plugin cannot be exported.
+    pub fn write_header(
+        &self,
+        text: &mut String,
+        roots: &rustledger_core::AccountTypes,
+        booking_method: rustledger_core::BookingMethod,
+    ) -> Result<(), QueryError> {
+        use rustledger_core::format::escape_string;
+        let mut option = |name: &str, value: &str| {
+            text.push_str(&format!("option \"{name}\" \"{}\"\n", escape_string(value)));
+        };
+        let defaults = rustledger_core::AccountTypes::default();
+        for (name, value, default) in [
+            ("name_assets", &roots.assets, defaults.assets),
+            ("name_liabilities", &roots.liabilities, defaults.liabilities),
+            ("name_equity", &roots.equity, defaults.equity),
+            ("name_income", &roots.income, defaults.income),
+            ("name_expenses", &roots.expenses, defaults.expenses),
+        ] {
+            if *value != default {
+                option(name, value);
+            }
+        }
+        if booking_method != rustledger_core::BookingMethod::Strict {
+            option("booking_method", &booking_method.to_string());
+        }
+        if self.use_total_cost_lot_matching {
+            option("use_total_cost_lot_matching", "TRUE");
+        }
+        for currency in &self.operating_currency {
+            option("operating_currency", currency);
+        }
+        if self.render_commas {
+            option("render_commas", "TRUE");
+        }
+        for (name, value) in &self.settings {
+            option(name, value);
+        }
+        if self.raw_plugins.is_some() {
+            option("plugin_processing_mode", "raw");
+        }
+        for (currency, &scale) in &self.display_precision {
+            if scale > rustledger_core::Number::MAX_INPUT_SCALE {
+                return Err(QueryError::Evaluation(format!(
+                    "invalid display precision for {currency}"
+                )));
+            }
+            let mut example = format!("{currency}:");
+            if scale > 0 {
+                example.push_str("0.");
+                example.extend(std::iter::repeat_n('0', scale as usize - 1));
+            }
+            example.push('1');
+            option("display_precision", &example);
+        }
+        if let Some(plugins) = &self.raw_plugins {
+            for name in plugins {
+                let plugin =
+                    rustledger_core::BuiltinPlugin::from_module(name).ok_or_else(|| {
+                        QueryError::Evaluation(format!("unknown built-in plugin {name}"))
+                    })?;
+                text.push_str(&format!("plugin \"{}\"\n", plugin.module()));
+            }
+        }
+        for (name, config) in &self.checks {
+            text.push_str(&format!("plugin \"{}\"", escape_string(name)));
+            if let Some(config) = config {
+                text.push_str(&format!(" \"{}\"", escape_string(config)));
+            }
+            text.push('\n');
+        }
+        Ok(())
+    }
+}
+
 impl Executor<'_> {
     /// Execute a SELECT query.
     pub(super) fn execute_select(&self, query: &SelectQuery) -> Result<QueryResult, QueryError> {
@@ -1878,62 +1957,6 @@ impl Executor<'_> {
         Ok(result)
     }
 
-    fn print_options(&self, text: &mut String) -> Result<(), QueryError> {
-        use rustledger_core::format::escape_string;
-        let mut option = |name: &str, value: &str| {
-            text.push_str(&format!("option \"{name}\" \"{}\"\n", escape_string(value)));
-        };
-        let roots = &self.account_types;
-        let defaults = rustledger_core::AccountTypes::default();
-        for (name, value, default) in [
-            ("name_assets", &roots.assets, defaults.assets),
-            ("name_liabilities", &roots.liabilities, defaults.liabilities),
-            ("name_equity", &roots.equity, defaults.equity),
-            ("name_income", &roots.income, defaults.income),
-            ("name_expenses", &roots.expenses, defaults.expenses),
-        ] {
-            if *value != default {
-                option(name, value);
-            }
-        }
-        if self.booking_method != rustledger_core::BookingMethod::Strict {
-            option("booking_method", &self.booking_method.to_string());
-        }
-        for currency in &self.journal.operating_currency {
-            option("operating_currency", currency);
-        }
-        if self.journal.render_commas {
-            option("render_commas", "TRUE");
-        }
-        if self.journal.raw_plugins.is_some() {
-            option("plugin_processing_mode", "raw");
-        }
-        for (currency, &scale) in &self.journal.display_precision {
-            if scale > rustledger_core::Number::MAX_INPUT_SCALE {
-                return Err(QueryError::Evaluation(format!(
-                    "invalid display precision for {currency}"
-                )));
-            }
-            let mut example = format!("{currency}:");
-            if scale > 0 {
-                example.push_str("0.");
-                example.extend(std::iter::repeat_n('0', scale as usize - 1));
-            }
-            example.push('1');
-            option("display_precision", &example);
-        }
-        if let Some(plugins) = &self.journal.raw_plugins {
-            for name in plugins {
-                let plugin =
-                    rustledger_core::BuiltinPlugin::from_module(name).ok_or_else(|| {
-                        QueryError::Evaluation(format!("unknown built-in plugin {name}"))
-                    })?;
-                text.push_str(&format!("plugin \"{}\"\n", plugin.module()));
-            }
-        }
-        Ok(())
-    }
-
     /// Execute a PRINT query.
     ///
     /// PRINT prints the entry stream the `FROM` clause gives, the one the
@@ -2070,7 +2093,8 @@ impl Executor<'_> {
             ) || previous.is_some_and(|p| p != kind);
             let mut text = String::new();
             if previous.is_none() && from.is_none() {
-                self.print_options(&mut text)?;
+                self.journal
+                    .write_header(&mut text, &self.account_types, self.booking_method)?;
             }
             previous = Some(kind);
             if blank {

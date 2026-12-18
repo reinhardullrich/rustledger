@@ -1379,11 +1379,19 @@ pub(super) enum LotOrder {
 /// compared with each other; the derived `Ord` comparing discriminants first
 /// is therefore unreachable, not load-bearing.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum OrderKey {
+pub(super) enum OrderKey<'a> {
     /// Oldest first. `None` sorts before `Some`, so date-less lots lead.
-    Date(Option<crate::NaiveDate>),
+    Date(
+        Option<crate::NaiveDate>,
+        crate::ExecutionOrder<&'a crate::LotOrigin>,
+    ),
     /// Newest first, date-less lots last.
-    DateDescending(Reverse<Option<crate::NaiveDate>>),
+    DateDescending(
+        Reverse<(
+            Option<crate::NaiveDate>,
+            crate::ExecutionOrder<&'a crate::LotOrigin>,
+        )>,
+    ),
     /// Most expensive first.
     CostDescending(Number),
     /// Every lot alike, so the slot tiebreak alone orders them.
@@ -2699,7 +2707,9 @@ impl Inventory {
                     self.positions
                         .get(i)
                         .and_then(|p| p.cost.as_ref())
-                        .is_some_and(|c| c.date == cost.date && c.label == cost.label)
+                        .is_some_and(|c| {
+                            c.date == cost.date && c.label == cost.label && c.origin == cost.origin
+                        })
                 })
             },
         );
@@ -2997,19 +3007,19 @@ impl Inventory {
     /// the descending ones: a descending method reverses its KEY here, and
     /// nothing reverses the walk, because reversing the walk reverses the
     /// tiebreak with it (#2115).
-    fn order_key(&self, order: LotOrder, slot: usize) -> OrderKey {
+    fn order_key(&self, order: LotOrder, slot: usize) -> OrderKey<'_> {
         let cost = self.positions.get(slot).and_then(|p| p.cost.as_ref());
+        let date = cost.and_then(|c| c.date);
+        let execution = crate::ExecutionOrder::lot(cost.and_then(|c| c.origin.as_deref()));
         match order {
-            LotOrder::Date => OrderKey::Date(cost.and_then(|c| c.date)),
+            LotOrder::Date => OrderKey::Date(date, execution),
             // Reversed KEY, never a reversed WALK. Reversing the walk reverses
             // the slot tiebreak along with it, which is how LIFO came to take
             // the LAST of two same-date lots while FIFO and HIFO take the
             // first (#2115). `Reverse` keeps the tiebreak ascending like its
             // siblings, and it sorts `None` LAST — exactly where the reversed
             // walk used to leave date-less lots, so only the tie moves.
-            LotOrder::DateDescending => {
-                OrderKey::DateDescending(Reverse(cost.and_then(|c| c.date)))
-            }
+            LotOrder::DateDescending => OrderKey::DateDescending(Reverse((date, execution))),
             // Negated rather than reversed, for the same reason.
             //
             // A cost-less lot counts as zero rather than as `None`. `None`

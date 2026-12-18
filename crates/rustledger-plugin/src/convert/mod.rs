@@ -25,6 +25,9 @@ pub enum ConversionError {
     /// Invalid date format.
     #[error("invalid date format: {0}")]
     InvalidDate(String),
+    /// Malformed execution time, identifiers or lot history.
+    #[error("invalid timeline: {0}")]
+    InvalidTimeline(String),
     /// Invalid number format. Use for parse failures only — for a pair
     /// of valid numbers that fail a cross-field invariant, see
     /// [`Self::BookedCostInvariantViolated`].
@@ -309,6 +312,30 @@ mod tests {
         assert!(
             matches!(ok, Ok(txn) if txn.flag == 'x'),
             "single-char flag should convert"
+        );
+    }
+
+    #[test]
+    fn execution_and_lot_origin_survive_plugin_roundtrip() {
+        let parsed = rustledger_parser::parse(
+            "2026-01-02T09:00:00Z * \"Fill\"\n  event_id: \"a\"\n  Assets:A 1 BTC {10 EUR, 2026-01-02}\n  Assets:Cash -10 EUR\n",
+        );
+        assert!(parsed.errors.is_empty());
+        let mut d = parsed.directives[0].value.clone();
+        let Directive::Transaction(tx) = &mut d else {
+            panic!()
+        };
+        let key = tx.execution().unwrap().clone();
+        tx.postings[0].value.cost.as_mut().unwrap().origin =
+            Some(Box::new(rustledger_core::LotOrigin::Fill(key.clone(), 0)));
+        let copy = wrapper_to_directive(&directive_to_wrapper(&d)).unwrap();
+        let Directive::Transaction(tx) = copy else {
+            panic!()
+        };
+        assert_eq!(tx.execution(), Some(&key));
+        assert_eq!(
+            tx.postings[0].cost.as_ref().unwrap().origin.as_deref(),
+            Some(&rustledger_core::LotOrigin::Fill(key, 0))
         );
     }
 

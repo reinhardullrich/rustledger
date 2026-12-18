@@ -85,11 +85,7 @@ fn test_blocks_queries_gives_each_case_its_answer() {
     }
 }
 
-/// The load-error half of the rule, variant by variant: a parse error, a
-/// decryption failure and an I/O error other than not-found block (bean-query
-/// fails on the last two with an uncaught `OSError`); a missing file, an
-/// include cycle, a duplicate include, an empty glob and a confined include do
-/// not.
+/// Only a repeated file that has already loaded leaves the input complete.
 #[test]
 fn test_load_error_blocks_queries_by_variant() {
     use std::io::{Error, ErrorKind};
@@ -99,7 +95,7 @@ fn test_load_error_blocks_queries_by_variant() {
         error: Error::new(kind, "os error"),
         include_site: None,
     };
-    assert!(!io(ErrorKind::NotFound).blocks_queries());
+    assert!(io(ErrorKind::NotFound).blocks_queries());
     assert!(io(ErrorKind::IsADirectory).blocks_queries());
     assert!(io(ErrorKind::PermissionDenied).blocks_queries());
     assert!(
@@ -110,7 +106,7 @@ fn test_load_error_blocks_queries_by_variant() {
         .blocks_queries()
     );
     assert!(
-        !LoadError::IncludeCycle {
+        LoadError::IncludeCycle {
             cycle: vec!["a".to_string(), "a".to_string()],
             include_site: None,
         }
@@ -123,14 +119,14 @@ fn test_load_error_blocks_queries_by_variant() {
         .blocks_queries()
     );
     assert!(
-        !LoadError::GlobNoMatch {
+        LoadError::GlobNoMatch {
             pattern: "*.bean".to_string(),
             include_site: None,
         }
         .blocks_queries()
     );
     assert!(
-        !LoadError::PathTraversal {
+        LoadError::PathTraversal {
             include_path: "../x".to_string(),
             base_dir: PathBuf::from("/ledger"),
             include_site: None,

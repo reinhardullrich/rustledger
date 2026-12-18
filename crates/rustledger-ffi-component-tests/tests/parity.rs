@@ -215,13 +215,16 @@ fn clamp_runs_and_summarizes_pre_range() -> Result<()> {
         "<stdin>",
         false,
     )?;
-    let clamped = inst.rustledger_ledger_builder().call_clamp(
-        &mut store,
-        &loaded.entries,
-        "2024-01-01",
-        "2024-12-31",
-        false,
-    )?;
+    let clamped = inst
+        .rustledger_ledger_builder()
+        .call_clamp(
+            &mut store,
+            &loaded.entries,
+            "2024-01-01",
+            "2024-12-31",
+            false,
+        )?
+        .expect("valid entries");
     // Produces output, and no surviving directive predates the clamp window.
     assert!(!clamped.is_empty(), "clamp returned nothing");
     Ok(())
@@ -314,12 +317,10 @@ fn filter_keeps_pre_begin_open_and_drops_commodity() -> Result<()> {
     let loaded = inst
         .rustledger_ledger_ledger()
         .call_load(&mut store, src, "<stdin>", false)?;
-    let filtered = inst.rustledger_ledger_builder().call_filter(
-        &mut store,
-        &loaded.entries,
-        "2024-01-01",
-        "2024-12-31",
-    )?;
+    let filtered = inst
+        .rustledger_ledger_builder()
+        .call_filter(&mut store, &loaded.entries, "2024-01-01", "2024-12-31")?
+        .expect("valid entries");
     assert!(
         filtered.iter().any(|d| matches!(d, Directive::Open(_))),
         "pre-begin open must be kept (open < end)",
@@ -463,7 +464,7 @@ fn load_file_path_security_confines_cross_tree_includes() -> Result<()> {
 }
 
 #[test]
-fn load_file_runs_requested_plugin() -> Result<()> {
+fn load_file_rejects_generated_prices() -> Result<()> {
     if !component_built() {
         return Ok(());
     }
@@ -501,21 +502,22 @@ fn load_file_runs_requested_plugin() -> Result<()> {
             .filter(|d| matches!(d, Directive::Price(_)))
             .count()
     };
-    assert!(
-        count_prices(&with.entries) > count_prices(&without.entries),
-        "implicit_prices should synthesize a Price directive: without={} with={}",
-        count_prices(&without.entries),
-        count_prices(&with.entries),
+    assert!(without.errors.is_empty());
+    assert_eq!(count_prices(&without.entries), 0);
+    assert_eq!(count_prices(&with.entries), 0);
+    assert!(!without.entries.is_empty());
+    assert!(with.entries.is_empty());
+    assert_eq!(
+        with.errors
+            .iter()
+            .map(|e| e.code.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("PLUGIN_WRITE")]
     );
     Ok(())
 }
 
-/// The component must run the pre-booking SYNTH pass (`auto_accounts`) declared
-/// in a ledger, generating `Open` directives that surface with the generated
-/// marker (`meta.lineno == 0`) — through BOTH `load` (string) and `load-file`.
-///
-/// Regression guard for the duplicated-pipeline bug where the reused `ffi-wasi`
-/// helpers hand-rolled a partial loader that skipped synth entirely.
+/// Both component entry points refuse generated opens and withhold the blocked stream.
 const AUTO_ACCOUNTS_LEDGER: &str = "\
 option \"operating_currency\" \"USD\"
 plugin \"auto_accounts\"
@@ -529,27 +531,8 @@ plugin \"auto_accounts\"
   Assets:Bank:Checking                    -50 USD
 ";
 
-const SYNTH_ACCOUNTS: [&str; 3] = ["Assets:Bank:Checking", "Income:Salary", "Expenses:Food"];
-
-fn assert_generated_opens(entries: &[rustledger::ledger::types::Directive], surface: &str) {
-    use rustledger::ledger::types::Directive;
-    let opens: Vec<(String, u32)> = entries
-        .iter()
-        .filter_map(|d| match d {
-            Directive::Open(o) => Some((o.account.clone(), o.meta.lineno)),
-            _ => None,
-        })
-        .collect();
-    for acct in SYNTH_ACCOUNTS {
-        assert!(
-            opens.iter().any(|(a, line)| a == acct && *line == 0),
-            "{surface}: auto_accounts should synthesize a generated Open (lineno 0) for {acct}; got: {opens:?}",
-        );
-    }
-}
-
 #[test]
-fn load_runs_auto_accounts_synth() -> Result<()> {
+fn load_rejects_generated_accounts() -> Result<()> {
     if !component_built() {
         return Ok(());
     }
@@ -560,12 +543,20 @@ fn load_runs_auto_accounts_synth() -> Result<()> {
         "<stdin>",
         false,
     )?;
-    assert_generated_opens(&loaded.entries, "component load");
+    assert!(loaded.entries.is_empty());
+    assert!(
+        loaded
+            .errors
+            .iter()
+            .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE") && e.line == Some(2)),
+        "{:?}",
+        loaded.errors
+    );
     Ok(())
 }
 
 #[test]
-fn load_file_runs_auto_accounts_synth() -> Result<()> {
+fn load_file_rejects_generated_accounts() -> Result<()> {
     if !component_built() {
         return Ok(());
     }
@@ -579,7 +570,15 @@ fn load_file_runs_auto_accounts_synth() -> Result<()> {
         &[],
         false,
     )?;
-    assert_generated_opens(&loaded.entries, "component load_file");
+    assert!(loaded.entries.is_empty());
+    assert!(
+        loaded
+            .errors
+            .iter()
+            .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE") && e.line == Some(2)),
+        "{:?}",
+        loaded.errors
+    );
     Ok(())
 }
 
@@ -709,6 +708,8 @@ fn session_format_honors_display_precision() -> Result<()> {
     const PRECISION_LEDGER: &str = concat!(
         "option \"display_precision\" \"USD:0.001\"\n",
         "2024-01-01 open Assets:Bank\n",
+        "2024-01-01 open Equity:Start\n",
+        "2024-01-02 * \"deposit\"\n  Assets:Bank 100.50 USD\n  Equity:Start\n",
         "2024-01-15 balance Assets:Bank  100.50 USD\n",
     );
     let loaded = session.call_constructor(&mut store, PRECISION_LEDGER)?;
@@ -866,7 +867,9 @@ fn session_clamp_preserves_cost_basis() -> Result<()> {
     assert!(!q.rows.is_empty());
 
     // Clamp on the held core directives preserves the per-unit cost basis.
-    let clamped = session.call_clamp(&mut store, handle, "2024-01-01", "2024-12-31")?;
+    let clamped = session
+        .call_clamp(&mut store, handle, "2024-01-01", "2024-12-31")?
+        .expect("valid entries");
     let coffee = clamped
         .iter()
         .find_map(|d| match d {
@@ -915,7 +918,9 @@ fn clamp_opening_balance_contra_is_the_lots_weight() -> Result<()> {
 ";
     let handle = session.call_constructor(&mut store, src)?;
     // Clamp to a window AFTER all entries: everything becomes opening balance.
-    let clamped = session.call_clamp(&mut store, handle, "2014-01-01", "2015-01-01")?;
+    let clamped = session
+        .call_clamp(&mut store, handle, "2014-01-01", "2015-01-01")?
+        .expect("valid entries");
     let opening = clamped
         .iter()
         .find_map(|d| match d {
@@ -1005,7 +1010,9 @@ fn clamp_books_the_windows_conversions_entry() -> Result<()> {
          option \"conversion_currency\" \"XCV\"\n{body}"
     );
     let handle = session.call_constructor(&mut store, &renamed)?;
-    let clamped = session.call_clamp(&mut store, handle, "2020-02-01", "2020-04-01")?;
+    let clamped = session
+        .call_clamp(&mut store, handle, "2020-02-01", "2020-04-01")?
+        .expect("valid entries");
     assert_eq!(
         legs(&clamped),
         (
@@ -1020,13 +1027,16 @@ fn clamp_books_the_windows_conversions_entry() -> Result<()> {
     handle.resource_drop(&mut store)?;
 
     let loaded = comp.call_load(&mut store, body, "<stdin>", false)?;
-    let clamped = inst.rustledger_ledger_builder().call_clamp(
-        &mut store,
-        &loaded.entries,
-        "2020-02-01",
-        "2020-04-01",
-        false,
-    )?;
+    let clamped = inst
+        .rustledger_ledger_builder()
+        .call_clamp(
+            &mut store,
+            &loaded.entries,
+            "2020-02-01",
+            "2020-04-01",
+            false,
+        )?
+        .expect("valid entries");
     assert_eq!(
         legs(&clamped).2,
         [
@@ -1112,10 +1122,9 @@ fn total_price_at_at_normalized_to_per_unit() -> Result<()> {
         })
         .expect("the `@@` posting should carry a price");
     assert_eq!(currency, "EUR");
-    // 10 EUR / 7 USD = 1.4285714… per unit — NOT the raw total `10`.
-    assert!(
-        number.starts_with("1.42857"),
-        "`@@` total must be normalized to per-unit, got `{number}` {currency}",
+    assert_eq!(
+        number, "(10 / 7)",
+        "`@@` must keep the exact per-unit price"
     );
     Ok(())
 }
@@ -1413,8 +1422,18 @@ fn importer_extract_matches_native_engine() -> Result<()> {
     // narration, same date/amount) must agree with the NATIVE canonical
     // matcher's verdict — not just degenerate identity inputs.
     let session = inst.rustledger_ledger_ledger().session();
-    let handle = session.call_from_entries(&mut store, &result.entries)?;
-    let flags = session.call_dedup(&mut store, handle, &result.entries)?;
+    // format-loaded renders the extracted entries to canonical text the
+    // host can write into the ledger — closing the extract/review/save loop.
+    let text = inst
+        .rustledger_ledger_format()
+        .call_format_loaded(&mut store, &result.entries, false)?
+        .expect("renders");
+    assert!(text.contains("Assets:Bank"), "{text}");
+    // Import proposals have a blank counter-posting until Rust books them.
+    let handle = session.call_constructor(&mut store, &text)?;
+    let flags = session
+        .call_dedup(&mut store, handle, &result.entries)?
+        .expect("valid entries");
     assert_eq!(flags, vec![true, true]);
 
     let mut reworded = result.entries.clone();
@@ -1422,7 +1441,9 @@ fn importer_extract_matches_native_engine() -> Result<()> {
         panic!("expected transaction");
     };
     t.narration = Some("Coffee Shop purchase".to_string());
-    let component_flags = session.call_dedup(&mut store, handle, &reworded)?;
+    let component_flags = session
+        .call_dedup(&mut store, handle, &reworded)?
+        .expect("valid entries");
     // Native verdict on the same near-miss.
     let mut native_reworded = native.directives.clone();
     if let rustledger_core::Directive::Transaction(t) = &mut native_reworded[0] {
@@ -1441,13 +1462,6 @@ fn importer_extract_matches_native_engine() -> Result<()> {
         "dedup drift vs native matcher"
     );
 
-    // format-loaded renders the extracted entries to canonical text the
-    // host can write into the ledger — closing the extract/review/save loop.
-    let text = inst
-        .rustledger_ledger_format()
-        .call_format_loaded(&mut store, &result.entries, false)?
-        .expect("renders");
-    assert!(text.contains("Assets:Bank"), "{text}");
     Ok(())
 }
 
@@ -1894,12 +1908,9 @@ fn long_tokens_load_in_the_component() -> Result<()> {
 
 // ---- `use_total_cost_lot_matching` over the boundary (WIT 5.0.0, #3008) ----
 //
-// A ledger that sets the experimental option (beancount#1055) sells one share
-// at the statement's rounded total. Booked, the sale's cost is the lot's
-// per-unit `100.0405186…` beside the total as written, `100.04`: consistent
-// only at the total's precision, so only the option's ingress accepts it.
-// Each entry point that takes directives back is run with the option on (the
-// sale is accepted) and off (it is refused or dropped, as before 5.0.0).
+// Only an exact sale cost matches the lot. The option controls whether
+// booking retains the stated total alongside the per-unit cost.
+// Both settings reject inconsistent costs supplied by the host.
 
 const STATED_TOTAL_BODY: &str = "\
 2015-01-01 open Assets:Account1
@@ -1910,12 +1921,12 @@ const STATED_TOTAL_BODY: &str = "\
   Assets:Other       -123.45 USD
 
 2015-10-02 * \"Sell one share\"
-  Assets:Account1         -1 HOOL {{100.04 USD}}
-  Assets:Other        100.04 USD
+  Assets:Account1         -1 HOOL {{(61725 / 617) USD}}
+  Assets:Other        (61725 / 617) USD
 ";
 
 /// The lot's per-unit cost, `123.45 / 1.234`, which the sale keeps.
-const STATED_PER_UNIT: &str = "100.0405186385737439222042139";
+const STATED_PER_UNIT: &str = "(61725 / 617)";
 
 fn stated_total_ledger(option: &str) -> String {
     format!("{option}{STATED_TOTAL_BODY}")
@@ -1958,14 +1969,36 @@ fn sale_cost(d: &Wit) -> Option<CostKey> {
 }
 
 fn stated_cost() -> CostKey {
-    (
-        "per-unit-from-total",
-        vec![STATED_PER_UNIT.to_string(), "100.04".to_string()],
-    )
+    ("per-unit-from-total", vec![STATED_PER_UNIT.to_string(); 2])
 }
 
-/// The option-on ledger loaded through the component: clean, its options
-/// reporting the ledger's own option, the sale booked at its stated total.
+// The supplied options govern rebooking. Both forms keep the exact cost.
+fn rebooked_sale_cost(stated_totals: bool) -> CostKey {
+    if stated_totals {
+        stated_cost()
+    } else {
+        ("per-unit", vec![STATED_PER_UNIT.to_string()])
+    }
+}
+
+/// Simulate a host rounding just the total while retaining the exact unit cost.
+fn with_rounded_total(entries: &[Wit]) -> Vec<Wit> {
+    use rustledger::ledger::types::CostNumber;
+    let mut entries = entries.to_vec();
+    let Some(Wit::Transaction(sale)) = entries.iter_mut().find(|d| is_sale(d)) else {
+        panic!("missing sale");
+    };
+    let Some(CostNumber::PerUnitFromTotal((_, total))) = sale
+        .postings
+        .iter_mut()
+        .find_map(|p| p.cost.as_mut()?.number.as_mut())
+    else {
+        panic!("missing booked cost");
+    };
+    *total = "100.04".to_string();
+    entries
+}
+
 fn load_stated_total(
     store: &mut Store<Host>,
     inst: &Rustledger,
@@ -2008,7 +2041,7 @@ fn sale_as_input(entries: &[Wit]) -> rustledger::ledger::types::InputDirective {
                     currency: c.currency.clone(),
                     date: c.date.clone(),
                     label: c.label.clone(),
-                    merge: false,
+                    merge: c.merge,
                 }),
                 price: p.price.clone(),
                 meta: Vec::new(),
@@ -2041,11 +2074,8 @@ fn ledger_options_report_use_total_cost_lot_matching() -> Result<()> {
     Ok(())
 }
 
-/// `builder.create` / `create-batch` and `format.format-entry` /
-/// `format-entries`: on, the stated-total sale is accepted and keeps its
-/// cost; off, the call fails with the strict check's message, as before.
 #[test]
-fn create_and_format_entry_accept_a_stated_total_only_with_the_option() -> Result<()> {
+fn create_and_format_require_consistent_booked_totals() -> Result<()> {
     if !component_built() {
         return Ok(());
     }
@@ -2055,107 +2085,118 @@ fn create_and_format_entry_accept_a_stated_total_only_with_the_option() -> Resul
     let builder = inst.rustledger_ledger_builder();
     let format = inst.rustledger_ledger_format();
 
-    let created = builder
-        .call_create(&mut store, &input, true)?
-        .expect("on: create accepts the stated total");
-    assert_eq!(sale_cost(&created), Some(stated_cost()));
-    let batch = builder
-        .call_create_batch(&mut store, std::slice::from_ref(&input), true)?
-        .expect("on: create-batch accepts it");
-    assert_eq!(
-        batch.iter().filter_map(sale_cost).collect::<Vec<_>>(),
-        vec![stated_cost()]
-    );
-    let text = format
-        .call_format_entry(&mut store, &input, true)?
-        .expect("on: format-entry renders it");
-    assert!(text.contains("Sell one share"), "{text}");
-    assert_eq!(
-        format.call_format_entries(&mut store, std::slice::from_ref(&input), true)?,
-        Ok(text)
-    );
+    let rounded = sale_as_input(&with_rounded_total(&loaded.entries));
+    for on in [true, false] {
+        let created = builder
+            .call_create(&mut store, &input, on)?
+            .expect("exact sale");
+        assert_eq!(sale_cost(&created), Some(stated_cost()));
+        let batch = builder
+            .call_create_batch(&mut store, std::slice::from_ref(&input), on)?
+            .expect("exact batch");
+        assert_eq!(
+            batch.iter().filter_map(sale_cost).collect::<Vec<_>>(),
+            vec![stated_cost()]
+        );
+        let text = format
+            .call_format_entry(&mut store, &input, on)?
+            .expect("exact sale");
+        assert!(
+            text.contains("Sell one share") && text.contains(STATED_PER_UNIT),
+            "{text}"
+        );
+        assert_eq!(
+            format.call_format_entries(&mut store, std::slice::from_ref(&input), on)?,
+            Ok(text)
+        );
 
-    for err in [
-        builder.call_create(&mut store, &input, false)?.map(|_| ()),
-        builder
-            .call_create_batch(&mut store, std::slice::from_ref(&input), false)?
-            .map(|_| ()),
-        format
-            .call_format_entry(&mut store, &input, false)?
-            .map(|_| ()),
-        format
-            .call_format_entries(&mut store, std::slice::from_ref(&input), false)?
-            .map(|_| ()),
-    ] {
-        let err = err.expect_err("off: refused, as before 5.0.0");
-        assert!(err.contains("BookedCost invariant violated"), "{err}");
+        let invalid = std::slice::from_ref(&rounded);
+        for result in [
+            builder.call_create(&mut store, &rounded, on)?.map(|_| ()),
+            builder
+                .call_create_batch(&mut store, invalid, on)?
+                .map(|_| ()),
+            format
+                .call_format_entry(&mut store, &rounded, on)?
+                .map(|_| ()),
+            format
+                .call_format_entries(&mut store, invalid, on)?
+                .map(|_| ()),
+        ] {
+            let err = result.expect_err("inconsistent booked cost");
+            assert!(err.contains("BookedCost invariant violated"), "{err}");
+        }
     }
     Ok(())
 }
 
-/// `format.format-loaded`: on, the loaded ledger renders, the sale with it;
-/// off, the call fails on the sale, as before.
 #[test]
-fn format_loaded_accepts_a_stated_total_only_with_the_option() -> Result<()> {
+fn format_loaded_requires_consistent_booked_totals() -> Result<()> {
     if !component_built() {
         return Ok(());
     }
     let (mut store, inst) = instantiate()?;
     let loaded = load_stated_total(&mut store, &inst)?;
     let format = inst.rustledger_ledger_format();
-    let text = format
-        .call_format_loaded(&mut store, &loaded.entries, true)?
-        .expect("on: renders");
-    assert!(text.contains("Sell one share"), "{text}");
-    let err = format
-        .call_format_loaded(&mut store, &loaded.entries, false)?
-        .expect_err("off: refused");
-    assert!(err.contains("BookedCost invariant violated"), "{err}");
+    let rounded = with_rounded_total(&loaded.entries);
+    for on in [true, false] {
+        let text = format
+            .call_format_loaded(&mut store, &loaded.entries, on)?
+            .expect("exact sale");
+        assert!(
+            text.contains("Sell one share") && text.contains(STATED_PER_UNIT),
+            "{text}"
+        );
+        let err = format
+            .call_format_loaded(&mut store, &rounded, on)?
+            .expect_err("inconsistent booked cost");
+        assert!(err.contains("BookedCost invariant violated"), "{err}");
+    }
     Ok(())
 }
 
-/// `session.from-entries-with-options` honors the field it is given, so
-/// the options `info()` reported carry the sale into the held ledger; with
-/// the field off, and through `from-entries` (default options), the sale is
-/// dropped, as before.
 #[test]
-fn session_from_entries_holds_a_stated_total_only_with_the_option() -> Result<()> {
+fn session_from_entries_keeps_only_consistent_booked_totals() -> Result<()> {
     if !component_built() {
         return Ok(());
     }
     let (mut store, inst) = instantiate()?;
     let loaded = load_stated_total(&mut store, &inst)?;
     let session = inst.rustledger_ledger_ledger().session();
-    let held_sales = |store: &mut Store<Host>, handle| -> Result<Vec<_>> {
-        let info = session.call_info(store, handle)?;
-        Ok(info.entries.iter().filter_map(sale_cost).collect())
-    };
-
-    let on =
-        session.call_from_entries_with_options(&mut store, &loaded.entries, &loaded.options)?;
-    assert_eq!(held_sales(&mut store, on)?, vec![stated_cost()], "on");
-    let info = session.call_info(&mut store, on)?;
-    assert!(
-        info.options.use_total_cost_lot_matching,
-        "info() echoes the field"
-    );
-
-    let mut off_options = loaded.options.clone();
-    off_options.use_total_cost_lot_matching = false;
-    let off = session.call_from_entries_with_options(&mut store, &loaded.entries, &off_options)?;
-    assert!(held_sales(&mut store, off)?.is_empty(), "off: dropped");
-    let defaulted = session.call_from_entries(&mut store, &loaded.entries)?;
-    assert!(
-        held_sales(&mut store, defaulted)?.is_empty(),
-        "default: dropped"
-    );
+    let rounded = with_rounded_total(&loaded.entries);
+    for (entries, valid) in [(&loaded.entries, true), (&rounded, false)] {
+        for setting in [Some(true), Some(false), None] {
+            let handle = if let Some(on) = setting {
+                let mut options = loaded.options.clone();
+                options.use_total_cost_lot_matching = on;
+                session.call_from_entries_with_options(&mut store, entries, &options)?
+            } else {
+                session.call_from_entries(&mut store, entries)?
+            };
+            let info = session.call_info(&mut store, handle)?;
+            let on = setting.unwrap_or(false);
+            assert_eq!(info.options.use_total_cost_lot_matching, on);
+            if valid {
+                assert!(info.errors.is_empty(), "{:?}", info.errors);
+                assert_eq!(
+                    info.entries
+                        .iter()
+                        .filter_map(sale_cost)
+                        .collect::<Vec<_>>(),
+                    vec![rebooked_sale_cost(on)]
+                );
+            } else {
+                assert!(info.entries.is_empty());
+                assert!(info.errors[0].message.contains("entry "));
+            }
+            handle.resource_drop(&mut store)?;
+        }
+    }
     Ok(())
 }
 
-/// `builder.query-entries`: on, the sale's postings are queried; off, the
-/// sale is dropped before the query, as before.
 #[test]
-fn query_entries_sees_a_stated_total_only_with_the_option() -> Result<()> {
+fn query_entries_sees_only_consistent_booked_totals() -> Result<()> {
     if !component_built() {
         return Ok(());
     }
@@ -2163,43 +2204,44 @@ fn query_entries_sees_a_stated_total_only_with_the_option() -> Result<()> {
     let loaded = load_stated_total(&mut store, &inst)?;
     let builder = inst.rustledger_ledger_builder();
     let q = "SELECT account, number WHERE narration = 'Sell one share'";
-    let on = builder.call_query_entries(&mut store, &loaded.entries, q, true)?;
-    assert!(on.errors.is_empty(), "{:?}", on.errors);
-    assert_eq!(on.rows.len(), 2, "on: both legs of the sale");
-    let off = builder.call_query_entries(&mut store, &loaded.entries, q, false)?;
-    assert!(off.errors.is_empty(), "{:?}", off.errors);
-    assert!(off.rows.is_empty(), "off: the sale is dropped");
+    let rounded = with_rounded_total(&loaded.entries);
+    for on in [true, false] {
+        let exact = builder.call_query_entries(&mut store, &loaded.entries, q, on)?;
+        assert!(exact.errors.is_empty(), "{:?}", exact.errors);
+        assert_eq!(exact.rows.len(), 2, "both legs of the sale");
+        let invalid = builder.call_query_entries(&mut store, &rounded, q, on)?;
+        assert_eq!(invalid.errors.len(), 1);
+        assert!(invalid.errors[0].message.contains("entry "));
+        assert!(invalid.rows.is_empty());
+    }
     Ok(())
 }
 
-/// `builder.clamp`: on, the sale inside the window comes back; off, it is
-/// dropped with the other unconvertible entries, as before.
 #[test]
-fn clamp_keeps_a_stated_total_only_with_the_option() -> Result<()> {
+fn clamp_keeps_only_consistent_booked_totals() -> Result<()> {
     if !component_built() {
         return Ok(());
     }
     let (mut store, inst) = instantiate()?;
     let loaded = load_stated_total(&mut store, &inst)?;
     let builder = inst.rustledger_ledger_builder();
-    let clamp = |store: &mut Store<Host>, on: bool| {
-        builder.call_clamp(store, &loaded.entries, "2015-01-01", "2016-01-01", on)
-    };
-    let on = clamp(&mut store, true)?;
-    assert_eq!(
-        on.iter().filter_map(sale_cost).collect::<Vec<_>>(),
-        vec![stated_cost()]
-    );
-    let off = clamp(&mut store, false)?;
-    assert!(!off.iter().any(is_sale), "off: dropped");
+    let rounded = with_rounded_total(&loaded.entries);
+    for on in [true, false] {
+        let exact = builder
+            .call_clamp(&mut store, &loaded.entries, "2015-01-01", "2016-01-01", on)?
+            .expect("valid entries");
+        assert_eq!(
+            exact.iter().filter_map(sale_cost).collect::<Vec<_>>(),
+            vec![rebooked_sale_cost(on)]
+        );
+        let invalid = builder.call_clamp(&mut store, &rounded, "2015-01-01", "2016-01-01", on)?;
+        assert!(invalid.unwrap_err().contains("entry "));
+    }
     Ok(())
 }
 
-/// `session.dedup` converts its candidates by the held options: a session
-/// loaded from the option-on ledger flags the same sale handed back; one
-/// holding the entries with the option off cannot convert it and does not.
 #[test]
-fn dedup_flags_a_stated_total_only_with_the_option() -> Result<()> {
+fn dedup_flags_only_consistent_booked_totals() -> Result<()> {
     if !component_built() {
         return Ok(());
     }
@@ -2213,28 +2255,29 @@ fn dedup_flags_a_stated_total_only_with_the_option() -> Result<()> {
         .collect();
     let session = inst.rustledger_ledger_ledger().session();
 
-    let on = session.call_constructor(&mut store, &stated_total_ledger(OPTION_ON))?;
-    assert_eq!(session.call_dedup(&mut store, on, &sale)?, vec![true], "on");
-
-    let mut off_options = loaded.options.clone();
-    off_options.use_total_cost_lot_matching = false;
-    let off = session.call_from_entries_with_options(&mut store, &loaded.entries, &off_options)?;
-    assert_eq!(
-        session.call_dedup(&mut store, off, &sale)?,
-        vec![false],
-        "off"
-    );
+    let rounded = with_rounded_total(&sale);
+    for option in [OPTION_ON, OPTION_OFF] {
+        let handle = session.call_constructor(&mut store, &stated_total_ledger(option))?;
+        assert_eq!(
+            session
+                .call_dedup(&mut store, handle, &sale)?
+                .expect("valid entries"),
+            vec![true],
+            "{option}"
+        );
+        assert!(
+            session
+                .call_dedup(&mut store, handle, &rounded)?
+                .unwrap_err()
+                .contains("entry 1")
+        );
+    }
     Ok(())
 }
 
-/// The plugin runner (`load-file`'s `plugins`, a session from a file's)
-/// converts the plugins' output by the ledger's option: the sale survives
-/// `implicit_prices` with no "invariant violated" warning. Before 5.0.0 the
-/// runner converted strictly and dropped it. (The option-off direction is
-/// `rustledger-ffi-wasi`'s `test_apply_plugins_converts_a_stated_total_by_the_option`:
-/// a ledger without the option cannot book this sale at all.)
+/// Only a successful file load can expose the exact booked sale.
 #[test]
-fn plugin_runner_keeps_a_stated_total_with_the_option() -> Result<()> {
+fn plugin_write_withholds_stated_totals() -> Result<()> {
     if !component_built() {
         return Ok(());
     }
@@ -2245,35 +2288,40 @@ fn plugin_runner_keeps_a_stated_total_with_the_option() -> Result<()> {
     )?;
     let (mut store, inst) = instantiate_in(dir.path())?;
     let ledger = inst.rustledger_ledger_ledger();
-    let plugins = ["implicit_prices".to_string()];
-
-    let loaded =
-        ledger.call_load_file(&mut store, "/work/main.beancount", false, &plugins, false)?;
-    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+    let clean = ledger.call_load_file(&mut store, "/work/main.beancount", false, &[], false)?;
+    assert!(clean.errors.is_empty(), "{:?}", clean.errors);
     assert_eq!(
-        loaded
+        clean
             .entries
             .iter()
             .filter_map(sale_cost)
             .collect::<Vec<_>>(),
         vec![stated_cost()]
     );
-    assert!(
-        loaded.entries.iter().any(|d| matches!(d, Wit::Price(_))),
-        "the plugin ran"
-    );
+    let plugins = ["implicit_prices".to_string()];
 
+    let loaded =
+        ledger.call_load_file(&mut store, "/work/main.beancount", false, &plugins, false)?;
+    assert!(
+        loaded
+            .errors
+            .iter()
+            .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE")),
+        "{:?}",
+        loaded.errors
+    );
+    assert!(loaded.entries.is_empty());
     let session = ledger.session();
     let handle = session.call_from_file(&mut store, "/work/main.beancount", false, &plugins)?;
     let info = session.call_info(&mut store, handle)?;
-    assert!(info.errors.is_empty(), "{:?}", info.errors);
-    assert_eq!(
-        info.entries
+    assert!(
+        info.errors
             .iter()
-            .filter_map(sale_cost)
-            .collect::<Vec<_>>(),
-        vec![stated_cost()]
+            .any(|e| e.code.as_deref() == Some("PLUGIN_WRITE")),
+        "{:?}",
+        info.errors
     );
+    assert!(info.entries.is_empty());
     Ok(())
 }
 
@@ -2288,7 +2336,7 @@ type BookedPosting = (
 /// The component books a stated-total sale as `rledger check` does: for the
 /// option on, off and unset, `load-file` reports the diagnostics (code,
 /// line) the loader's validating pipeline, which `rledger check` runs,
-/// reports, and books every posting to the same cost.
+/// reports. Only a successful booking exposes the postings and their costs.
 #[test]
 fn stated_total_booking_matches_rledger_check() -> Result<()> {
     if !component_built() {
@@ -2364,77 +2412,738 @@ fn stated_total_booking_matches_rledger_check() -> Result<()> {
     }
 
     for option in [OPTION_ON, OPTION_OFF, ""] {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("main.beancount");
-        std::fs::write(&path, stated_total_ledger(option))?;
+        let exact = stated_total_ledger(option);
+        let rounded = exact.replace(STATED_PER_UNIT, "100.04");
+        for source in [&exact, &rounded] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("main.beancount");
+            std::fs::write(&path, source)?;
 
-        let native = rustledger_loader::load(
-            &path,
-            &rustledger_loader::LoadOptions {
-                run_plugins: true,
-                validate: true,
-                ..Default::default()
-            },
-        )?;
-        let mut native_errors: Vec<(String, Option<u32>)> = native
-            .errors
-            .iter()
-            .map(|e| {
-                (
-                    e.code.clone(),
-                    e.location
-                        .as_ref()
-                        .map(|l| u32::try_from(l.line).expect("a line")),
-                )
-            })
-            .collect();
-        native_errors.sort();
+            let native = rustledger_loader::load(
+                &path,
+                &rustledger_loader::LoadOptions {
+                    run_plugins: true,
+                    validate: true,
+                    ..Default::default()
+                },
+            )?;
+            let mut native_errors: Vec<(String, Option<u32>)> = native
+                .errors
+                .iter()
+                .map(|e| {
+                    (
+                        e.code.clone(),
+                        e.location
+                            .as_ref()
+                            .map(|l| u32::try_from(l.line).expect("a line")),
+                    )
+                })
+                .collect();
+            native_errors.sort();
 
-        let (mut store, inst) = instantiate_in(dir.path())?;
-        let loaded = inst.rustledger_ledger_ledger().call_load_file(
-            &mut store,
-            "/work/main.beancount",
-            false,
-            &[],
-            false,
-        )?;
-        let mut component_errors: Vec<(String, Option<u32>)> = loaded
-            .errors
-            .iter()
-            .map(|e| (e.code.clone().unwrap_or_default(), e.line))
-            .collect();
-        component_errors.sort();
+            let (mut store, inst) = instantiate_in(dir.path())?;
+            let loaded = inst.rustledger_ledger_ledger().call_load_file(
+                &mut store,
+                "/work/main.beancount",
+                false,
+                &[],
+                false,
+            )?;
+            let mut component_errors: Vec<(String, Option<u32>)> = loaded
+                .errors
+                .iter()
+                .map(|e| (e.code.clone().unwrap_or_default(), e.line))
+                .collect();
+            component_errors.sort();
 
-        assert_eq!(component_errors, native_errors, "diagnostics, {option:?}");
-        assert_eq!(
-            wit_postings(&loaded.entries),
-            native_postings(&native),
-            "booked postings, {option:?}"
-        );
-        // The exact observable, not only agreement: on, the sale is booked at
-        // its stated total and nothing is reported; otherwise the sale is
-        // refused with "No matching lot" on its reducing posting and left
-        // unbooked, as before.
-        let sale: Vec<_> = loaded.entries.iter().filter_map(sale_cost).collect();
-        if option == OPTION_ON {
-            assert!(native_errors.is_empty(), "{native_errors:?}");
-            assert_eq!(sale, vec![stated_cost()]);
+            assert_eq!(component_errors, native_errors, "diagnostics, {option:?}");
+            if source == &exact {
+                assert!(native_errors.is_empty(), "{native_errors:?}");
+                assert!(!native.blocks_queries());
+                assert_eq!(
+                    wit_postings(&loaded.entries),
+                    native_postings(&native),
+                    "booked postings, {option:?}"
+                );
+                let sale: Vec<_> = loaded.entries.iter().filter_map(sale_cost).collect();
+                assert_eq!(
+                    sale,
+                    vec![rebooked_sale_cost(option == OPTION_ON)],
+                    "{option:?}"
+                );
+            } else {
+                // The rounded total does not identify this lot, even with the option on.
+                let line = source
+                    .lines()
+                    .position(|l| l.contains("-1 HOOL {{100.04 USD}}"))
+                    .expect("rounded sale");
+                let sale_line = u32::try_from(line + 1).expect("a line");
+                assert_eq!(
+                    native_errors,
+                    vec![("E4001".to_string(), Some(sale_line))],
+                    "{option:?}"
+                );
+                assert!(native.blocks_queries());
+                assert!(loaded.entries.is_empty(), "{option:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn financial_methods_reject_writes_imbalance_and_partial_conversions() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let (mut store, inst) = instantiate()?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    let book = r#"option "operating_currency" "EUR"
+2024-01-01 open Assets:Bank EUR
+2024-01-01 open Assets:Broker EUR
+2024-01-01 open Expenses:Fees EUR
+2024-01-01 custom "budget" Expenses:Fees "monthly" 10 EUR
+2024-03-01 * "invest"
+  Assets:Bank -100 EUR
+  Assets:Broker 100 EUR
+2024-03-02 * "fee"
+  Assets:Broker -5 EUR
+  Expenses:Fees 5 EUR
+"#;
+    let valid = ledger.call_load(&mut store, book, "test.bean", false)?;
+    let mut invalid = valid.entries.clone();
+    let Some(Wit::Transaction(fee)) = invalid.last_mut() else {
+        panic!("missing fee")
+    };
+    fee.date = "2024-02-31".into();
+    let bad_query = inst
+        .rustledger_ledger_builder()
+        .call_query_entries(&mut store, &invalid, "BALANCES", false)?;
+    assert!(bad_query.rows.is_empty() && bad_query.errors[0].message.contains("entry 6"));
+    for (source, code) in [
+        (
+            format!("plugin \"rename_accounts\" \"{{'Assets:Broker$': 'Assets:R'}}\"\n{book}"),
+            "PLUGIN_WRITE",
+        ),
+        (book.replace("-5 EUR", "-6 EUR"), "E3001"),
+        (format!("{book}2025-01-01 open\n"), "P0012"),
+        (book.to_owned(), ""),
+    ] {
+        if !code.is_empty() {
+            let loaded = ledger.call_load(&mut store, &source, "test.bean", false)?;
+            assert!(loaded.entries.is_empty());
+            assert!(
+                loaded
+                    .errors
+                    .iter()
+                    .any(|e| e.code.as_deref() == Some(code))
+            );
+            let batch = ledger.call_batch(&mut store, &source, &["BALANCES".into()])?;
+            assert!(batch.load.entries.is_empty() && batch.queries[0].rows.is_empty());
+        }
+        let handle = if code.is_empty() {
+            session.call_from_entries_with_options(&mut store, &invalid, &valid.options)?
         } else {
-            let sale_line = stated_total_ledger(option)
-                .lines()
-                .position(|l| l.contains("-1 HOOL {{100.04 USD}}"))
-                .map(|i| u32::try_from(i + 1).expect("a line"));
-            assert_eq!(
-                native_errors,
-                vec![("E4001".to_string(), sale_line)],
-                "{option:?}"
+            let direct = ledger.call_query(&mut store, &source, "BALANCES")?;
+            assert!(
+                direct.rows.is_empty()
+                    && direct
+                        .errors
+                        .iter()
+                        .any(|e| e.code.as_deref() == Some(code)),
+                "{:?}",
+                direct.errors
             );
-            // Kept unbooked, its cost as written, on both sides.
-            assert_eq!(
-                sale,
-                vec![("total", vec!["100.04".to_string()])],
-                "{option:?}"
+            session.call_constructor(&mut store, &source)?
+        };
+        let blocked = session.call_info(&mut store, handle)?;
+        assert!(blocked.entries.is_empty() && !blocked.errors.is_empty());
+        let q = session.call_query(&mut store, handle, "BALANCES")?;
+        assert!(q.rows.is_empty() && !q.errors.is_empty());
+        assert!(
+            session
+                .call_returns(
+                    &mut store,
+                    handle,
+                    &["Assets:Broker".into()],
+                    &[],
+                    "EUR",
+                    "2024-12-31"
+                )?
+                .is_err()
+        );
+        assert!(
+            session
+                .call_budget(&mut store, handle, "2024-03-01", "2024-04-01", false, "")?
+                .is_err()
+        );
+        assert!(
+            session
+                .call_clamp(&mut store, handle, "2024-03-01", "2024-04-01")?
+                .is_err()
+        );
+        handle.resource_drop(&mut store)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn held_transfer_metadata_reloads_deterministically() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let (mut store, inst) = instantiate()?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    let src = r#"2024-01-01 open Assets:A BTC "FIFO"
+2024-01-01 open Assets:B BTC "FIFO"
+2024-01-01 open Assets:Cash EUR
+2024-01-01 open Income:Gain EUR
+2025-01-01T10:00:00Z * "purchase"
+  Assets:A 1 BTC {70 EUR}
+  Assets:Cash
+2025-01-02T10:00:00Z * "move"
+  transfer_id: "m"
+  received: "2025-01-03T10:00:00Z"
+  Assets:A -1 BTC
+  Assets:B 1 BTC
+2025-01-04T10:00:00Z * "sale"
+  Assets:B -1 BTC {70 EUR} @ 100 EUR
+  Assets:Cash 100 EUR
+  Income:Gain
+"#;
+    let loaded = ledger.call_load(&mut store, src, "test.bean", false)?;
+    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+    let mut reference = None;
+    for _ in 0..4 {
+        let h =
+            session.call_from_entries_with_options(&mut store, &loaded.entries, &loaded.options)?;
+        let text = session.call_format(&mut store, h)?.unwrap();
+        assert_eq!(&text, reference.get_or_insert_with(|| text.clone()));
+        let checked = ledger.call_validate(&mut store, &text)?;
+        assert!(checked.valid, "{text}\n{:?}", checked.errors);
+        assert!(
+            text.contains("transfer_destination: Assets:B")
+                && text.contains("selector_currency: EUR")
+                && text.contains("-30 EUR"),
+            "{text}"
+        );
+        h.resource_drop(&mut store)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn booked_lot_merge_and_posting_flag_survive_session_export() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let (mut store, inst) = instantiate()?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    let source = r#"2024-01-01 open Assets:B BTC "FIFO"
+2024-01-01 open Assets:Cash EUR
+2024-01-01 open Income:Gain EUR
+2025-01-01T10:00:00Z * "first"
+  ! Assets:B 1 BTC {10 EUR}
+  Assets:Cash
+2025-01-02T10:00:00Z * "second"
+  Assets:B 1 BTC {70 EUR}
+  Assets:Cash
+2025-01-03T10:00:00Z * "sale"
+  Assets:B -1 BTC {*} @ 100 EUR
+  Assets:Cash 100 EUR
+  Income:Gain
+"#;
+    let loaded = ledger.call_load(&mut store, source, "test.bean", false)?;
+    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+    let held =
+        session.call_from_entries_with_options(&mut store, &loaded.entries, &loaded.options)?;
+    let export = session.call_format(&mut store, held)?.unwrap();
+    assert!(
+        export.contains("! Assets:B")
+            && export.contains("{40 EUR, *}")
+            && export.contains("-60 EUR"),
+        "{export}"
+    );
+    assert!(ledger.call_validate(&mut store, &export)?.valid);
+    held.resource_drop(&mut store)?;
+    Ok(())
+}
+
+#[test]
+fn financial_snapshots_rebook_host_entries_and_reject_invalid_timelines() -> Result<()> {
+    use rustledger::ledger::types::MetaValue;
+    if !component_built() {
+        return Ok(());
+    }
+    let (mut store, inst) = instantiate()?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    let source = r#"2024-01-01 open Assets:A BTC "FIFO"
+2024-01-01 open Assets:B BTC "FIFO"
+2024-01-01 open Assets:Cash EUR
+2024-01-01 open Income:Gain EUR
+2025-01-01T10:00:00Z * "purchase"
+  Assets:A 1 BTC {10 EUR}
+  Assets:Cash
+2025-01-02T10:00:00Z * "move"
+  transfer_id: "m"
+  received: "2025-01-03T10:00:00Z"
+  Assets:A -1 BTC
+  Assets:B 1 BTC
+2025-01-04T10:00:00Z * "sale"
+  Assets:B -1 BTC {} @ 100 EUR
+  Assets:Cash 100 EUR
+  Income:Gain
+2025-01-05T10:00:00Z price BTC 85 EUR
+"#;
+    let loaded = ledger.call_load(&mut store, source, "test.bean", false)?;
+    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+    let entries = loaded.entries;
+    let mut reversed = entries.clone();
+    reversed.reverse();
+    let good = session.call_from_entries_with_options(&mut store, &reversed, &loaded.options)?;
+    let canonical = session.call_format(&mut store, good)?.unwrap();
+    assert!(
+        canonical.contains("-90 EUR") && canonical.find("purchase") < canonical.find("sale"),
+        "{canonical}"
+    );
+    let mut duplicate = entries.clone();
+    duplicate.push(entries[entries.len() - 2].clone());
+    let mut no_receipt = entries.clone();
+    no_receipt.remove(entries.len() - 3);
+    let mut no_send = entries.clone();
+    no_send.remove(entries.len() - 4);
+    let mut wrong_day = entries.clone();
+    let Wit::Transaction(sale) = &mut wrong_day[entries.len() - 2] else {
+        panic!()
+    };
+    sale.date = "2024-12-30".into();
+    let mut bad_price = entries.clone();
+    let Some(Wit::Price(price)) = bad_price.last_mut() else {
+        panic!()
+    };
+    price
+        .meta
+        .user
+        .iter_mut()
+        .find(|(k, _)| k == "executed_at")
+        .unwrap()
+        .1 = MetaValue::Text("2025-01-05T10:00:00".into());
+    let mut invalid = vec![duplicate, no_send, no_receipt, wrong_day, bad_price];
+    let mut bad = entries.clone();
+    let Some(Wit::Open(open)) = bad.iter_mut().find(|e| matches!(e, Wit::Open(_))) else {
+        panic!()
+    };
+    open.booking = Some("AVERGAE".into());
+    invalid.push(bad);
+    for field in [
+        "date", "flag", "empty", "currency", "tag", "link", "key", "marker",
+    ] {
+        let mut bad = entries.clone();
+        let Some(Wit::Transaction(tx)) = bad.iter_mut().find(|e| matches!(e, Wit::Transaction(_)))
+        else {
+            panic!()
+        };
+        match field {
+            "date" => tx.date = "2025-01-01T10:00:00.000000002Z".into(),
+            "flag" => tx.flag = "!bad".into(),
+            "empty" => tx.flag.clear(),
+            "currency" => tx.postings[0].units.as_mut().unwrap().currency = "bad currency".into(),
+            "tag" => tx.tags.push("bad tag".into()),
+            "link" => tx.links.push("bad link".into()),
+            "key" => tx
+                .meta
+                .user
+                .push(("bad key".into(), MetaValue::Text("x".into()))),
+            "marker" => tx.meta.user.push((
+                "inferred_transfer_lots".into(),
+                MetaValue::Text("true".into()),
+            )),
+            _ => unreachable!(),
+        }
+        invalid.push(bad);
+    }
+    for bad in invalid {
+        let handle = session.call_from_entries_with_options(&mut store, &bad, &loaded.options)?;
+        let info = session.call_info(&mut store, handle)?;
+        assert!(
+            info.entries.is_empty() && !info.errors.is_empty(),
+            "{:?}",
+            info.errors
+        );
+        assert!(
+            session
+                .call_query(&mut store, handle, "BALANCES")?
+                .rows
+                .is_empty()
+        );
+        assert!(session.call_format(&mut store, handle)?.is_err());
+        assert!(
+            session
+                .call_returns(
+                    &mut store,
+                    handle,
+                    &["Assets:B".into()],
+                    &[],
+                    "EUR",
+                    "2025-12-31"
+                )?
+                .is_err()
+        );
+        assert!(
+            session
+                .call_budget(&mut store, handle, "2025-01-01", "2025-02-01", false, "")?
+                .is_err()
+        );
+        let builder = inst.rustledger_ledger_builder();
+        let q = builder.call_query_entries(&mut store, &bad, "BALANCES", false)?;
+        assert!(q.rows.is_empty() && !q.errors.is_empty());
+        assert!(
+            builder
+                .call_clamp(&mut store, &bad, "2025-01-01", "2025-02-01", false)?
+                .is_err()
+        );
+        handle.resource_drop(&mut store)?;
+    }
+    assert_eq!(session.call_format(&mut store, good)?.unwrap(), canonical);
+    good.resource_drop(&mut store)?;
+    Ok(())
+}
+
+#[test]
+fn global_booking_survives_typed_replay_and_session_export() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let (mut store, inst) = instantiate()?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    for (method, count, gain) in [
+        ("AVERAGE", 2, "-85"),
+        ("AVERAGE", 1, "-85"),
+        ("FIFO", 1, "-80"),
+        ("LIFO", 1, "-90"),
+    ] {
+        let source = format!(
+            r#"option "booking_method" "{method}"
+2024-01-01 open Assets:A BTC
+2024-01-01 open Assets:B BTC "FIFO"
+2024-01-01 open Assets:Cash EUR
+2024-01-01 open Income:Gain EUR
+2024-12-30T12:00:00Z * "first"
+  Assets:A 1 BTC {{20 EUR}}
+  Assets:Cash
+2025-01-01T10:00:00Z * "second"
+  Assets:A 1 BTC {{10 EUR}}
+  Assets:Cash
+2025-01-02T10:00:00Z * "move"
+  transfer_id: "m"
+  received: "2025-01-03T10:00:00Z"
+  Assets:A -{count} BTC
+  Assets:B {count} BTC
+2025-01-04T10:00:00Z * "sale"
+  Assets:B -1 BTC {{}} @ 100 EUR
+  Assets:Cash 100 EUR
+  Income:Gain
+"#
+        );
+        let loaded = ledger.call_load(&mut store, &source, "test.bean", false)?;
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let original = session.call_constructor(&mut store, &source)?;
+        let rebuilt =
+            session.call_from_entries_with_options(&mut store, &loaded.entries, &loaded.options)?;
+        for handle in [original, rebuilt] {
+            let info = session.call_info(&mut store, handle)?;
+            assert!(info.errors.is_empty(), "{method} {:?}", info.errors);
+            let text = session.call_format(&mut store, handle)?.unwrap();
+            assert!(
+                text.contains(&format!("option \"booking_method\" \"{method}\"")),
+                "{text}"
             );
+            let replay = ledger.call_load(&mut store, &text, "saved.bean", false)?;
+            assert!(replay.errors.is_empty(), "{text}\n{:?}", replay.errors);
+            for entries in [info.entries, replay.entries] {
+                let gains: Vec<_> = entries
+                    .iter()
+                    .filter_map(|row| match row {
+                        Wit::Transaction(t) => t
+                            .postings
+                            .iter()
+                            .find(|p| p.account == "Income:Gain")?
+                            .units
+                            .as_ref()
+                            .map(|u| u.number.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(gains, [gain], "{method} {count}");
+            }
+            handle.resource_drop(&mut store)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn expanded_pad_rebuilds_once_and_reopens_cleanly() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let (mut store, inst) = instantiate()?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    let source = "2024-01-01 open Assets:Cash\n2024-01-01 open Equity:Start\n2024-01-02 pad Assets:Cash Equity:Start\n2024-01-03 balance Assets:Cash 100 EUR\n";
+    let expanded = ledger.call_load(&mut store, source, "pad.bean", true)?;
+    assert!(expanded.errors.is_empty(), "{:?}", expanded.errors);
+    assert_eq!(expanded.entries.len(), 5);
+    let handle =
+        session.call_from_entries_with_options(&mut store, &expanded.entries, &expanded.options)?;
+    let info = session.call_info(&mut store, handle)?;
+    assert!(info.errors.is_empty(), "{:?}", info.errors);
+    assert_eq!(info.entries.len(), 4);
+    let text = session.call_format(&mut store, handle)?.unwrap();
+    assert!(!text.contains("Padding inserted"), "{text}");
+    let reopened = ledger.call_load(&mut store, &text, "saved.bean", true)?;
+    assert!(reopened.errors.is_empty(), "{:?}", reopened.errors);
+    assert_eq!(reopened.entries.len(), 5);
+    handle.resource_drop(&mut store)?;
+    Ok(())
+}
+
+#[test]
+fn session_info_keeps_nonblocking_validation_errors() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let source = "2024-01-01 open Assets:Cash EUR\n2024-01-02 * \"deposit\"\n  Assets:Cash 1 USD\n  Equity:Start -1 USD\n2024-01-03 balance Assets:Cash 1 EUR\n";
+    std::fs::write(dir.path().join("test.bean"), source)?;
+    let (mut store, inst) = instantiate_in(dir.path())?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    let loaded = ledger.call_load(&mut store, source, "test.bean", false)?;
+    let text = session.call_constructor(&mut store, source)?;
+    let file = session.call_from_file(&mut store, "/work/test.bean", false, &[])?;
+    let typed =
+        session.call_from_entries_with_options(&mut store, &loaded.entries, &loaded.options)?;
+    for handle in [text, file, typed] {
+        let info = session.call_info(&mut store, handle)?;
+        for code in ["E1001", "E2001", "E5002"] {
+            assert_eq!(
+                info.errors
+                    .iter()
+                    .filter(|e| e.code.as_deref() == Some(code))
+                    .count(),
+                1,
+                "{code} {:?}",
+                info.errors
+            );
+        }
+        let query = session.call_query(&mut store, handle, "BALANCES")?;
+        assert!(!query.rows.is_empty(), "{query:?}");
+        handle.resource_drop(&mut store)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn configured_checks_and_summary_accounts_survive_session_replay() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let (mut store, inst) = instantiate()?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    let header = r#"option "account_previous_balances" "Prior:Assets"
+option "account_previous_earnings" "Prior:Income"
+option "account_previous_conversions" "Prior:FX"
+option "account_current_earnings" "Now:Income"
+option "account_current_conversions" "Now:FX"
+option "account_unrealized_gains" "Open:Gains"
+option "conversion_currency" "EUR"
+plugin "beancount.plugins.unique_prices" "say \"hello\""
+"#;
+    let source = format!("{header}2025-01-01 price BTC 12 EUR\n2025-01-01 price BTC 14 EUR\n");
+    let loaded = ledger.call_load(&mut store, &source, "test.bean", false)?;
+    assert_eq!(loaded.options.checks.len(), 1);
+    let source_handle = session.call_constructor(&mut store, &source)?;
+    let typed =
+        session.call_from_entries_with_options(&mut store, &loaded.entries, &loaded.options)?;
+    for handle in [source_handle, typed] {
+        let info = session.call_info(&mut store, handle)?;
+        assert!(
+            info.errors
+                .iter()
+                .any(|e| e.code.as_deref() == Some("PLUGIN")),
+            "{:?}",
+            info.errors
+        );
+        assert_eq!(info.plugins.len(), 1);
+        let text = session.call_format(&mut store, handle)?.unwrap();
+        for line in header.lines() {
+            assert_eq!(text.matches(line).count(), 1, "{text}");
+        }
+        let replay = ledger.call_load(&mut store, &text, "saved.bean", false)?;
+        assert!(
+            replay
+                .errors
+                .iter()
+                .any(|e| e.code.as_deref() == Some("PLUGIN")),
+            "{:?}",
+            replay.errors
+        );
+        handle.resource_drop(&mut store)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unresolved_check_points_at_the_declaration() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let (mut store, inst) = instantiate()?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let source = "\n\n\n\n\n\n\nplugin \"unknown_check\"\n";
+    let loaded = ledger.call_load(&mut store, source, "test.bean", false)?;
+    assert!(
+        loaded
+            .errors
+            .iter()
+            .any(|e| e.code.as_deref() == Some("E8001") && e.line == Some(8)),
+        "{:?}",
+        loaded.errors
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_currency_settings_never_create_a_typed_snapshot() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (mut store, inst) = instantiate_in(dir.path())?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    let loaded = ledger.call_load(&mut store, "2025-01-01 price BTC 12 EUR\n", "a.bean", false)?;
+    for case in 0..8 {
+        let mut opts = loaded.options.clone();
+        let invalid = match case % 3 {
+            0 => vec![("EUR".into(), 1_000_001)],
+            1 => vec![("EUR".into(), 2), ("EUR".into(), 1)],
+            _ => vec![("bad X".into(), 2)],
+        };
+        match case {
+            0..=2 => opts.declared_precision = invalid,
+            3..=5 => opts.display_precision = invalid,
+            6 => opts.conversion_currency = Some("bad X".into()),
+            _ => opts.operating_currency = vec!["bad X".into()],
+        }
+        let held = session.call_from_entries_with_options(&mut store, &loaded.entries, &opts)?;
+        let info = session.call_info(&mut store, held)?;
+        assert!(
+            info.entries.is_empty() && !info.errors.is_empty(),
+            "case {case}"
+        );
+        assert!(
+            session
+                .call_query(&mut store, held, "PRINT")?
+                .rows
+                .is_empty()
+        );
+        assert!(session.call_format(&mut store, held)?.is_err());
+        held.resource_drop(&mut store)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn file_checks_survive_both_host_apis_and_typed_and_journal_replay() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let source = "2025-01-01 price BTC 12 EUR\n2025-01-01 price BTC 14 EUR\n";
+    std::fs::write(dir.path().join("test.bean"), source)?;
+    let (mut store, inst) = instantiate_in(dir.path())?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    let plugin = "beancount.plugins.unique_prices";
+    let host = [plugin.to_owned()];
+    let loaded = ledger.call_load_file(&mut store, "/work/test.bean", false, &host, false)?;
+    let file = session.call_from_file(&mut store, "/work/test.bean", false, &host)?;
+    let typed =
+        session.call_from_entries_with_options(&mut store, &loaded.entries, &loaded.options)?;
+    let journal = session.call_format(&mut store, file)?.unwrap();
+    assert_eq!(journal.matches(plugin).count(), 1);
+    let replay = session.call_constructor(&mut store, &journal)?;
+    for info in [
+        loaded,
+        session.call_info(&mut store, file)?,
+        session.call_info(&mut store, typed)?,
+        session.call_info(&mut store, replay)?,
+    ] {
+        assert_eq!(info.options.checks, vec![(plugin.to_string(), None)]);
+        assert_eq!(info.plugins.len(), 1);
+        assert_eq!(info.plugins[0].name, plugin);
+        assert_eq!(
+            info.errors
+                .iter()
+                .filter(|e| e.code.as_deref() == Some("PLUGIN"))
+                .count(),
+            1
+        );
+    }
+    for handle in [file, typed, replay] {
+        handle.resource_drop(&mut store)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unresolved_includes_and_invalid_costs_block_exports() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (mut store, inst) = instantiate_in(dir.path())?;
+    let ledger = inst.rustledger_ledger_ledger();
+    let session = ledger.session();
+    for (body, code) in [
+        ("include \"early.bean\"\n", "E0001"),
+        (
+            "2025-01-02 * \"buy\"\n  Assets:A 1 BTC {-10 EUR}\n  Assets:Cash\n",
+            "E4005",
+        ),
+        (
+            "2025-01-02 * \"buy\"\n  Assets:A 0 BTC {10 EUR}\n  Assets:Cash\n",
+            "E4006",
+        ),
+    ] {
+        let src = format!("2025-01-01 open Assets:A\n2025-01-01 open Assets:Cash\n{body}");
+        std::fs::write(dir.path().join("a.bean"), &src)?;
+        let text = session.call_constructor(&mut store, &src)?;
+        let file = session.call_from_file(&mut store, "/work/a.bean", false, &[])?;
+        for handle in [text, file] {
+            let info = session.call_info(&mut store, handle)?;
+            assert!(
+                info.entries.is_empty()
+                    && info.errors.iter().any(|e| e.code.as_deref() == Some(code)),
+                "{:?}",
+                info.errors
+            );
+            assert!(
+                session
+                    .call_query(&mut store, handle, "PRINT")?
+                    .rows
+                    .is_empty()
+            );
+            assert!(session.call_format(&mut store, handle)?.is_err());
+            handle.resource_drop(&mut store)?;
         }
     }
     Ok(())

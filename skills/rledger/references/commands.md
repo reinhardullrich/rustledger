@@ -66,6 +66,13 @@ rledger check --exclude-rules E2001 ledger.beancount
 rledger check --native-plugin auto_accounts ledger.beancount
 ```
 
+## assign-ids
+
+Use `rledger assign-ids journal.bean --output with-ids.bean` to save missing
+permanent IDs for timed entries in a new copy. Review the copy and run
+`rledger check with-ids.bean` before adopting it. Keep saved IDs through edits.
+Process included files separately.
+
 ## query
 
 ```bash
@@ -189,7 +196,7 @@ included, unless a fail flag is given), 1 on a finding under a fail flag, and
 | `rledger lint closed-nonempty FILE` | accounts closed with a non-zero balance |
 | `rledger lint control-chars FILE` | control characters in strings and comments |
 | `rledger lint transfers FILE` | likely unlinked transfer pairs; `--apply` writes `^xfer-...` links into the files |
-| `rledger lint linked-transit --link-prefix xfer- --account Assets:Transit FILE` | linked transfer legs that do not match; `--fail-on mismatch,missing` |
+| `rledger lint linked-transit --link-prefix xfer- --account Assets:Clearing FILE` | linked transfer legs that do not match; `--fail-on mismatch,missing` |
 | `rledger lint cross-group --group A=Assets:A,Income:A --group B=Assets:B FILE` | transactions spanning groups; `--fail-on-findings` |
 
 `lint transfers` also takes `--min-confidence` and `--date-window`. Amounts must match exactly. Preview before `--apply`.

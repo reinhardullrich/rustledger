@@ -424,6 +424,7 @@ mod tests {
     #[test]
     fn test_format_cost_spec_per_unit() {
         let spec = CostSpec {
+            origin: None,
             number: Some(crate::CostNumber::PerUnit {
                 value: dec!(150.00),
             }),
@@ -441,6 +442,7 @@ mod tests {
     #[test]
     fn test_format_cost_spec_total() {
         let spec = CostSpec {
+            origin: None,
             number: Some(crate::CostNumber::Total {
                 value: dec!(1500.00),
             }),
@@ -458,6 +460,7 @@ mod tests {
     #[test]
     fn test_format_cost_spec_with_date() {
         let spec = CostSpec {
+            origin: None,
             number: Some(crate::CostNumber::PerUnit {
                 value: dec!(150.00),
             }),
@@ -475,6 +478,7 @@ mod tests {
     #[test]
     fn test_format_cost_spec_with_label() {
         let spec = CostSpec {
+            origin: None,
             number: Some(crate::CostNumber::PerUnit {
                 value: dec!(150.00),
             }),
@@ -492,6 +496,7 @@ mod tests {
     #[test]
     fn test_format_cost_spec_with_merge() {
         let spec = CostSpec {
+            origin: None,
             number: Some(crate::CostNumber::PerUnit {
                 value: dec!(150.00),
             }),
@@ -509,6 +514,7 @@ mod tests {
     #[test]
     fn test_format_cost_spec_all_fields() {
         let spec = CostSpec {
+            origin: None,
             number: Some(crate::CostNumber::PerUnit {
                 value: dec!(150.00),
             }),
@@ -526,6 +532,7 @@ mod tests {
     #[test]
     fn test_format_cost_spec_empty() {
         let spec = CostSpec {
+            origin: None,
             number: None,
             currency: None,
             date: None,
@@ -1189,6 +1196,7 @@ mod tests {
             account: "Assets:Brokerage".into(),
             units: Some(IncompleteAmount::Complete(Amount::new(dec!(10), "AAPL"))),
             cost: Some(Box::new(CostSpec {
+                origin: None,
                 number: Some(crate::CostNumber::PerUnit {
                     value: dec!(150.00),
                 }),

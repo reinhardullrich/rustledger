@@ -52,6 +52,7 @@ fn in_memory(args: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
     run_with_writer(
         parsed.file.as_ref().expect("file"),
+        parsed.timezone.as_deref(),
         parsed.report.as_ref().expect("report"),
         false,
         true,

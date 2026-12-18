@@ -137,19 +137,7 @@ use rustledger_core::{Account, BookingMethod, Commodity, Currency, Directive, In
 use rustledger_parser::{SYNTHESIZED_FILE_ID, Spanned};
 use std::collections::BTreeSet;
 
-/// Account state for tracking lifecycle.
-#[derive(Debug, Clone)]
-struct AccountState {
-    /// Date opened.
-    opened: NaiveDate,
-    /// Date closed (if closed).
-    closed: Option<NaiveDate>,
-    /// Allowed currencies (empty = any).
-    currencies: FxHashSet<rustledger_core::Currency>,
-    /// Booking method for this account (from `open` directive).
-    /// Used by `update_inventories()` for lot matching during validation.
-    booking: BookingMethod,
-}
+use rustledger_core::AccountState;
 
 /// Validation options.
 #[non_exhaustive]
@@ -695,7 +683,7 @@ pub struct LedgerState {
     /// regular plugins produced — beancount validates what its plugins
     /// produce, so an `open`, `close`, `pad` or `balance` renamed or inserted
     /// by a plugin is judged under its final name (#2648, #2651).
-    pub(crate) early_accounts: FxHashMap<Account, (NaiveDate, Option<NaiveDate>)>,
+    pub(crate) early_accounts: rustledger_core::AccountTable,
     /// Account errors (E1001 / E1003 / E1005) the early phase found on a
     /// transaction's postings, keyed by the transaction's source identity
     /// `(file_id, span)`, HELD rather than reported.
@@ -1131,14 +1119,15 @@ fn validate_phase_inner<D: ValidatableDirective>(
         let error_count_before = errors.len();
         match (phase, d.directive()) {
             (Phase::Early, Directive::Open(open)) => {
-                state
-                    .early_accounts
-                    .entry(open.account.clone())
-                    .or_insert((open.date, None));
+                let _ = AccountState::open(
+                    &mut state.early_accounts,
+                    open,
+                    state.options.default_booking_method,
+                );
             }
             (Phase::Early, Directive::Close(close)) => {
-                if let Some((_, closed @ None)) = state.early_accounts.get_mut(&close.account) {
-                    *closed = Some(close.date);
+                if let Some(state) = state.early_accounts.get_mut(&close.account) {
+                    let _ = state.close(close.date);
                 }
             }
             (Phase::Late, Directive::Open(open)) => {
@@ -4414,9 +4403,15 @@ mod tests {
                 }
                 let open = Open::new(date(2024, 1, 1 + k % 20), format!("Assets:A{k}").as_str());
                 let closed = (k % 7 == 0).then(|| date(2024, 3, 1));
-                state
-                    .early_accounts
-                    .insert(open.account.clone(), (open.date, closed));
+                state.early_accounts.insert(
+                    open.account.clone(),
+                    crate::AccountState {
+                        opened: open.date,
+                        closed,
+                        currencies: Default::default(),
+                        booking: rustledger_core::BookingMethod::default(),
+                    },
+                );
             }
             state
         };

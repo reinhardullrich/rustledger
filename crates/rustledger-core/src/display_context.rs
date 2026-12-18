@@ -541,6 +541,8 @@ impl OutputSurface {
 /// win over inferred precision regardless of the policy.
 #[derive(Debug, Clone, Default)]
 pub struct DisplayContext {
+    /// Calendar used for rendering acquisition instants in a report.
+    pub reporting_zone: Option<jiff::tz::TimeZone>,
     /// Per-currency observed decimal-place distributions.
     distributions: Distributions,
 

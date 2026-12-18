@@ -5,7 +5,7 @@
 
 use parking_lot::RwLock;
 use rustledger_core::{Directive, PriceAnnotation};
-use rustledger_loader::{Ledger, LoadOptions, Loader, process};
+use rustledger_loader::{Ledger, LoadOptions, Loader, process_for_diagnostics};
 use rustledger_parser::Spanned;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -334,7 +334,10 @@ impl LedgerState {
                 // LOAD error; taken out, the ledger's load errors are exactly
                 // the include failures [`Self::load_errors`] publishes.
                 drop(raw.take_parse_errors());
-                process(raw, &options).map(|ledger| (ledger, raw_directives))
+                // Keep the include graph even if an invalid timeline prevents
+                // booking. Diagnostics can then overlay fixes in any file.
+                let ledger = process_for_diagnostics(raw, &options)?;
+                Ok((ledger, raw_directives))
             });
         match loaded {
             Ok((ledger, raw_directives)) => {

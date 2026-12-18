@@ -113,6 +113,7 @@ pub enum Token<'src> {
     /// read, by `parse_date_token`, as beancount decides it when its lexer
     /// builds the date.
     #[regex(r"[0-9]{4,}[-/][0-9]+[-/][0-9]+")]
+    #[regex(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:", lex_instant)]
     Date(&'src str),
 
     /// A number with optional thousands separators and decimals.
@@ -577,6 +578,29 @@ fn find_either(bytes: &[u8], from: usize, a: u8, b: u8) -> Option<usize> {
         .map(|n| at + n)
 }
 
+// Only a directive header may carry a timestamp. Never truncate an
+// acquisition date, assertion or metadata value to a day by accident.
+fn lex_instant<'s>(lex: &mut Lex<'s>) -> Result<&'s str, ()> {
+    let n = lex
+        .remainder()
+        .bytes()
+        .take_while(|c| c.is_ascii_digit() || matches!(*c, b'Z' | b':' | b'.' | b'+' | b'-'))
+        .count();
+    lex.bump(n);
+    if lex.remainder().starts_with('[') {
+        let zone = lex.remainder().split_ascii_whitespace().next().ok_or(())?;
+        if !zone.ends_with(']') {
+            return Err(());
+        }
+        lex.bump(zone.len());
+    }
+    let at = lex.span().start;
+    if at != 0 && !lex.source()[..at].ends_with(['\n', '\r', '\u{feff}']) {
+        return Err(());
+    }
+    Ok(lex.slice())
+}
+
 /// `Number`'s rule after its `[0-9]+(\.[0-9]*)?` branch: the
 /// `[0-9]{1,3}(,[0-9]{3})*(\.[0-9]*)?` branch, when it is longer. It is only
 /// longer with at least one group, so only after a run of one to three digits
@@ -1033,6 +1057,9 @@ fn lex_fast<const TEXT: bool>(source: &str, at: usize) -> Option<(Token<'_>, usi
         // date, when there is one, is the longer match.
         b'0'..=b'9' => {
             if let Some(end) = iso_date_end(bytes, at) {
+                if bytes.get(end) == Some(&b'T') {
+                    return None;
+                }
                 return Some((Token::Date(text::<TEXT>(source, at, end)), end));
             }
             let digits_end = skip_fast(bytes, at + 1, DIGIT);

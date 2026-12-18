@@ -53,6 +53,8 @@ pub struct LoadResult {
     pub directive_lines: Vec<u32>,
     pub line_lookup: LineLookup,
     pub errors: Vec<Error>,
+    /// Nonblocking validation findings for session info, separate from query errors.
+    pub validation_errors: Vec<Error>,
     /// Parallel to `errors`: whether the error stops a query over the source
     /// from answering: a parse error or a booking failure
     /// ([`rustledger_loader::LedgerError::blocks_queries`], the rule the
@@ -120,12 +122,20 @@ impl LoadResult {
 
 /// Parse and interpolate source, returning directives with line numbers.
 pub fn load_source(source: &str) -> LoadResult {
+    process_source(source, false)
+}
+
+/// Run the same booking and validation gate as a file query. Full diagnostic
+/// loads validate separately with the caller's document base.
+pub fn load_query_source(source: &str) -> LoadResult {
+    process_source(source, true)
+}
+
+fn process_source(source: &str, validate: bool) -> LoadResult {
     let lookup = LineLookup::new(source);
 
-    // Parse once to recover the declared `include` paths for the DTO. The
-    // string surface has no real filesystem, so we cannot resolve includes; we
-    // stub each as an empty file in the VFS below to preserve the historical
-    // "list includes, don't resolve, don't error" contract.
+    // Keep include paths and locations for diagnostics even though
+    // this single-source VFS cannot supply the referenced journals.
     let parse_result = parse_beancount(source);
     let includes: Vec<Include> = parse_result
         .includes
@@ -136,22 +146,12 @@ pub fn load_source(source: &str) -> LoadResult {
         })
         .collect();
 
-    // Route the string through the SAME canonical pipeline as `load_file`
-    // (`sort → synth → book → regular → finalize`) via an in-memory VFS, rather
-    // than re-implementing a partial loader here. This keeps source loads in
-    // lock-step with the native loader: file-declared regular plugins
-    // (`rename_accounts`, `split_expenses`, `currency_accounts`, …) and the
-    // date sort now run, and any future pipeline phase reaches the FFI for free.
-    // `validate: false` preserves this surface's load-only error contract
-    // (booking errors surface; semantic validation is `ledger.validate`'s job).
-    // The stream Early runs on is kept for that validation, so it gives each
-    // phase the stream the validating loader gives it (#3001).
     let mut vfs = rustledger_loader::VirtualFileSystem::new();
     // Named `<string>`, as beancount's `load_string` names an in-memory
     // source: the name a query's `filename` column reports (#2825).
     vfs.add_file("<string>", source);
     let load_opts = rustledger_loader::LoadOptions {
-        validate: false,
+        validate,
         retain_pre_booking_directives: true,
         ..Default::default()
     };
@@ -169,7 +169,7 @@ pub fn load_source(source: &str) -> LoadResult {
         .map_err(|e| e.to_string())
         .and_then(|mut raw| {
             parse_errors = parse_errors_of(&mut raw);
-            rustledger_loader::process(raw, &load_opts).map_err(|e| e.to_string())
+            rustledger_loader::process_for_diagnostics(raw, &load_opts).map_err(|e| e.to_string())
         }) {
         Ok(ledger) => ledger,
         Err(e) => {
@@ -187,6 +187,7 @@ pub fn load_source(source: &str) -> LoadResult {
                 directive_lines: Vec::new(),
                 line_lookup: lookup,
                 errors: vec![Error::new(e).validate_phase()],
+                validation_errors: vec![],
                 // Nothing was loaded, so a query has nothing to answer from.
                 error_blocks_queries: vec![true],
                 error_restates_e3002: vec![false],
@@ -253,31 +254,12 @@ pub fn load_source(source: &str) -> LoadResult {
         directives.push(spanned.value.clone());
     }
 
-    // The string surface has no filesystem, so declared `include` paths cannot
-    // be resolved. Drop the resulting resolution failures (file-not-found /
-    // glob no-match) for declared includes, preserving the "list includes,
-    // don't resolve, don't error" contract uniformly for literal AND glob
-    // paths (a literal VFS stub can't match a glob pattern). The includes stay
-    // listed in the DTO; only their resolution errors are suppressed. The
-    // filter is targeted — a parse-phase error that both names a declared
-    // include path and reports a resolution failure — so it never masks a real
-    // syntax error in the source itself. Path separators are normalized to `/`
-    // on both sides: the loader renders paths via `Path::display()`, which uses
-    // `\` on Windows, while declared include paths use `/`.
-    let normalized_includes: Vec<String> =
-        includes.iter().map(|i| i.path.replace('\\', "/")).collect();
+    // Keep include diagnostics even on a string-only surface. The host
+    // must supply all inputs before the engine can certify a snapshot.
     let kept: Vec<&rustledger_loader::LedgerError> = parse_errors
         .iter()
         .chain(&ledger.errors)
-        .filter(|e| {
-            if e.phase != "parse"
-                || !(e.message.contains("not found") || e.message.contains("does not match"))
-            {
-                return true;
-            }
-            let msg = e.message.replace('\\', "/");
-            !normalized_includes.iter().any(|p| msg.contains(p))
-        })
+        .filter(|e| !e.is_validation_finding() || e.blocks_queries())
         .collect();
     let errors: Vec<Error> = kept.iter().copied().map(ledger_error_to_ffi).collect();
     let error_blocks_queries: Vec<bool> = kept.iter().map(|e| e.blocks_queries()).collect();
@@ -301,7 +283,7 @@ pub fn load_source(source: &str) -> LoadResult {
         rustledger_loader::plugins_in_run_order(&ledger.plugins, &ledger.source_map)
             .into_iter()
             .map(|p| Plugin {
-                name: p.name.clone(),
+                name: p.declared_name(),
                 config: p.config.clone(),
             })
             .collect();
@@ -318,6 +300,16 @@ pub fn load_source(source: &str) -> LoadResult {
         directive_lines,
         line_lookup: lookup,
         errors,
+        validation_errors: ledger
+            .errors
+            .iter()
+            .filter(|e| {
+                e.is_validation_finding()
+                    && !e.blocks_queries()
+                    && !rustledger_validate::is_advisory_only_code(&e.code)
+            })
+            .map(ledger_error_to_ffi)
+            .collect(),
         error_blocks_queries,
         error_restates_e3002,
         query_refusal,
@@ -372,6 +364,7 @@ pub fn build_ledger_options(
         display_precision: display.resolved_precisions().into_iter().collect(),
         declared_precision: options.display_precision.clone().into_iter().collect(),
         raw_plugins: options.raw_plugins(),
+        checks: options.declared_checks.clone(),
         render_commas: options.render_commas,
         account_rounding: options.account_rounding.clone(),
         // LEAF names under the equity root, exactly as beancount's options
@@ -550,7 +543,7 @@ pub fn load_file_with_fs(
         .load(path)
         .map_err(|e| format!("Failed to load file: {e}"))?;
     let parse_errors = parse_errors_of(&mut raw);
-    let ledger = rustledger_loader::process(raw, &options)
+    let ledger = rustledger_loader::process_for_diagnostics(raw, &options)
         .map_err(|e| format!("Failed to load file: {e}"))?;
 
     // Directives + their line numbers / originating files (multi-file).
@@ -586,7 +579,7 @@ pub fn load_file_with_fs(
     let (findings, load_errors): (Vec<_>, Vec<_>) = parse_errors
         .iter()
         .chain(&ledger.errors)
-        .partition(|e| e.is_validation_finding());
+        .partition(|e| e.is_validation_finding() && !e.blocks_queries());
     let errors: Vec<Error> = load_errors
         .iter()
         .copied()
@@ -615,7 +608,7 @@ pub fn load_file_with_fs(
         rustledger_loader::plugins_in_run_order(&ledger.plugins, &ledger.source_map)
             .into_iter()
             .map(|p| Plugin {
-                name: p.name.clone(),
+                name: p.declared_name(),
                 config: p.config.clone(),
             })
             .collect();
@@ -725,7 +718,7 @@ fn parse_errors_of(raw: &mut rustledger_loader::LoadResult) -> Vec<rustledger_lo
 /// as its `parse-error-count`, so non-parse diagnostics must not be reported
 /// as `"parse"`. (Whether an error blocks queries is carried separately, in
 /// [`LoadResult::error_blocks_queries`].)
-fn ledger_error_to_ffi(e: &rustledger_loader::LedgerError) -> Error {
+pub fn ledger_error_to_ffi(e: &rustledger_loader::LedgerError) -> Error {
     let mut err = Error::new(e.message.clone());
     if !e.code.is_empty() {
         err.code = Some(e.code.clone());
@@ -776,16 +769,15 @@ fn ledger_error_to_ffi(e: &rustledger_loader::LedgerError) -> Error {
 #[must_use]
 pub fn apply_plugins(
     plugin_names: &[&str],
-    mut directives: Vec<Directive>,
-    mut directive_lines: Vec<u32>,
-    mut directive_files: Vec<String>,
+    directives: Vec<Directive>,
+    directive_lines: Vec<u32>,
+    directive_files: Vec<String>,
     errors: &mut Vec<Error>,
     options: &LedgerOptions,
     source_map: &rustledger_loader::SourceMap,
 ) -> (Vec<Directive>, Vec<u32>, Vec<String>) {
     use rustledger_plugin::{
         NativePluginRegistry, PluginInput, PluginOptions, directive_to_wrapper,
-        wrapper_to_directive_with,
     };
 
     if plugin_names.is_empty() || errors.iter().any(Error::is_error) {
@@ -845,7 +837,6 @@ pub fn apply_plugins(
             config: None,
         };
 
-        let input_dirs = input.directives.clone();
         let output = plugin.process(input);
 
         // As the loader records a declared plugin's errors (code `PLUGIN`,
@@ -856,37 +847,12 @@ pub fn apply_plugins(
             ))
         }));
 
-        // Validate the op set against the shared contract (the same coverage
-        // check the loader pipeline runs). On violation, record it — naming the
-        // plugin, since this surface runs a caller-supplied list — and keep the
-        // directives as-is rather than materializing a malformed op set.
-        if let Err(msg) = rustledger_plugin::validate_op_coverage(directives.len(), &output.ops) {
-            errors.push(Error::new(format!("plugin '{plugin_name}': {msg}")));
-            continue;
+        if let Err(message) = rustledger_plugin::validate_read_only(directives.len(), &output.ops) {
+            errors.push(ledger_error_to_ffi(&rustledger_loader::plugin_write_error(
+                plugin_name,
+                message,
+            )));
         }
-
-        let mut new_directives = Vec::new();
-        let mut new_lines = Vec::new();
-        let mut new_files = Vec::new();
-        for op in &output.ops {
-            let wrapper = match op {
-                rustledger_plugin::PluginOp::Keep(i) => input_dirs.get(*i).cloned(),
-                rustledger_plugin::PluginOp::Modify(_, w)
-                | rustledger_plugin::PluginOp::Insert(w) => Some(w.clone()),
-                rustledger_plugin::PluginOp::Delete(_) => None,
-            };
-            if let Some(wrapper) = wrapper
-                && let Ok(directive) =
-                    wrapper_to_directive_with(&wrapper, options.use_total_cost_lot_matching)
-            {
-                new_directives.push(directive);
-                new_lines.push(wrapper.lineno.unwrap_or(0));
-                new_files.push(wrapper.filename.unwrap_or_else(|| "<plugin>".to_string()));
-            }
-        }
-        directives = new_directives;
-        directive_lines = new_lines;
-        directive_files = new_files;
     }
     (directives, directive_lines, directive_files)
 }
@@ -1153,13 +1119,10 @@ mod plugin_options_tests {
             &rustledger_loader::SourceMap::new(),
         );
 
-        assert!(
-            out.len() > before,
-            "check_drained must add a balance assertion for the closed \
-             `Actifs:` account; unchanged output means the renamed root was \
-             not recognized as balance-sheet, so the ledger's names never \
-             reached the plugin",
-        );
+        assert_eq!(out.len(), before);
+        // Only a plugin that recognized the custom root attempts a balance.
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("read-only"));
     }
 
     #[test]
@@ -1228,13 +1191,14 @@ mod plugin_options_tests {
                 &crate::types::output::LedgerOptions::default(),
                 &rustledger_loader::SourceMap::new(),
             );
-            out.len() > n
+            assert_eq!(out.len(), n);
+            errors.iter().any(|e| e.message.contains("read-only"))
         };
         let mut warning = Error::new("a ledger plugin's notice").validate_phase();
         warning.severity = "warning".to_string();
         assert!(
             run(warning),
-            "a warning must not stop the host's plugins: check_drained added nothing"
+            "a warning must not stop the host's plugins: expected a refused edit"
         );
         assert!(
             !run(Error::new("a parse error")),
@@ -1284,7 +1248,7 @@ option \"use_total_cost_lot_matching\" \"TRUE\"
 
     /// A consistent sale survives the plugin with either input setting.
     #[test]
-    fn test_apply_plugins_converts_a_stated_total_by_the_option() {
+    fn test_read_only_plugins_preserve_stated_totals_for_either_option() {
         let loaded = load_source(STATED_TOTAL_LEDGER);
         assert!(
             loaded.errors.is_empty(),
@@ -1312,12 +1276,11 @@ option \"use_total_cost_lot_matching\" \"TRUE\"
             (out.iter().any(is_sale), errors)
         };
 
-        let (kept, errors) = run(true);
-        assert!(kept, "on: the sale must survive the plugin");
-        assert!(errors.is_empty(), "on: {:?}", messages(&errors));
-
-        let (kept, errors) = run(false);
-        assert!(kept);
-        assert!(errors.is_empty(), "{:?}", messages(&errors));
+        for option in [true, false] {
+            let (kept, errors) = run(option);
+            assert!(kept);
+            assert_eq!(errors.len(), 1, "{:?}", messages(&errors));
+            assert!(errors[0].message.contains("read-only"));
+        }
     }
 }

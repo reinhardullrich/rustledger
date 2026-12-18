@@ -169,6 +169,17 @@ pub enum ProcessError {
     #[error(transparent)]
     Load(#[from] LoadError),
 
+    /// A fatal timeline error with the original directive's source coordinates.
+    #[error("booking error: {place}: {}", .diagnostic.message)]
+    Timeline {
+        /// Printable file and line, or the date for a synthetic entry.
+        place: String,
+        /// The finding for structured clients.
+        diagnostic: Box<LedgerError>,
+        /// Findings already collected before the fatal movement.
+        earlier: Vec<LedgerError>,
+    },
+
     /// Booking/interpolation error.
     #[error("booking error: {message}")]
     Booking {
@@ -229,6 +240,9 @@ pub struct BalanceDiscrepancy {
 /// equivalent to the tuple returned by Python's `loader.load_file()`.
 #[derive(Debug)]
 pub struct Ledger {
+    // When booking needs adjustments or a projection changes dates, retain
+    // the UTC adjustments only. Never run the planner on local dates.
+    frozen_pads: Option<Vec<Directive>>,
     /// Processed directives in source-faithful form: sorted by date,
     /// booked (cost specs resolved, interpolations applied), and
     /// plugin-rewritten. **`Pad` directives remain as `Pad`**; they
@@ -249,7 +263,7 @@ pub struct Ledger {
     ///
     /// The two views are derived from the same source; there is no
     /// drift possible because [`Ledger::balance_view`] is a pure
-    /// function of `self.directives`.
+    /// function of the booked entries and their original adjustments.
     pub directives: Vec<Spanned<Directive>>,
     /// Options parsed from the file.
     pub options: Options,
@@ -330,9 +344,7 @@ impl Ledger {
     /// Whether a query or report over this ledger refuses to answer: one of
     /// its errors blocks queries ([`LedgerError::blocks_queries`]: a parse
     /// error, a file that could not be read or decrypted, a booking failure)
-    /// or a rejected option would change its figures
-    /// ([`Options::query_refusal`]: an invalid `booking_method` whose ledger
-    /// is booked with a method other than the one it asked for, #2911).
+    /// or a rejected booking method or account mapping would change its figures.
     ///
     /// The whole rule, for every surface that answers queries over a loaded
     /// ledger, so none of them can apply half of it.
@@ -341,11 +353,21 @@ impl Ledger {
         self.errors.iter().any(LedgerError::blocks_queries) || self.query_refusal().is_some()
     }
 
-    /// The reason a rejected option stops queries over this ledger, as an
-    /// error a surface can list beside its other errors: the refusal message
-    /// of [`Options::query_refusal`], at the option's line, flagged so
-    /// [`LedgerError::blocks_queries`] holds for it. `None` when no option
-    /// refuses.
+    fn mapping_refuses(&self, warning: &crate::OptionWarning) -> bool {
+        // Only the main journal sets account mappings. Included settings
+        // still report their own errors at their original locations.
+        warning.blocks_queries()
+            && !warning.site.as_ref().is_some_and(|site| {
+                self.source_map
+                    .files()
+                    .iter()
+                    .skip(1)
+                    .any(|file| file.path == Path::new(&site.file))
+            })
+    }
+
+    /// The first blocking option diagnostic. A rejected booking method
+    /// takes priority because its message explains which method was used.
     ///
     /// For surfaces that report only `errors`, not the option warnings: the
     /// E7002 itself is on `options.warnings`, so a surface listing both must
@@ -353,7 +375,16 @@ impl Ledger {
     /// [`Self::query_option_errors`], which does that.
     #[must_use]
     pub fn query_refusal(&self) -> Option<LedgerError> {
-        let rejected = self.options.query_refusal(self.booking_method)?;
+        let Some(rejected) = self.options.query_refusal(self.booking_method) else {
+            let warning = self
+                .options
+                .warnings
+                .iter()
+                .find(|w| self.mapping_refuses(w))?;
+            let mut diagnostic = option_diagnostic(warning);
+            diagnostic.option_refusal = true;
+            return Some(diagnostic);
+        };
         let mut err = LedgerError::error(
             "E7002",
             rejected.query_refusal_message(&self.booking_method.to_string()),
@@ -391,6 +422,9 @@ impl Ledger {
     #[must_use]
     pub fn query_option_errors(&self) -> Vec<LedgerError> {
         let mut errors = option_warnings_to_errors(&self.options.warnings);
+        for (error, warning) in errors.iter_mut().zip(&self.options.warnings) {
+            error.option_refusal = self.mapping_refuses(warning);
+        }
         if let (Some(rejected), Some(refusal)) = (
             self.options.query_refusal(self.booking_method),
             self.query_refusal(),
@@ -485,6 +519,13 @@ impl Ledger {
             !booked.iter().any(|d| matches!(d, Directive::Transaction(t) if rustledger_booking::is_synthesized_pad(t))),
             "balance_view called on a Ledger whose directives already contain synth pad transactions",
         );
+        if let Some(pads) = &self.frozen_pads {
+            return rustledger_booking::merge_padding_into_sorted(
+                booked,
+                pads.clone(),
+                Directive::date,
+            );
+        }
         rustledger_booking::merge_with_padding_owned(booked, self.options.padding())
     }
 }
@@ -528,25 +569,24 @@ impl Ledger {
 /// [`Options::set_scoped_at`]: crate::Options::set_scoped_at
 #[must_use]
 pub fn option_warnings_to_errors(warnings: &[crate::OptionWarning]) -> Vec<LedgerError> {
-    warnings
-        .iter()
-        .map(|w| {
-            let err = if w.is_error() {
-                LedgerError::error(w.code, w.message.clone())
-            } else {
-                LedgerError::warning(w.code, w.message.clone())
-            }
-            .with_phase(w.phase());
-            match &w.site {
-                Some(site) => err.with_location(ErrorLocation {
-                    file: std::path::PathBuf::from(&site.file),
-                    line: site.line,
-                    column: 1,
-                }),
-                None => err,
-            }
-        })
-        .collect()
+    warnings.iter().map(option_diagnostic).collect()
+}
+
+fn option_diagnostic(w: &crate::OptionWarning) -> LedgerError {
+    let err = if w.is_error() {
+        LedgerError::error(w.code, w.message.clone())
+    } else {
+        LedgerError::warning(w.code, w.message.clone())
+    }
+    .with_phase(w.phase());
+    match &w.site {
+        Some(site) => err.with_location(ErrorLocation {
+            file: std::path::PathBuf::from(&site.file),
+            line: site.line,
+            column: 1,
+        }),
+        None => err,
+    }
 }
 
 /// Unified error type for ledger processing.
@@ -600,6 +640,8 @@ pub struct LedgerError {
     /// Whether the validator reported this. See
     /// [`Self::is_validation_finding`].
     validation_finding: bool,
+    // Preserve the validator's presentation details for editor clients.
+    validation_details: Option<Box<(rustledger_core::NaiveDate, Option<String>)>>,
 }
 
 /// Error severity level.
@@ -626,6 +668,13 @@ pub struct ErrorLocation {
 }
 
 impl LedgerError {
+    /// Date and optional context for a validation diagnostic in an editor.
+    pub fn validation_details(&self) -> Option<(rustledger_core::NaiveDate, Option<&str>)> {
+        self.validation_details
+            .as_deref()
+            .map(|(day, ctx)| (*day, ctx.as_deref()))
+    }
+
     /// Create a new error with the given phase.
     pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
@@ -643,6 +692,7 @@ impl LedgerError {
             load_error: false,
             option_refusal: false,
             validation_finding: false,
+            validation_details: None,
             restates_e3002: false,
         }
     }
@@ -664,6 +714,7 @@ impl LedgerError {
             load_error: false,
             option_refusal: false,
             validation_finding: false,
+            validation_details: None,
             restates_e3002: false,
         }
     }
@@ -697,7 +748,7 @@ impl LedgerError {
     /// as beancount reports one, and it is no longer only a finding about
     /// the ledger as written ([`Self::is_validation_finding`]): booking left
     /// the transaction out.
-    const fn mark_booking_refusal(&mut self) {
+    pub(crate) const fn mark_booking_refusal(&mut self) {
         self.booking_failure = true;
         self.validation_finding = false;
     }
@@ -754,25 +805,32 @@ impl LedgerError {
         self
     }
 
-    /// Whether this error stops a query over the ledger from answering: a
-    /// load error that blocks ([`LoadError::blocks_queries`]: a parse error,
-    /// a decryption failure, an I/O error other than not-found), a booking
-    /// failure ([`Self::is_booking_failure`]), or the refusal
-    /// [`Ledger::query_refusal`] makes for a rejected `booking_method`. Every
-    /// failed transaction balance also blocks figures.
-    /// Other errors, including the other load errors (an include of a missing
-    /// file, an include cycle, ...), other validation errors and plugin errors, are
-    /// reported beside the rows.
-    ///
-    /// The rule for every file-based query surface (#2861); see
-    /// [`LoadError::blocks_queries`] for the rule and where it differs from
-    /// `bean-query`.
+    /// Whether this error stops a query over the ledger from answering:
+    /// incomplete input, booking or plugin write refusal, or an invalid
+    /// transaction balance, price or cost. Other findings accompany rows.
     #[must_use]
     pub const fn blocks_queries(&self) -> bool {
         self.blocking_load
+            || matches!(self.code.as_bytes(), b"PLUGIN_WRITE")
             || self.booking_failure
             || self.option_refusal
-            || (self.validation_finding && matches!(self.code.as_bytes(), b"E3001" | b"E4004"))
+            || (self.validation_finding && Self::validation_blocks_queries(self.code.as_str()))
+    }
+
+    /// The same rule for adapters running the validation session separately.
+    #[must_use]
+    pub const fn validation_blocks_queries(code: &str) -> bool {
+        matches!(
+            code.as_bytes(),
+            b"E1002" | b"E1003" | b"E3001" | b"E4004" | b"E4005" | b"E4006"
+        )
+    }
+
+    /// Financial reports also need reconciled balances. A diagnostic query
+    /// can still inspect the discrepancy on an otherwise bookable ledger.
+    #[must_use]
+    pub const fn validation_blocks_reports(code: &str) -> bool {
+        Self::validation_blocks_queries(code) || matches!(code.as_bytes(), b"E2001")
     }
 
     /// Whether this is a load error ([`load_error_to_ledger_error`]): a file
@@ -834,7 +892,39 @@ pub fn load_error_to_ledger_error(load_err: &LoadError, source_map: &SourceMap) 
         line: 1,
         column: 1,
     };
+    // Describe duplicate files relative to the journal root. The full
+    // location below still identifies the file in the host's namespace.
+    let journal_path = |path: &String| {
+        source_map
+            .files()
+            .first()
+            .and_then(|main| main.path.parent())
+            .and_then(|base| std::path::Path::new(path).strip_prefix(base).ok())
+            .map_or_else(|| path.clone(), |relative| relative.display().to_string())
+    };
     let message = match load_err {
+        LoadError::DuplicateInclude { path } => LoadError::DuplicateInclude {
+            path: journal_path(path),
+        }
+        .to_string(),
+        LoadError::IncludeCycle { cycle, .. } => LoadError::IncludeCycle {
+            cycle: cycle.iter().map(journal_path).collect(),
+            include_site: None,
+        }
+        .to_string(),
+        // The include spelling is portable across disk, virtual roots and caches.
+        // Keep the resolved path and original I/O error in the underlying LoadError.
+        LoadError::Io {
+            error,
+            include_site:
+                Some(crate::IncludeSite {
+                    literal: Some(target),
+                    ..
+                }),
+            ..
+        } if error.kind() == std::io::ErrorKind::NotFound => {
+            format!("failed to read included file {target}: file not found")
+        }
         LoadError::Io {
             path,
             error,
@@ -882,20 +972,135 @@ pub fn load_error_to_ledger_error(load_err: &LoadError, source_map: &SourceMap) 
 /// ```text
 ///   1. sort                         (canonical display order)
 ///   2. synth plugins                (document_discovery)
-///   3. Early validation             (structural; posting account errors held,
-///                                    judged against the opens `auto_accounts`
-///                                    will insert: `early_validation_view`)
+///   3. Early validation             (check accounts against explicit opens)
 ///   4. booking                      (cost spec resolution, interpolation)
 ///   5. partition                    (set aside failed-booking txns)
-///   6. regular plugins              (file plugins + extras, `auto_accounts`
-///                                    included, in declared order, on booked
-///                                    only)
+///   6. read-only checks            (booked transactions only)
 ///   7. Late validation              (accounts, balance, currency, inventory, on
 ///                                    what the regular plugins produced)
 ///   8. finalize                     (unused pads; held errors late never saw)
 ///   9. re-merge                     (booked + failed → final Ledger.directives)
 /// ```
 pub fn process(raw: LoadResult, options: &LoadOptions) -> Result<Ledger, ProcessError> {
+    process_for_report(raw, options, None)
+}
+
+/// Book and validate on the UTC timeline. Only then project the dates of
+/// timed activity and quotes for daily reports. The view is read-only and
+/// must never be serialized back as a replacement for the source journal.
+///
+/// # Errors
+/// Returns the same processing errors as [`process`].
+pub fn process_for_report(
+    mut raw: LoadResult,
+    options: &LoadOptions,
+    zone: Option<&jiff::tz::TimeZone>,
+) -> Result<Ledger, ProcessError> {
+    process_inner(
+        &mut raw,
+        options,
+        zone,
+        false,
+        #[cfg(feature = "validation")]
+        None,
+    )
+}
+
+/// Process an editor overlay with live line numbers and document directories.
+///
+/// # Errors
+/// Returns the same processing errors as [`process`].
+#[cfg(feature = "validation")]
+pub fn process_for_editor(
+    mut raw: LoadResult,
+    options: &LoadOptions,
+    validation: rustledger_validate::ValidationOptions,
+) -> Result<Ledger, ProcessError> {
+    process_inner(&mut raw, options, None, false, Some(validation))
+}
+
+/// Run the shared loader for clients that return diagnostics even on a
+/// fatal timeline error. Keep source locations and options for diagnostics,
+/// but no partial transactions, balances, or gains. The error blocks queries.
+/// With validation disabled the caller must validate the recovered
+/// stream before exposing any financial state. Use [`process`] or
+/// [`process_for_report`] for accounting consumers.
+///
+/// # Errors
+/// Other processing failures propagate as in [`process`].
+pub fn process_for_diagnostics(
+    mut raw: LoadResult,
+    options: &LoadOptions,
+) -> Result<Ledger, ProcessError> {
+    match process_inner(
+        &mut raw,
+        options,
+        None,
+        options.retain_pre_booking_directives,
+        #[cfg(feature = "validation")]
+        None,
+    ) {
+        Err(ProcessError::Timeline {
+            diagnostic,
+            earlier,
+            ..
+        }) => {
+            let booking_method = resolve_effective_booking_method(&raw, options);
+            let mut errors: Vec<_> = raw
+                .errors
+                .iter()
+                .map(|e| load_error_to_ledger_error(e, &raw.source_map))
+                .collect();
+            errors.extend(earlier);
+            errors.push(*diagnostic);
+            Ok(Ledger {
+                options: raw.options,
+                plugins: raw.plugins,
+                source_map: raw.source_map,
+                display_context: raw.display_context,
+                errors,
+                booking_method,
+                directives: Vec::new(),
+                pre_booking_directives: Vec::new(),
+                capital_gains: Vec::new(),
+                unclassified_disposals: Vec::new(),
+                booking_refused: Vec::new(),
+                balance_discrepancies: Vec::new(),
+                booked_balances: None,
+                frozen_pads: None,
+            })
+        }
+        result => result,
+    }
+}
+
+// Check the saved numbers before replay can replace them with selectors.
+// The no-validator path uses the same checks on the restored postings.
+pub(crate) fn cost_errors<'a>(
+    p: &'a Spanned<rustledger_core::Posting>,
+    sources: &'a SourceMap,
+) -> impl Iterator<Item = LedgerError> + 'a {
+    [
+        ("E4006", p.zero_cost_units_error()),
+        ("E4005", p.negative_cost_error()),
+    ]
+    .into_iter()
+    .filter_map(move |(code, message)| {
+        let mut error = LedgerError::error(code, message?)
+            .with_source_span((p.span.start(), p.span.end()), p.file_id);
+        error.location = sources.locate(p.file_id, p.span.start());
+        error.validation_finding = true;
+        Some(error)
+    })
+}
+
+fn process_inner(
+    raw: &mut LoadResult,
+    options: &LoadOptions,
+    zone: Option<&jiff::tz::TimeZone>,
+    deferred_validation: bool,
+    #[cfg(feature = "validation")] validation: Option<rustledger_validate::ValidationOptions>,
+) -> Result<Ledger, ProcessError> {
     // The fast-path setting booking and validation read (`rustledger_core::fast_paths`).
     crate::fast_paths::ensure_installed();
     let mut errors: Vec<LedgerError> = Vec::new();
@@ -930,12 +1135,29 @@ pub fn process(raw: LoadResult, options: &LoadOptions) -> Result<Ledger, Process
     // issue #1182) and the booking engine see the same value. File-
     // level `option "booking_method"` wins when explicitly set;
     // otherwise the API-level `LoadOptions.booking_method` is used.
-    let effective_booking_method = resolve_effective_booking_method(&raw, options);
+    let effective_booking_method = resolve_effective_booking_method(raw, options);
+    crate::entry::validate_options(&raw.options).map_err(|mut diagnostic| {
+        diagnostic.option_refusal = true;
+        crate::timeline::failure("ledger options", diagnostic)
+    })?;
+    let mut transfers = crate::timeline::prepare(raw)?;
 
+    #[cfg(feature = "validation")]
+    let editor_details = validation.is_some();
+    #[cfg(feature = "validation")]
+    let render_finding = |finding: &rustledger_validate::ValidationError| {
+        let mut diagnostic = validation_error_to_ledger_error(finding, &raw.source_map);
+        if editor_details {
+            diagnostic.validation_details = Some(Box::new((finding.date, finding.context.clone())));
+        }
+        diagnostic
+    };
     #[cfg(feature = "validation")]
     let validation_session = if options.validate {
         Some(rustledger_validate::ValidationSession::new(
-            build_validation_options(&raw.options, &raw.source_map, effective_booking_method),
+            validation.unwrap_or_else(|| {
+                build_validation_options(&raw.options, &raw.source_map, effective_booking_method)
+            }),
         ))
     } else {
         None
@@ -958,7 +1180,7 @@ pub fn process(raw: LoadResult, options: &LoadOptions) -> Result<Ledger, Process
         rustledger_core::NaiveDate::MAX
     };
 
-    let synthed = crate::Directives::<crate::Raw>::from_parser(raw.directives)
+    let synthed = crate::Directives::<crate::Raw>::from_parser(std::mem::take(&mut raw.directives))
         .sort()
         .apply_synth_plugins(
             &raw.plugins,
@@ -975,38 +1197,78 @@ pub fn process(raw: LoadResult, options: &LoadOptions) -> Result<Ledger, Process
     // get the next-phase `Directives` back. Branching here keeps each
     // cfg's signature small and prevents the call site from having to
     // know the typestate phase parameters in the disabled case.
-    // The stream Early judges posting accounts against: the stream itself,
-    // or a view with the opens `auto_accounts` will insert after booking
-    // (`early_validation_view`).
-    #[cfg(feature = "plugins")]
-    let early_view = early_validation_view(
-        synthed.as_slice(),
-        &raw.plugins,
-        &raw.options,
-        options,
-        &raw.source_map,
-    );
-    #[cfg(not(feature = "plugins"))]
-    let early_view: Option<Vec<Spanned<Directive>>> = None;
+    // No extension may synthesize account opens to satisfy validation.
+    // Resolve each account once before choosing a lot. Diagnostic validation
+    // uses the same state transitions but also reports every duplicate.
+    let mut accounts = rustledger_core::AccountTable::default();
+    for d in synthed.as_slice() {
+        let conflict = match &d.value {
+            Directive::Open(open) => {
+                rustledger_core::AccountState::open(&mut accounts, open, effective_booking_method)
+                    .is_err()
+            }
+            Directive::Close(close) => accounts
+                .get_mut(&close.account)
+                .is_some_and(|state| !state.close(close.date)),
+            _ => false,
+        };
+        // The text adapters validate the retained stream with their own
+        // source locations. Keep it available for E1002/E1003 and the
+        // other diagnostics. An unvalidated accounting load must refuse.
+        if conflict && !(cfg!(feature = "validation") && (options.validate || deferred_validation))
+        {
+            return Err(crate::timeline::issue(
+                d,
+                &raw.source_map,
+                "conflicting account declarations",
+            ));
+        }
+    }
+    transfers.check_accounts(synthed.as_slice(), &raw.source_map, &accounts)?;
 
     // Where the findings of validation, booking and the regular plugins
     // begin: everything after the load and the synth plugins.
     let findings_start = errors.len();
     #[cfg(feature = "validation")]
-    let (directives, validation_session) = synthed.early_validate(
-        validation_session,
-        early_view.as_deref(),
-        today,
-        &raw.source_map,
-        &mut errors,
-    );
+    let (directives, validation_session) =
+        synthed.early_validate(validation_session, today, &render_finding, &mut errors);
     #[cfg(not(feature = "validation"))]
     let directives = synthed.early_validate(&raw.source_map, &mut errors);
+
+    // Structural cost checks are mandatory, including on the fast path
+    // without an optional validation session. Never apply invalid lots.
+    #[cfg(feature = "validation")]
+    let validated = validation_session.is_some();
+    #[cfg(not(feature = "validation"))]
+    let validated = false;
+    if !validated {
+        for d in directives.as_slice() {
+            if let Directive::Transaction(tx) = &d.value {
+                for p in &tx.postings {
+                    if p.cost.is_none() {
+                        continue;
+                    }
+                    errors.extend(cost_errors(p, &raw.source_map));
+                }
+            }
+        }
+    }
+    if let Some(i) = errors
+        .iter()
+        .rposition(|e| e.is_validation_finding() && matches!(e.code.as_str(), "E4005" | "E4006"))
+    {
+        let diagnostic = errors.remove(i);
+        let mut error = crate::timeline::failure("transaction cost", diagnostic);
+        if let ProcessError::Timeline { earlier, .. } = &mut error {
+            *earlier = errors.split_off(raw.errors.len());
+        }
+        return Err(error);
+    }
 
     // The stream Early validated, for a caller that validates the load itself
     // (#3001): booking below consumes it.
     let pre_booking_directives = if options.retain_pre_booking_directives {
-        early_view.unwrap_or_else(|| directives.as_slice().to_vec())
+        directives.as_slice().to_vec()
     } else {
         Vec::new()
     };
@@ -1027,30 +1289,37 @@ pub fn process(raw: LoadResult, options: &LoadOptions) -> Result<Ledger, Process
     // Whether Early validation ran and so reported every ambiguous elision as
     // E3002; only then may booking leave out the failure that restates it
     // (#2998). Without validation the booking failure is the only report.
-    #[cfg(feature = "validation")]
-    let elision_validated = validation_session.is_some();
-    #[cfg(not(feature = "validation"))]
-    let elision_validated = false;
+    let elision_validated = validated;
     // Every account's inventory after booking, when the caller keeps it
     // (`LoadOptions::retain_balances`): what `account_balances` would replay.
     let mut booked_balances: Option<rustledger_booking::Balances> = None;
-    let (booked, failed, booking_record) = directives.book(
-        effective_booking_method,
-        raw.options.use_total_cost_lot_matching,
-        mark_interpolated,
-        elision_validated,
-        &mut errors,
-        raw.options.to_account_types(),
-        options.collect_capital_gains.then_some(GainsSink {
-            gains: &mut capital_gains,
-            unclassified: &mut unclassified_disposals,
-        }),
-        options.retain_balances.then_some(&mut booked_balances),
-        &raw.source_map,
-    );
+    let (booked, failed, booking_record) = directives
+        .book(
+            &mut transfers,
+            accounts,
+            effective_booking_method,
+            raw.options.use_total_cost_lot_matching,
+            mark_interpolated,
+            elision_validated,
+            &mut errors,
+            raw.options.to_account_types(),
+            options.collect_capital_gains.then_some(GainsSink {
+                gains: &mut capital_gains,
+                zone,
+                unclassified: &mut unclassified_disposals,
+            }),
+            options.retain_balances.then_some(&mut booked_balances),
+            &raw.source_map,
+        )
+        .map_err(|mut error| {
+            if let ProcessError::Timeline { earlier, .. } = &mut error {
+                *earlier = errors.split_off(raw.errors.len());
+            }
+            error
+        })?;
 
-    let (regular_applied, booking_record) = booked.apply_regular_plugins(
-        booking_record,
+    transfers.check_booked_order(booked.as_slice(), &raw.source_map)?;
+    let regular_applied = booked.apply_regular_plugins(
         mark_interpolated,
         &raw.plugins,
         &raw.options,
@@ -1058,20 +1327,13 @@ pub fn process(raw: LoadResult, options: &LoadOptions) -> Result<Ledger, Process
         &raw.source_map,
         &mut errors,
     )?;
-    // Booking's inventories describe the stream booking produced, as its record
-    // does (`rustledger_booking::BookingRecord`): a regular plugin that changed
-    // the stream dropped the record, and the inventories go with it.
-    if booking_record.is_none() {
-        booked_balances = None;
-    }
-
     #[cfg(feature = "validation")]
     let (late_validated, balance_discrepancies) = regular_applied.late_validate(
         validation_session,
         &failed,
         booking_record,
         today,
-        &raw.source_map,
+        &render_finding,
         &mut errors,
     );
     #[cfg(not(feature = "validation"))]
@@ -1087,18 +1349,57 @@ pub fn process(raw: LoadResult, options: &LoadOptions) -> Result<Ledger, Process
     // The text's last consumer was the pipeline above: every error location
     // is resolved by now. Drop it here when the caller asked for the memory
     // back (`LoadOptions::retain_source_text: false`).
-    let mut source_map = raw.source_map;
+    let mut source_map = std::mem::take(&mut raw.source_map);
     if !options.retain_source_text {
         source_map.drop_text();
     }
 
+    let mut directives = finalized.into_inner();
+    let mut frozen_pads = transfers.frozen_pads;
+    if let Some(zone) = zone {
+        if frozen_pads.is_none()
+            && directives
+                .iter()
+                .any(|d| matches!(d.value, Directive::Pad(_)))
+        {
+            let pads = rustledger_booking::process_pads_by_ref(
+                directives.iter().map(|d| &d.value),
+                raw.options.padding(),
+            );
+            frozen_pads = Some(
+                pads.padding_transactions
+                    .into_iter()
+                    .map(Directive::Transaction)
+                    .collect(),
+            );
+        }
+        for d in &mut directives {
+            let day = d
+                .value
+                .moment()
+                .map_err(|message| ProcessError::Booking {
+                    date: d.value.date(),
+                    narration: d.value.type_name().to_owned(),
+                    message,
+                })?
+                .date_in(zone);
+            match &mut d.value {
+                Directive::Transaction(tx) => tx.date = day,
+                Directive::Price(p) => p.date = day,
+                _ => {}
+            }
+        }
+        // Keep the UTC order for events now sharing a local calendar day.
+        directives.sort_by_key(|s| rustledger_core::booking_sort_key(&s.value));
+    }
     Ok(Ledger {
-        directives: finalized.into_inner(),
-        options: raw.options,
-        plugins: raw.plugins,
+        frozen_pads,
+        directives,
+        options: std::mem::take(&mut raw.options),
+        plugins: std::mem::take(&mut raw.plugins),
         source_map,
         errors,
-        display_context: raw.display_context,
+        display_context: std::mem::take(&mut raw.display_context),
         booking_method: effective_booking_method,
         capital_gains,
         unclassified_disposals,
@@ -1134,20 +1435,20 @@ fn resolve_effective_booking_method(
 
 /// Canonical display-order sort key.
 ///
-/// `(date, priority, has_source_location, file_id, span.start)`.
+/// `(date, priority, execution key, has_source_location, file_id, span.start)`.
 /// What BQL / JSON / format output expects. Used by `sort` (initial
 /// ordering) and `finalize` (re-sort after merging failed bookings and
 /// plugin-inserted entries back in).
 ///
 /// An entry with no source location (`SYNTHESIZED_FILE_ID`, e.g. an `open`
 /// a plugin inserted without a filename) sorts FIRST among entries of the
-/// same `(date, priority)`. Beancount sorts by `(date, type, lineno)` and a
+/// same `(date, priority, execution key)`. Beancount sorts by `(date, type, lineno)` and a
 /// synthesized entry has `lineno` 0, so it lands first there too. Before
 /// #2553 the sentinel id `u16::MAX` itself was the key, which put such
 /// entries LAST: an artifact of the sentinel's value, not a decision. The
 /// sentinel is unchanged; only its rank here is.
 ///
-/// Entries with a real file keep rledger's file order `(file_id,
+/// Entries still tied with a real file keep rledger's file order `(file_id,
 /// span.start)`. Beancount's own key ignores the file and interleaves
 /// files by line number; that is deliberately NOT adopted, since file order
 /// is what booking walks.
@@ -1167,6 +1468,7 @@ fn resolve_effective_booking_method(
 pub type CanonicalSortKey = (
     rustledger_core::NaiveDate,
     rustledger_core::DirectivePriority,
+    rustledger_core::ExecutionOrder<Box<rustledger_core::ExecutionKey>>,
     bool,
     u16,
     usize,
@@ -1176,10 +1478,11 @@ pub type CanonicalSortKey = (
 /// into before booking and for output.
 #[inline]
 #[must_use]
-pub const fn canonical_sort_key(d: &Spanned<Directive>) -> CanonicalSortKey {
+pub fn canonical_sort_key(d: &Spanned<Directive>) -> CanonicalSortKey {
     (
         d.value.date(),
         d.value.priority(),
+        rustledger_core::execution_key(&d.value),
         // `false` sorts before `true`: no location first. A placeholder
         // location (`<check_closing>:0`, #2713) is no place in a file either,
         // and beancount sorts its line 0 first too.
@@ -1200,7 +1503,8 @@ impl crate::Directives<crate::Raw> {
     /// and the display order survives the rest of the pipeline.
     #[must_use]
     pub(crate) fn sort(mut self) -> crate::Directives<crate::Sorted> {
-        self.as_vec_mut().sort_by_key(canonical_sort_key);
+        self.as_vec_mut().sort_by_cached_key(canonical_sort_key);
+        crate::timeline::order_receipts(self.as_vec_mut(), |d| d);
         crate::Directives::new_unchecked(std::mem::take(self.as_vec_mut()))
     }
 }
@@ -1255,24 +1559,15 @@ impl crate::Directives<crate::Synthed> {
     /// checks run on what the regular plugins produce, #2648). The
     /// directive list itself is unchanged by validation.
     ///
-    /// Runs on pre-booking directives, AFTER the synth plugin, and on the
-    /// view with `auto_accounts`' opens when it runs, so the held account
-    /// judgments see the Opens that plugin will insert after booking. This is what lets booking match Python's "prune
-    /// zero-interp postings" behavior without losing E1001 on the
-    /// elided-zero-to-unopened-account case (rustledger#877).
-    ///
-    /// `view`, when given, is the stream Early runs on in place of this one
-    /// (see [`early_validation_view`]); the directives returned are still
-    /// this stream's.
+    /// Always validate the original accounts, even for an elided posting.
     #[cfg(feature = "validation")]
     pub(crate) fn early_validate(
         mut self,
         validation_session: Option<
             rustledger_validate::ValidationSession<rustledger_validate::Pending>,
         >,
-        view: Option<&[Spanned<Directive>]>,
         today: rustledger_core::NaiveDate,
-        source_map: &SourceMap,
+        render: &impl Fn(&rustledger_validate::ValidationError) -> LedgerError,
         errors: &mut Vec<LedgerError>,
     ) -> (
         crate::Directives<crate::EarlyValidated>,
@@ -1285,9 +1580,9 @@ impl crate::Directives<crate::Synthed> {
         // captures the returned session and passes it to
         // `late_validate`.
         let session_out = validation_session.map(|session| {
-            let stream = view.unwrap_or_else(|| self.as_slice());
+            let stream = self.as_slice();
             let (session, phase_errors) = session.run_early_spanned(stream, today);
-            ledger_errors_extend(errors, &phase_errors, source_map);
+            errors.extend(phase_errors.iter().map(render));
             session
         });
         (
@@ -1320,6 +1615,8 @@ impl crate::Directives<crate::EarlyValidated> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn book(
         mut self,
+        transfers: &mut crate::timeline::Transfers,
+        accounts: rustledger_core::AccountTable,
         effective_method: rustledger_core::BookingMethod,
         total_cost_lot_matching: bool,
         mark_interpolated: bool,
@@ -1329,12 +1626,17 @@ impl crate::Directives<crate::EarlyValidated> {
         gains: Option<GainsSink<'_>>,
         balances: Option<&mut Option<rustledger_booking::Balances>>,
         source_map: &SourceMap,
-    ) -> (
-        crate::Directives<crate::Booked>,
-        crate::phase::FailedBookings,
-        rustledger_booking::BookingRecord,
-    ) {
+    ) -> Result<
+        (
+            crate::Directives<crate::Booked>,
+            crate::phase::FailedBookings,
+            rustledger_booking::BookingRecord,
+        ),
+        ProcessError,
+    > {
         let (booked, failed, record) = run_booking(
+            transfers,
+            accounts,
             std::mem::take(self.as_vec_mut()),
             effective_method,
             total_cost_lot_matching,
@@ -1345,12 +1647,12 @@ impl crate::Directives<crate::EarlyValidated> {
             gains,
             balances,
             source_map,
-        );
-        (
+        )?;
+        Ok((
             crate::Directives::new_unchecked(booked),
             crate::phase::FailedBookings::new(failed),
             record,
-        )
+        ))
     }
 }
 
@@ -1367,11 +1669,8 @@ impl crate::Directives<crate::Booked> {
     /// partitioned out by `book`; plugins only see
     /// successfully-booked input.
     ///
-    /// Hands `record` (what booking established about the stream, for the
-    /// late validator) back only when the plugins left the stream unchanged
-    /// (`run_plugins_reporting_change`): a record describes the stream
-    /// booking produced and no other, so after any change the validator
-    /// recomputes everything itself.
+    /// The booking record, balances and gains are authoritative. Only
+    /// diagnostics can come back from extensions.
     ///
     /// `marked` is whether booking put its interpolation marks on (it was
     /// asked to, `with_interpolated_marks`): without them, and with the
@@ -1380,24 +1679,15 @@ impl crate::Directives<crate::Booked> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_regular_plugins(
         mut self,
-        record: rustledger_booking::BookingRecord,
         marked: bool,
         plugins: &[crate::Plugin],
         file_options: &crate::Options,
         options: &LoadOptions,
         source_map: &SourceMap,
         errors: &mut Vec<LedgerError>,
-    ) -> Result<
-        (
-            crate::Directives<crate::RegularPluginsApplied>,
-            Option<rustledger_booking::BookingRecord>,
-        ),
-        ProcessError,
-    > {
-        // `run_plugins` early-returns when no plugin entry matches
-        // the pass; no outer gate needed.
+    ) -> Result<crate::Directives<crate::RegularPluginsApplied>, ProcessError> {
         #[cfg(feature = "plugins")]
-        let changed = run_plugins_reporting_change(
+        run_plugins_with_marks(
             self.as_vec_mut(),
             plugins,
             file_options,
@@ -1408,14 +1698,10 @@ impl crate::Directives<crate::Booked> {
             marked,
         )?;
         #[cfg(not(feature = "plugins"))]
-        let changed = {
-            let _ = (plugins, file_options, options, source_map, errors, marked);
-            false
-        };
-        Ok((
-            crate::Directives::new_unchecked(std::mem::take(self.as_vec_mut())),
-            (!changed).then_some(record),
-        ))
+        let _ = (plugins, file_options, options, source_map, errors, marked);
+        Ok(crate::Directives::new_unchecked(std::mem::take(
+            self.as_vec_mut(),
+        )))
     }
 }
 
@@ -1439,9 +1725,9 @@ impl crate::Directives<crate::RegularPluginsApplied> {
             rustledger_validate::ValidationSession<rustledger_validate::EarlyDone>,
         >,
         failed: &crate::phase::FailedBookings,
-        record: Option<rustledger_booking::BookingRecord>,
+        record: rustledger_booking::BookingRecord,
         today: rustledger_core::NaiveDate,
-        source_map: &SourceMap,
+        render: &impl Fn(&rustledger_validate::ValidationError) -> LedgerError,
         errors: &mut Vec<LedgerError>,
     ) -> (
         crate::Directives<crate::LateValidated>,
@@ -1462,15 +1748,13 @@ impl crate::Directives<crate::RegularPluginsApplied> {
             // reads instead of recomputing (`rustledger_booking::BookingRecord`).
             // A fast path (`FastPath::ValidateBookingReuse`): off, late
             // recomputes both.
-            if let Some(record) = record.filter(|_| {
-                rustledger_core::fast_paths::on(
-                    rustledger_core::fast_paths::FastPath::ValidateBookingReuse,
-                )
-            }) {
+            if rustledger_core::fast_paths::on(
+                rustledger_core::fast_paths::FastPath::ValidateBookingReuse,
+            ) {
                 session.reuse_booking(record);
             }
             let (session, phase_errors) = session.run_late_spanned(self.as_slice(), today);
-            ledger_errors_extend(errors, &phase_errors, source_map);
+            errors.extend(phase_errors.iter().map(render));
             // Harvested BEFORE `finalize()` consumes the session. Only the
             // failing assertions: a passing one has no discrepancy to report,
             // which is what beancount's `diff_amount` does too (#2180).
@@ -1486,7 +1770,7 @@ impl crate::Directives<crate::RegularPluginsApplied> {
                 })
                 .collect();
             let finalize_errors = session.finalize();
-            ledger_errors_extend(errors, &finalize_errors, source_map);
+            errors.extend(finalize_errors.iter().map(render));
         }
         (
             crate::Directives::new_unchecked(std::mem::take(self.as_vec_mut())),
@@ -1497,7 +1781,7 @@ impl crate::Directives<crate::RegularPluginsApplied> {
     #[cfg(not(feature = "validation"))]
     pub(crate) fn late_validate(
         mut self,
-        record: Option<rustledger_booking::BookingRecord>,
+        record: rustledger_booking::BookingRecord,
         source_map: &SourceMap,
         errors: &mut Vec<LedgerError>,
     ) -> (
@@ -1534,7 +1818,8 @@ impl crate::Directives<crate::LateValidated> {
         let failed = failed.into_inner();
         let mut refused = Vec::new();
         if failed.is_empty() {
-            v.sort_by_key(canonical_sort_key);
+            v.sort_by_cached_key(canonical_sort_key);
+            crate::timeline::order_receipts(&mut v, |d| d);
         } else {
             // Tag each entry with whether booking refused it, so the sort
             // carries the tag along: the same stable sort on the same key as
@@ -1544,7 +1829,8 @@ impl crate::Directives<crate::LateValidated> {
                 .map(|d| (d, false))
                 .chain(failed.into_iter().map(|d| (d, true)))
                 .collect();
-            tagged.sort_by_key(|(d, _)| canonical_sort_key(d));
+            tagged.sort_by_cached_key(|(d, _)| canonical_sort_key(d));
+            crate::timeline::order_receipts(&mut tagged, |(d, _)| d);
             refused = tagged
                 .iter()
                 .enumerate()
@@ -1734,6 +2020,8 @@ fn enter_directive_context(
 /// Where the booking pass collects realized gains, when the caller keeps them
 /// (`LoadOptions::collect_capital_gains`).
 pub struct GainsSink<'a> {
+    /// Calendar for reporting when a sale occurred. No effect on lot matching.
+    pub zone: Option<&'a jiff::tz::TimeZone>,
     /// One per disposed lot ([`Ledger::capital_gains`]).
     pub gains: &'a mut Vec<rustledger_booking::CapitalGain>,
     /// The sales without a sale price whose gain booking could not attribute
@@ -1762,6 +2050,8 @@ pub struct GainsSink<'a> {
 /// so the user still sees their original input.
 #[allow(clippy::too_many_arguments)]
 fn run_booking(
+    transfers: &mut crate::timeline::Transfers,
+    accounts: rustledger_core::AccountTable,
     mut directives: Vec<Spanned<Directive>>,
     booking_method: BookingMethod,
     total_cost_lot_matching: bool,
@@ -1772,12 +2062,17 @@ fn run_booking(
     mut gains: Option<GainsSink<'_>>,
     balances: Option<&mut Option<rustledger_booking::Balances>>,
     source_map: &SourceMap,
-) -> (
-    Vec<Spanned<Directive>>,
-    Vec<Spanned<Directive>>,
-    rustledger_booking::BookingRecord,
-) {
+) -> Result<
+    (
+        Vec<Spanned<Directive>>,
+        Vec<Spanned<Directive>>,
+        rustledger_booking::BookingRecord,
+    ),
+    ProcessError,
+> {
     use rustledger_booking::BookingEngine;
+    let moving = transfers.active();
+    let mut transfer_error = None;
 
     let mut engine = BookingEngine::with_method(booking_method)
         // The experimental `use_total_cost_lot_matching` (beancount#1055);
@@ -1794,7 +2089,7 @@ fn run_booking(
         // inventory, the ones booking never reads included.
         // A fast path (`FastPath::UnreadInventories`): off, every account
         // keeps its inventory.
-        .with_unread_inventories(if balances.is_some()
+        .with_unread_inventories(if moving || balances.is_some()
             || !rustledger_core::fast_paths::on(
                 rustledger_core::fast_paths::FastPath::UnreadInventories,
             ) {
@@ -1802,7 +2097,7 @@ fn run_booking(
         } else {
 Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.value)))
         });
-    engine.register_account_methods(directives.iter().map(|s| &s.value));
+    engine.register_accounts(accounts);
 
     // Build an index ordered for booking. `directives` is already in
     // display order — see `canonical_sort_key` — and the
@@ -1821,7 +2116,7 @@ Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.valu
     // order. Only over the identity permutation, which `order` is (above):
     // the pipeline walks the stream as it lies.
     let threads = crate::parallel_booking::threads_for(directives.len());
-    let pre_booker = (threads > 1 && order.iter().enumerate().all(|(k, &i)| k == i))
+    let pre_booker = (!moving && threads > 1 && order.iter().enumerate().all(|(k, &i)| k == i))
         .then(|| engine.pre_booker());
     // Under verify mode each transaction is named as the location of a
     // drift guard's report (`rustledger_core::fast_paths::enter_context`).
@@ -1832,6 +2127,20 @@ Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.valu
         // Copied out before the mutable borrow of `spanned.value` below.
         let (directive_span, file_id) = (spanned.span, spanned.file_id);
         if let Directive::Transaction(txn) = &mut spanned.value {
+            if transfer_error.is_some() {
+                return;
+            }
+            let movement = if moving {
+                match transfers.resolve(&engine, txn) {
+                    Ok(movement) => movement,
+                    Err(message) => {
+                        transfer_error = Some(crate::timeline::issue(spanned, source_map, message));
+                        return;
+                    }
+                }
+            } else {
+                false
+            };
             // On failure booking leaves the original transaction intact for the failed partition.
             let booked = match pre {
                 Some(pre) => engine.book_interpolate_apply_pre_booked(txn, pre),
@@ -1839,6 +2148,37 @@ Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.valu
             };
             match booked {
                 Ok(applied) => {
+                    // A reduction or transfer carries another event's lot.
+                    // An ordinary acquisition must own its execution key.
+                    if !movement
+                        && txn.postings.iter().any(|p| {
+                            p.booking == rustledger_core::BookingDecision::Augment
+                                && matches!(p.cost.as_ref().and_then(|c| c.origin.as_deref()),
+                                Some(rustledger_core::LotOrigin::Fill(key, _))
+                                if txn.execution() != Some(key))
+                        })
+                    {
+                        transfer_error = Some(crate::timeline::issue(
+                            spanned,
+                            source_map,
+                            "lot_origin disagrees with the acquiring execution. Restore its original event_id or remove the stale lot_origin",
+                        ));
+                        return;
+                    }
+                    if let Err(message) = crate::timeline::save_inferred_units(txn) {
+                        transfer_error = Some(crate::timeline::issue(spanned, source_map, message));
+                        return;
+                    }
+                    if moving && !movement {
+                        transfers.record_calendar_funding(txn);
+                    }
+                    if movement
+                        && let Err(message) =
+                            transfers.record_funding(Some(i), txn, &engine, &txn.postings)
+                    {
+                        transfer_error = Some(crate::timeline::issue(spanned, source_map, message));
+                        return;
+                    }
                     if applied.residual_zero {
                         record.note_residual_zero(i);
                     }
@@ -1853,6 +2193,22 @@ Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.valu
                         errors.push(warning);
                     }
                     if let Some(sink) = gains.as_mut() {
+                        let mut applied = applied;
+                        if let Some(zone) = sink.zone
+                            && let Ok(moment) =
+                                rustledger_core::Moment::from_metadata(txn.date, &txn.meta)
+                        {
+                            let day = moment.date_in(zone);
+                            for g in &mut applied.gains {
+                                g.sale_date = day;
+                                if let Some(acquired) = g.acquired_at {
+                                    g.acquired_date = Some(acquired.date_in(zone));
+                                }
+                            }
+                            for g in &mut applied.unclassified {
+                                g.sale_date = day;
+                            }
+                        }
                         sink.gains.extend(applied.gains);
                         sink.unclassified.extend(applied.unclassified);
                     }
@@ -1880,7 +2236,10 @@ Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.valu
                     // the squiggle on the first line of the file (#2330). The
                     // text renderer papered over it by appending the date and
                     // narration to the message, which is why it went unnoticed.
-                    let span = e.posting_span(txn).unwrap_or(directive_span);
+                    let span = e
+                        .posting_span(txn)
+                        .filter(|s| *s != rustledger_core::Span::ZERO)
+                        .unwrap_or(directive_span);
                     let mut err =
                         LedgerError::error(booking_failure_code(&e), e.diagnostic_message(txn))
                             .with_source_span((span.start(), span.end()), file_id);
@@ -1891,6 +2250,10 @@ Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.valu
                     // own (the pattern from #901).
                     if let Some(location) = source_map.locate(file_id, span.start()) {
                         err = err.with_location(location);
+                    }
+                    if movement {
+                        transfer_error = Some(crate::timeline::failure(txn.date, err));
+                        return;
                     }
                     errors.push(err);
                     failed_indices.push(i);
@@ -1925,6 +2288,11 @@ Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.valu
         );
     }
 
+    if let Some(err) = transfer_error {
+        return Err(err);
+    }
+    transfers.finish(&directives, source_map)?;
+
     // Partition into (booked, failed). Indices are valid in the current
     // `directives` vec (no mutation has happened since they were
     // collected); the partition is fait accompli — no window where a
@@ -1954,7 +2322,7 @@ Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.valu
     {
         *slot = Some(engine.into_presented_inventories().into_iter().collect());
     }
-    (directives, failed, record)
+    Ok((directives, failed, record))
 }
 
 /// Which subset of plugins to run.
@@ -1969,12 +2337,8 @@ Some(rustledger_booking::UnreadInventories::of(directives.iter().map(|s| &s.valu
 /// `unrealized`, and `valuation` see filled-in per-unit values on the
 /// `CostNumber::PerUnitFromTotal` variant).
 ///
-/// `auto_accounts` (and so the `auto` plugin) runs in the post-booking pass,
-/// at its declared place, as beancount runs it: a plugin declared before it
-/// does not see the accounts it opens, and it opens none for a transaction
-/// booking refused. It ran in the synth pass, ahead of every plugin; Early
-/// validation, which needs its opens, reads them from
-/// [`early_validation_view`] instead.
+/// Auto-account and implicit-price requests face the same read-only
+/// check as every other extension. Explicit opens and prices remain authoritative.
 ///
 /// Standalone callers on already-booked input (FFI, tests) pass
 /// [`PluginPass::PostBooking`] — synth plugins would re-Open
@@ -2005,7 +2369,8 @@ pub enum PluginPass {
 /// resolution; `config` is the plugin-specific string passed to
 /// `PluginInput.config`.
 #[cfg(feature = "plugins")]
-struct PluginInvocation {
+struct PluginInvocation<'a> {
+    declaration: Option<&'a Plugin>,
     name: String,
     config: Option<String>,
     force_python: bool,
@@ -2035,7 +2400,7 @@ pub fn run_plugins(
     errors: &mut Vec<LedgerError>,
     pass: PluginPass,
 ) -> Result<(), ProcessError> {
-    run_plugins_reporting_change(
+    run_plugins_with_marks(
         directives,
         file_plugins,
         file_options,
@@ -2046,26 +2411,12 @@ pub fn run_plugins(
         // Any caller's postings may carry marks: always remove them.
         true,
     )
-    .map(|_| ())
 }
 
-/// [`run_plugins`], also saying whether the plugins changed the stream: `false`
-/// when every plugin that ran left it as it was (no plugin ran, or each
-/// answered with the input kept whole and in order, as a checking plugin
-/// does). Booking's record of the stream (`rustledger_booking::BookingRecord`)
-/// still describes it only then. The removal of the interpolation marks
-/// changes no posting's amount, cost or price, and does not count.
-///
-/// `marked` is whether postings may carry booking's marks when the pass
-/// starts. When they cannot (booking was not asked for marks, and nothing
-/// else writes the key: the parser does not accept a key starting with `_`)
-/// and the plugins left the stream as it was, no posting carries one, and
-/// the removal, which reads every posting of the ledger, is skipped
-/// (`FastPath::AutomaticMetaSkip`; verify mode checks that no posting
-/// carries the key).
+/// Clear interpolation marks on the engine's own entries after the checks.
 #[cfg(feature = "plugins")]
 #[allow(clippy::too_many_arguments)]
-fn run_plugins_reporting_change(
+fn run_plugins_with_marks(
     directives: &mut Vec<Spanned<Directive>>,
     file_plugins: &[Plugin],
     file_options: &Options,
@@ -2074,7 +2425,7 @@ fn run_plugins_reporting_change(
     errors: &mut Vec<LedgerError>,
     pass: PluginPass,
     marked: bool,
-) -> Result<bool, ProcessError> {
+) -> Result<(), ProcessError> {
     let result = dispatch_plugins(
         directives,
         file_plugins,
@@ -2083,12 +2434,10 @@ fn run_plugins_reporting_change(
         source_map,
         errors,
         pass,
-        None,
     );
     if pass == PluginPass::PostBooking {
         use rustledger_core::fast_paths::{self, FastPath};
-        let unmarked = !marked && matches!(result, Ok(false));
-        if unmarked && fast_paths::on(FastPath::AutomaticMetaSkip) {
+        if !marked && fast_paths::on(FastPath::AutomaticMetaSkip) {
             if fast_paths::verifying() {
                 verify_no_interpolation_marks(directives);
             }
@@ -2124,76 +2473,6 @@ fn verify_no_interpolation_marks(directives: &[Spanned<Directive>]) {
     );
 }
 
-/// The stream Early validation judges posting accounts against, if not `directives`.
-///
-/// That is `directives` with the `open`s the `auto_accounts` plugin will
-/// insert, or `None` when no plugin this load runs is `auto_accounts`
-/// (declared, a part of `auto`, a CLI extra, or
-/// `LoadOptions::auto_accounts`).
-///
-/// `auto_accounts` runs where it is declared, after booking, as beancount
-/// runs it (so a plugin declared before it does not see its opens, and it
-/// opens nothing for a transaction booking refuses). Early runs before
-/// booking, and its provisional account table must still know those
-/// accounts, or it would hold a "never opened" judgment for every posting
-/// to them: the same judgment Late, which sees the real opens, then drops
-/// for every transaction it checks, but reports for one booking refused.
-/// So Early reads this view: a copy of the stream with the plugin's opens,
-/// computed by the plugin itself (nothing re-derived) and then discarded.
-/// Nothing downstream of Early sees it; booking and the regular plugins
-/// run on `directives`. Costs a copy of the stream, only for a ledger that
-/// runs the plugin.
-///
-/// A surface that validates its own load runs Early over this view too
-/// (the LSP), so it holds the same judgments `rledger check` holds.
-#[cfg(feature = "plugins")]
-#[must_use]
-pub fn early_validation_view(
-    directives: &[Spanned<Directive>],
-    file_plugins: &[Plugin],
-    file_options: &Options,
-    options: &LoadOptions,
-    source_map: &SourceMap,
-) -> Option<Vec<Spanned<Directive>>> {
-    let name = rustledger_plugin::AUTO_ACCOUNTS_NAME;
-    let declared = options.run_plugins
-        && crate::plugins_in_run_order(file_plugins, source_map)
-            .iter()
-            .any(|p| {
-                !p.force_python
-                    && rustledger_plugin::plugin_parts(&p.name, false).any(|part| {
-                        rustledger_plugin::NativePluginRegistry::global()
-                            .find_regular(part)
-                            .is_some_and(|found| found.name() == name)
-                    })
-            });
-    let extra = options.extra_plugins.iter().any(|e| {
-        rustledger_plugin::plugin_parts(&e.name, false).any(|part| {
-            rustledger_plugin::NativePluginRegistry::global()
-                .find_regular(part)
-                .is_some_and(|found| found.name() == name)
-        })
-    });
-    if !(declared || extra || runs_auto(options, file_options)) {
-        return None;
-    }
-    let mut view = directives.to_vec();
-    // The plugin's diagnostics (it gives none) belong to its real run.
-    let mut discarded = Vec::new();
-    dispatch_plugins(
-        &mut view,
-        file_plugins,
-        file_options,
-        options,
-        source_map,
-        &mut discarded,
-        PluginPass::PostBooking,
-        Some(name),
-    )
-    .ok()?;
-    Some(view)
-}
-
 /// Whether the load runs `--auto`'s plugins ([`LoadOptions::auto_accounts`]):
 /// when asked for, and not in raw mode, where bean-check 3.2.3 runs only the
 /// plugins the file declares, `--auto`'s left out too (#3239).
@@ -2204,9 +2483,6 @@ fn runs_auto(options: &LoadOptions, file_options: &Options) -> bool {
 
 /// [`run_plugins`] without the removal of the interpolation marks.
 ///
-/// `only`, when set, runs just the invocations of that native plugin (by
-/// its registry name), whichever pass they belong to: what
-/// [`early_validation_view`] runs.
 #[cfg(feature = "plugins")]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_plugins(
@@ -2217,8 +2493,7 @@ fn dispatch_plugins(
     source_map: &SourceMap,
     errors: &mut Vec<LedgerError>,
     pass: PluginPass,
-    only: Option<&str>,
-) -> Result<bool, ProcessError> {
+) -> Result<(), ProcessError> {
     use rustledger_plugin::NativePluginRegistry;
 
     // Resolve document directories relative to the main file's directory,
@@ -2246,9 +2521,9 @@ fn dispatch_plugins(
     //      `options.auto_accounts`.
     // Pass classification happens here — once — via `registry.find_synth`.
     // A plugin enters the list iff its pass matches the requested `pass`.
-    let mut entries: Vec<PluginInvocation> = Vec::new();
+    let mut entries: Vec<PluginInvocation<'_>> = Vec::new();
 
-    if matches!(pass, PluginPass::PreBookingSynth) && only.is_none() {
+    if matches!(pass, PluginPass::PreBookingSynth) {
         // Implicit synth: document_discovery, driven by `option "documents"`.
         // The plugin sits in the registry as a ZST; we hand it the
         // resolved directories + base_dir via its config JSON.
@@ -2274,6 +2549,7 @@ fn dispatch_plugins(
                 })
                 .collect();
             entries.push(PluginInvocation {
+                declaration: None,
                 name: rustledger_plugin::DOCUMENT_DISCOVERY_NAME.to_string(),
                 config: Some(rustledger_plugin::document_discovery_config_with_main_file(
                     base_dir, main_file, &resolved,
@@ -2288,14 +2564,8 @@ fn dispatch_plugins(
     // never in the synth registry and therefore always fall into the
     // PostBooking pass.
     let want_synth = matches!(pass, PluginPass::PreBookingSynth);
-    let selected = |name: &str, force_python: bool| match only {
-        Some(only) => {
-            !force_python
-                && registry
-                    .find_regular(name)
-                    .is_some_and(|p| p.name() == only)
-        }
-        None => registry.find_synth(name).is_some() == want_synth,
+    let selected = |name: &str, force_python: bool| {
+        (!force_python && registry.find_synth(name).is_some()) == want_synth
     };
 
     // File-declared plugins, in beancount's breadth-first file order, each
@@ -2317,7 +2587,7 @@ fn dispatch_plugins(
                 // applying plugin", its functions take none) and it does not
                 // run; `declare_plugins` did not count it. Reported once, in
                 // the pass that runs the regular plugins.
-                if plugin.config.is_some() && pass == PluginPass::PostBooking && only.is_none() {
+                if plugin.config.is_some() && pass == PluginPass::PostBooking {
                     errors.push(
                         LedgerError::error(
                             "PLUGIN",
@@ -2336,6 +2606,7 @@ fn dispatch_plugins(
             for name in rustledger_plugin::plugin_parts(&plugin.name, plugin.force_python) {
                 if selected(name, plugin.force_python) {
                     entries.push(PluginInvocation {
+                        declaration: Some(plugin),
                         name: name.to_string(),
                         config: plugin.config.clone(),
                         force_python: plugin.force_python,
@@ -2350,6 +2621,7 @@ fn dispatch_plugins(
         for name in rustledger_plugin::plugin_parts(&extra.name, false) {
             if selected(name, false) {
                 entries.push(PluginInvocation {
+                    declaration: None,
                     name: name.to_string(),
                     config: extra.config.clone(),
                     force_python: false,
@@ -2370,6 +2642,7 @@ fn dispatch_plugins(
         for name in rustledger_plugin::plugin_parts("beancount.plugins.auto", false) {
             if selected(name, false) {
                 entries.push(PluginInvocation {
+                    declaration: None,
                     name: name.to_string(),
                     config: None,
                     force_python: false,
@@ -2378,8 +2651,16 @@ fn dispatch_plugins(
         }
     }
 
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|p| {
+        seen.insert(crate::CheckIdentity::resolve(
+            &p.name,
+            p.force_python,
+            p.config.as_deref(),
+        ))
+    });
     if entries.is_empty() {
-        return Ok(false);
+        return Ok(());
     }
 
     // Share the account roots with the plugins.
@@ -2396,9 +2677,9 @@ fn dispatch_plugins(
     // #1432 module-name rejection) lives in `resolve_plugin`; execution lives in
     // `ResolvedPlugin::run`. Building wrappers and applying ops here — once, not
     // once per runtime — is the point of the resolve/run split.
-    let pass_kind = match (pass, only) {
-        (_, Some(_)) | (PluginPass::PostBooking, None) => rustledger_plugin::PluginPass::Regular,
-        (PluginPass::PreBookingSynth, None) => rustledger_plugin::PluginPass::Synth,
+    let pass_kind = match pass {
+        PluginPass::PostBooking => rustledger_plugin::PluginPass::Regular,
+        PluginPass::PreBookingSynth => rustledger_plugin::PluginPass::Synth,
     };
     // The module paths E8001 / E8004 suggest come from host Python, started
     // once for all of this pass's references that are neither native nor
@@ -2414,8 +2695,21 @@ fn dispatch_plugins(
             })
             .map(|e| e.name.as_str()),
     );
-    let mut changed = false;
     for invocation in &entries {
+        // A finding on an entry keeps that location. Failures without an
+        // entry point at the declaration, including in an included file.
+        let locate = |mut error: LedgerError| {
+            if error.location.is_none()
+                && error.source_span.is_none()
+                && let Some(plugin) = invocation.declaration
+                && let Ok(file) = u16::try_from(plugin.file_id)
+                && let Some(location) = source_map.locate(file, plugin.span.start())
+            {
+                error.location = Some(location);
+                error = error.with_source_span((plugin.span.start(), plugin.span.end()), file);
+            }
+            error
+        };
         // A native-only host skips WASM and Python references BEFORE
         // resolution, so the result cannot depend on which runtimes were
         // compiled in: resolving would run such a plugin in one build and
@@ -2437,13 +2731,13 @@ fn dispatch_plugins(
                 invocation.force_python,
             ) == rustledger_plugin::ExternalPluginKind::Unknown
             {
-                errors.push(
+                errors.push(locate(
                     resolve_error_to_ledger(&rustledger_plugin::PluginResolveError::NotFound {
                         name: invocation.name.clone(),
                         suggested_file: None,
                     })
                     .with_plugin_failure(),
-                );
+                ));
             }
             continue;
         }
@@ -2462,16 +2756,12 @@ fn dispatch_plugins(
         ) {
             Ok(resolved) => resolved,
             Err(e) => {
-                errors.push(resolve_error_to_ledger(&e).with_plugin_failure());
+                errors.push(locate(resolve_error_to_ledger(&e).with_plugin_failure()));
                 continue;
             }
         };
 
-        // Rebuild wrappers per plugin so each sees the prior plugin's applied
-        // ops, then convert + apply uniformly regardless of runtime. Every
-        // runtime's diagnostics now flow through `record_plugin_errors`, so a
-        // plugin-set source location is preserved (the old WASM/Python runner
-        // conversions dropped it; native always kept it).
+        // Guests get a detached view. No plugin ever replaces a booked entry.
         let wrappers = build_wrappers(directives, source_map);
         match resolved.run_with_limits(
             wrappers,
@@ -2486,30 +2776,32 @@ fn dispatch_plugins(
             ),
         ) {
             Ok(output) => {
-                record_plugin_errors(errors, &output.errors, source_map);
-                changed |= apply_plugin_ops(
-                    directives,
-                    output.ops,
-                    errors,
-                    source_map,
-                    plugin_options.use_total_cost_lot_matching,
-                )?;
+                record_plugin_errors(errors, &output.errors, source_map, locate);
+                if pass == PluginPass::PreBookingSynth
+                    && !invocation.force_python
+                    && registry
+                        .find_synth(&invocation.name)
+                        .is_some_and(|p| p.name() == rustledger_plugin::DOCUMENT_DISCOVERY_NAME)
+                {
+                    // Rust's built-in document walker can append evidence only.
+                    append_documents(directives, output.ops, errors, source_map)?;
+                } else if let Err(message) =
+                    rustledger_plugin::validate_read_only(directives.len(), &output.ops)
+                {
+                    errors.push(locate(plugin_write_error(&invocation.name, message)));
+                }
             }
-            Err(e) => errors.push(run_error_to_ledger(&e).with_plugin_failure()),
+            Err(e) => errors.push(locate(run_error_to_ledger(&e).with_plugin_failure())),
         }
     }
 
-    // No final wrapper→directive conversion needed: `apply_plugin_ops`
-    // updates `directives` in place after each plugin call, preserving
-    // original spans on Keep/Modify ops. Plugin-synthesized directives
-    // (Insert ops) get `SYNTHESIZED_FILE_ID` and a zero span.
-    Ok(changed)
+    Ok(())
 }
 
 /// Build a fresh `Vec<DirectiveWrapper>` from the current directives,
 /// carrying filename + line number for plugin-side error reporting.
 /// Spans don't need to round-trip through the wrappers — the loader
-/// preserves them via `apply_plugin_ops` matching on op index.
+/// keeps the original directives and spans.
 #[cfg(feature = "plugins")]
 fn build_wrappers(
     directives: &[Spanned<Directive>],
@@ -2553,6 +2845,7 @@ fn record_plugin_errors(
     errors: &mut Vec<LedgerError>,
     plugin_errors: &[rustledger_plugin::PluginError],
     source_map: &SourceMap,
+    locate: impl Fn(LedgerError) -> LedgerError,
 ) {
     // A plugin rejection such as sellgains supersedes the advisory on
     // the same transaction. Both the CLI and editor use this plugin pass.
@@ -2578,7 +2871,7 @@ fn record_plugin_errors(
     errors.extend(
         plugin_errors
             .iter()
-            .map(|err| plugin_error_to_ledger_error(err, source_map)),
+            .map(|err| locate(plugin_error_to_ledger_error(err, source_map))),
     );
 }
 
@@ -2709,110 +3002,35 @@ pub fn parse_errors_to_ledger_errors(
         .collect()
 }
 
-/// Apply a plugin's `Vec<PluginOp>` to `directives` in place.
-///
-/// Validates that the op set forms a complete partition of the input
-/// indices (each input index appears in exactly one `Keep` / `Modify` /
-/// `Delete` op). Protocol violations produce a `PLUGIN` error in
-/// `errors` and leave `directives` untouched.
-///
-/// For `Keep(i)` / `Modify(i, w)`, the resulting `Spanned<Directive>`
-/// inherits `directives[i]`'s span and `file_id` — this is the core of
-/// the ops protocol's correctness guarantee (plugin-transformed
-/// directives keep their original source identity for error reporting).
-/// `Insert(w)` directives get `(Span::ZERO, SYNTHESIZED_FILE_ID)`.
-///
-/// Inner posting spans returned by plugins are sanitized against the
-/// host's `SourceMap` (see [`sanitize_inner_posting_spans`]) so a
-/// misbehaving plugin cannot smuggle out-of-bounds spans into the LSP.
-///
-/// Returns whether `directives` changed: `false` for the input kept whole
-/// and in order, and for output it discards (see
-/// [`run_plugins_reporting_change`]).
+/// A ledger extension requested an accounting change. Keep the original ledger
+/// for diagnostics and refuse derived figures until the instruction is removed.
 #[cfg(feature = "plugins")]
-fn apply_plugin_ops(
+pub fn plugin_write_error(name: &str, reason: impl std::fmt::Display) -> LedgerError {
+    LedgerError::error(
+        "PLUGIN_WRITE",
+        format!(
+            "plugin '{}': {reason}",
+            rustledger_plugin::escape_untrusted_text(name)
+        ),
+    )
+    .with_phase("plugin")
+    .with_plugin_failure()
+}
+
+#[cfg(feature = "plugins")]
+fn append_documents(
     directives: &mut Vec<Spanned<Directive>>,
     ops: Vec<rustledger_plugin::PluginOp>,
     errors: &mut Vec<LedgerError>,
     source_map: &SourceMap,
-    stated_totals: bool,
-) -> Result<bool, ProcessError> {
+) -> Result<(), ProcessError> {
     use rustledger_plugin::PluginOp;
-
-    // Validate the op set forms a complete cover of the input — the contract is
-    // single-sourced in `rustledger-plugin` so the loader and FFI surfaces stay
-    // in lock-step. On violation, surface the error and leave directives as-is.
-    if let Err(msg) = rustledger_plugin::validate_op_coverage(directives.len(), &ops) {
-        errors.push(
-            LedgerError::error("PLUGIN", msg)
-                .with_phase("plugin")
-                .with_plugin_failure(),
-        );
-        return Ok(false);
-    }
-
-    // The input kept whole and in order (a plugin that only checks): the
-    // stream is unchanged, so there is nothing to rebuild, and booking's
-    // record of it still holds (`run_plugins_reporting_change`).
-    if ops.len() == directives.len()
-        && ops
-            .iter()
-            .enumerate()
-            .all(|(k, op)| matches!(op, PluginOp::Keep(i) if *i == k))
-    {
-        return Ok(false);
-    }
-
-    // Booking's recorded decisions (`Posting::booking`, #2390) hold only
-    // against the stream booking realized. A plugin that drops, adds, rewrites
-    // or reorders a cost-bearing transaction changes the inventory every
-    // later posting is realized against, so the decisions kept on the
-    // untouched transactions no longer describe it: forget them all, and the
-    // validator and every later realization ask each posting of the
-    // inventory they reach, as they did before decisions were recorded.
-    let stale_decisions = plugin_ops_move_lots(directives, &ops);
-
-    // Materialize new directives, preserving spans for Keep/Modify.
-    let mut new_directives = Vec::with_capacity(ops.len());
-    for op in ops {
+    let original = directives.len();
+    let mut documents = Vec::new();
+    for (index, op) in ops.into_iter().enumerate() {
         match op {
-            PluginOp::Keep(i) => {
-                new_directives.push(directives[i].clone());
-            }
-            PluginOp::Modify(i, wrapper) => {
-                let Some(mut directive) = convert_plugin_entry(&wrapper, errors, stated_totals)
-                else {
-                    return Ok(false);
-                };
-                // Plugins are not trusted to return well-formed inner
-                // posting spans — a misbehaving plugin can synthesize a
-                // file_id pointing at a nonexistent source or a span
-                // that runs past EOF. The LSP later builds TextEdits
-                // from these spans, so an out-of-bounds posting span
-                // would produce a corrupt edit. Reset any inner posting
-                // span that doesn't refer to a real loaded file or that
-                // exceeds the file's length to `Spanned::synthesized`.
-                sanitize_inner_posting_spans(&mut directive, source_map);
-                new_directives.push(Spanned {
-                    value: directive,
-                    span: directives[i].span,
-                    file_id: directives[i].file_id,
-                });
-            }
-            PluginOp::Insert(wrapper) => {
-                // Same trust caveat as Modify: don't let an Insert smuggle
-                // bogus inner-posting spans through.
-                // (Wrapper-derived outer span is validated below.)
-                // Resolve the wrapper's filename + line number, if set,
-                // into a real (file_id, span) when the filename
-                // corresponds to a loaded source file and the line is in
-                // it. Any other location is a placeholder, such as
-                // beancount's `<check_closing>:0` or a found document's
-                // main file at line 0 (a line no file has): it gets a
-                // placeholder id, so an error on the directive is reported
-                // there, as `bean-check` reports it, instead of with no
-                // location (#2713). With no location at all, it is
-                // SYNTHESIZED_FILE_ID + zero span.
+            PluginOp::Keep(i) if i == index && i < original => {}
+            PluginOp::Insert(wrapper) if index >= original => {
                 let (span, file_id) = match (&wrapper.filename, wrapper.lineno) {
                     (Some(filename), Some(lineno)) => {
                         let path = std::path::Path::new(filename);
@@ -2835,157 +3053,30 @@ fn apply_plugin_ops(
                         rustledger_parser::SYNTHESIZED_FILE_ID,
                     ),
                 };
-                let Some(mut directive) = convert_plugin_entry(&wrapper, errors, stated_totals)
+                let Ok(Directive::Document(doc)) =
+                    rustledger_plugin::wrapper_to_directive_with(&wrapper, false)
                 else {
-                    return Ok(false);
+                    errors.push(plugin_write_error(
+                        "document_discovery",
+                        "expected a document",
+                    ));
+                    return Ok(());
                 };
-                sanitize_inner_posting_spans(&mut directive, source_map);
-                new_directives.push(Spanned::new(directive, span).with_file_id(file_id as usize));
-            }
-            PluginOp::Delete(_) => {}
-        }
-    }
-
-    if stale_decisions {
-        for spanned in &mut new_directives {
-            if let Directive::Transaction(txn) = &mut spanned.value {
-                txn.forget_booking();
-            }
-        }
-    }
-    *directives = new_directives;
-    Ok(true)
-}
-
-/// Whether a plugin's `ops` change which lots the booked stream holds when:
-/// they delete, rewrite or insert a transaction with a cost spec, or keep
-/// the input out of its order. Booking's recorded decisions then no longer
-/// describe the stream (see `apply_plugin_ops`). Conservative: rewriting a
-/// cost-bearing transaction counts even if the plugin only added metadata.
-#[cfg(feature = "plugins")]
-fn plugin_ops_move_lots(
-    directives: &[Spanned<Directive>],
-    ops: &[rustledger_plugin::PluginOp],
-) -> bool {
-    use rustledger_plugin::PluginOp;
-
-    let carries_cost = |directive: &Directive| {
-        matches!(directive, Directive::Transaction(txn)
-            if txn.postings.iter().any(|p| p.cost.is_some()))
-    };
-    let wrapper_carries_cost = |wrapper: &rustledger_plugin::DirectiveWrapper| {
-        matches!(&wrapper.data, rustledger_plugin::types::DirectiveData::Transaction(txn)
-            if txn.postings.iter().any(|p| p.cost.is_some()))
-    };
-    let mut last: Option<usize> = None;
-    for op in ops {
-        match op {
-            PluginOp::Keep(i) => {
-                if last.is_some_and(|l| *i <= l) {
-                    return true;
-                }
-                last = Some(*i);
-            }
-            PluginOp::Modify(i, wrapper) => {
-                if carries_cost(&directives[*i].value) || wrapper_carries_cost(wrapper) {
-                    return true;
-                }
-                if last.is_some_and(|l| *i <= l) {
-                    return true;
-                }
-                last = Some(*i);
-            }
-            PluginOp::Delete(i) => {
-                if carries_cost(&directives[*i].value) {
-                    return true;
-                }
-            }
-            PluginOp::Insert(wrapper) => {
-                if wrapper_carries_cost(wrapper) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// `wrapper` as a directive, or `None` after reporting why it cannot be
-/// one. A plugin is not trusted to return well-formed entries: before
-/// #2500's second review one bad date from a WASM or Python plugin
-/// aborted the whole load (`processing pipeline failed`, exit 2, every
-/// other diagnostic lost). Now the plugin's changes are discarded, as
-/// for an op set that does not cover its input, and the load goes on.
-#[cfg(feature = "plugins")]
-/// `stated_totals` is the ledger's `use_total_cost_lot_matching`: only then
-/// is a booked cost whose total is the one the author stated accepted.
-fn convert_plugin_entry(
-    wrapper: &rustledger_plugin::DirectiveWrapper,
-    errors: &mut Vec<LedgerError>,
-    stated_totals: bool,
-) -> Option<Directive> {
-    match rustledger_plugin::wrapper_to_directive_with(wrapper, stated_totals) {
-        Ok(directive) => Some(directive),
-        Err(e) => {
-            errors.push(
-                LedgerError::error(
-                    "PLUGIN",
-                    // The reason quotes the plugin's value (a date, say).
-                    format!(
-                        "plugin returned an entry that is not valid ({}); \
-                         its changes were discarded",
-                        rustledger_plugin::escape_untrusted_text(&e.to_string())
-                    ),
-                )
-                .with_phase("plugin")
-                .with_plugin_failure(),
-            );
-            None
-        }
-    }
-}
-
-/// Reset any inner `Spanned<Posting>` whose location does not refer to a
-/// real loaded source range to [`Spanned::synthesized`]. Plugins are not
-/// trusted to return well-formed `file_id` + byte ranges; without this,
-/// a misbehaving plugin could induce out-of-bounds LSP text edits.
-///
-/// A span is considered valid when:
-/// - `file_id == SYNTHESIZED_FILE_ID` (genuine synthesis), OR
-/// - the `file_id` resolves in `SourceMap` AND `0 <= start <= end <= len`
-///   for that file's source.
-///
-/// Everything else collapses to `Spanned::synthesized(posting)`. As a
-/// final pass, synthesized postings that arrived with a non-zero span
-/// are normalized to `Span::ZERO` so the in-memory state matches the
-/// `Spanned::synthesized` constructor's contract (`file_id` +
-/// `Span::ZERO`).
-#[cfg(feature = "plugins")]
-fn sanitize_inner_posting_spans(directive: &mut Directive, source_map: &SourceMap) {
-    use rustledger_core::Span;
-    use rustledger_parser::SYNTHESIZED_FILE_ID;
-    if let Directive::Transaction(txn) = directive {
-        for p in &mut txn.postings {
-            let ok = if p.file_id == SYNTHESIZED_FILE_ID {
-                true
-            } else {
-                source_map.get(p.file_id as usize).is_some_and(|f| {
-                    p.span.start() <= p.span.end() && p.span.end() <= f.source.len()
-                })
-            };
-            if !ok {
-                let inner = std::mem::replace(
-                    &mut p.value,
-                    rustledger_core::Posting::auto(rustledger_core::InternedStr::from("")),
+                documents.push(
+                    Spanned::new(Directive::Document(doc), span).with_file_id(file_id as usize),
                 );
-                *p = rustledger_core::Spanned::synthesized(inner);
-            } else if p.file_id == SYNTHESIZED_FILE_ID && p.span != Span::ZERO {
-                // Synthesized → span is meaningless; normalize so the
-                // state is consistent with `Spanned::synthesized`.
-                p.span = Span::ZERO;
+            }
+            _ => {
+                errors.push(plugin_write_error(
+                    "document_discovery",
+                    "expected only new documents",
+                ));
+                return Ok(());
             }
         }
     }
+    directives.extend(documents);
+    Ok(())
 }
 
 /// Map loader [`Options`] to [`rustledger_validate::ValidationOptions`].
@@ -3240,25 +3331,6 @@ fn build_validation_options(
         .with_source_lines(source_lines(source_map))
 }
 
-/// Convert a batch of [`rustledger_validate::ValidationError`]s into
-/// loader-level [`LedgerError`]s (with resolved `file:line:column`
-/// locations) and append to the existing list.
-///
-/// Factored out so both validation phases in `process()` share the
-/// same conversion path, [`validation_error_to_ledger_error`].
-#[cfg(feature = "validation")]
-fn ledger_errors_extend(
-    errors: &mut Vec<LedgerError>,
-    validation_errors: &[rustledger_validate::ValidationError],
-    source_map: &SourceMap,
-) {
-    errors.extend(
-        validation_errors
-            .iter()
-            .map(|err| validation_error_to_ledger_error(err, source_map)),
-    );
-}
-
 /// A validation finding as the [`LedgerError`] `rledger check` reports.
 ///
 /// The one rule for what a finding's `ValidationError` fields become on the
@@ -3329,6 +3401,7 @@ pub fn validation_error_to_ledger_error(
         load_error: false,
         option_refusal: false,
         validation_finding: true,
+        validation_details: None,
         restates_e3002: false,
     }
 }
@@ -3812,327 +3885,28 @@ mod option_errors_tests {
 }
 
 #[cfg(all(test, feature = "plugins"))]
-mod sanitize_tests {
-    use super::sanitize_inner_posting_spans;
-    use crate::source_map::SourceMap;
-    use rustledger_core::dec;
-    use rustledger_core::{
-        Amount, Directive, IncompleteAmount, Posting, SYNTHESIZED_FILE_ID, Span, Spanned,
-        Transaction,
-    };
-    use std::path::PathBuf;
-
-    fn txn_with_postings(postings: Vec<Spanned<Posting>>) -> Directive {
-        let date = rustledger_core::naive_date(2024, 1, 15).unwrap();
-        let mut txn = Transaction::new(date, "x");
-        txn.postings = postings;
-        Directive::Transaction(txn)
-    }
-
-    fn posting_at(file_id: u16, span: Span) -> Spanned<Posting> {
-        let p = Posting::with_incomplete(
-            "Assets:Cash",
-            IncompleteAmount::Complete(Amount::new(dec!(1), "USD")),
-        );
-        Spanned::new(p, span).with_file_id(file_id as usize)
-    }
-
-    fn source_map_with_one_file(source: &str) -> (SourceMap, u16) {
-        let mut sm = SourceMap::new();
-        let id = sm.add_file(PathBuf::from("test.bean"), source.into());
-        (sm, id as u16)
-    }
-
-    #[test]
-    fn span_within_real_file_is_preserved() {
-        let (sm, fid) = source_map_with_one_file("0123456789");
-        let mut d = txn_with_postings(vec![posting_at(fid, Span::new(2, 6))]);
-        sanitize_inner_posting_spans(&mut d, &sm);
-        let Directive::Transaction(t) = &d else {
-            unreachable!()
-        };
-        assert_eq!(t.postings[0].file_id, fid);
-        assert_eq!(t.postings[0].span, Span::new(2, 6));
-    }
-
-    #[test]
-    fn span_past_eof_is_reset_to_synthesized() {
-        // Bug case: a misbehaving plugin claims the posting extends past
-        // the file's actual length. The sanitizer must reject it so the
-        // LSP can't be tricked into producing an out-of-bounds TextEdit.
-        let (sm, fid) = source_map_with_one_file("0123456789"); // 10 bytes
-        let mut d = txn_with_postings(vec![posting_at(fid, Span::new(0, 9999))]);
-        sanitize_inner_posting_spans(&mut d, &sm);
-        let Directive::Transaction(t) = &d else {
-            unreachable!()
-        };
-        assert_eq!(t.postings[0].file_id, SYNTHESIZED_FILE_ID);
-        assert_eq!(t.postings[0].span, Span::ZERO);
-    }
-
-    #[test]
-    fn unknown_file_id_is_reset_to_synthesized() {
-        // Plugin claims a file_id that the host's SourceMap doesn't know.
-        let (sm, _real) = source_map_with_one_file("hello");
-        let mut d = txn_with_postings(vec![posting_at(123, Span::new(0, 5))]);
-        sanitize_inner_posting_spans(&mut d, &sm);
-        let Directive::Transaction(t) = &d else {
-            unreachable!()
-        };
-        assert_eq!(t.postings[0].file_id, SYNTHESIZED_FILE_ID);
-        assert_eq!(t.postings[0].span, Span::ZERO);
-    }
-
-    #[test]
-    fn start_after_end_is_reset_to_synthesized() {
-        let (sm, fid) = source_map_with_one_file("abcdef");
-        let mut d = txn_with_postings(vec![posting_at(fid, Span::new(5, 2))]);
-        sanitize_inner_posting_spans(&mut d, &sm);
-        let Directive::Transaction(t) = &d else {
-            unreachable!()
-        };
-        assert_eq!(t.postings[0].file_id, SYNTHESIZED_FILE_ID);
-        assert_eq!(t.postings[0].span, Span::ZERO);
-    }
-
-    #[test]
-    fn synthesized_file_id_is_left_alone_but_span_normalized() {
-        // file_id == SYNTHESIZED_FILE_ID with a non-zero span: the
-        // sanitizer leaves it synthesized (span is meaningless for
-        // synth postings) but normalizes to Span::ZERO for tidy state.
-        let (sm, _fid) = source_map_with_one_file("x");
-        let mut d = txn_with_postings(vec![posting_at(SYNTHESIZED_FILE_ID, Span::new(100, 200))]);
-        sanitize_inner_posting_spans(&mut d, &sm);
-        let Directive::Transaction(t) = &d else {
-            unreachable!()
-        };
-        assert_eq!(t.postings[0].file_id, SYNTHESIZED_FILE_ID);
-        assert_eq!(t.postings[0].span, Span::ZERO, "synth span normalized");
-    }
-
-    #[test]
-    fn boundary_span_eq_source_len_is_valid() {
-        // end == source.len() is the canonical "to-end-of-file" span;
-        // must not be rejected.
-        let (sm, fid) = source_map_with_one_file("abcd");
-        let mut d = txn_with_postings(vec![posting_at(fid, Span::new(0, 4))]);
-        sanitize_inner_posting_spans(&mut d, &sm);
-        let Directive::Transaction(t) = &d else {
-            unreachable!()
-        };
-        assert_eq!(t.postings[0].file_id, fid);
-        assert_eq!(t.postings[0].span, Span::new(0, 4));
-    }
-
-    #[test]
-    fn non_transaction_directive_is_left_alone() {
-        // Sanitizer only walks transactions; other directive types have
-        // no inner posting spans.
-        let (sm, _fid) = source_map_with_one_file("x");
-        let mut d = Directive::Open(rustledger_core::Open {
-            date: rustledger_core::naive_date(2024, 1, 1).unwrap(),
-            account: "Assets:Bank".into(),
-            currencies: vec![],
-            booking: None,
-            meta: Default::default(),
-        });
-        sanitize_inner_posting_spans(&mut d, &sm); // no panic, no change
-        assert!(matches!(d, Directive::Open(_)));
-    }
-}
-
-/// Booking's recorded decisions survive a plugin that leaves the booked
-/// stream's lots alone, and are forgotten by one that moves them (#2390).
-#[cfg(all(test, feature = "plugins"))]
 mod plugin_decision_tests {
-    use super::apply_plugin_ops;
-    use crate::source_map::SourceMap;
-    use rustledger_core::dec;
-    use rustledger_core::{
-        Amount, BookingDecision, CostNumber, CostSpec, Directive, Posting, Spanned, Transaction,
-    };
-    use rustledger_plugin::PluginOp;
-
-    fn txn(units: rustledger_core::Number, decision: BookingDecision) -> Directive {
-        let date = rustledger_core::naive_date(2024, 1, 15).unwrap();
-        let mut stock = Posting::new("Assets:Stock", Amount::new(units.clone(), "X")).with_cost(
-            CostSpec::empty()
-                .with_number(CostNumber::PerUnit { value: dec!(100) })
-                .with_currency("USD"),
-        );
-        stock.booking = decision;
-        Directive::Transaction(
-            Transaction::new(date, "x")
-                .with_synthesized_posting(stock)
-                .with_synthesized_posting(Posting::new(
-                    "Assets:Cash",
-                    Amount::new(units * dec!(-100), "USD"),
-                )),
-        )
-    }
-
-    fn cash_only() -> Directive {
-        let date = rustledger_core::naive_date(2024, 1, 16).unwrap();
-        Directive::Transaction(
-            Transaction::new(date, "fee")
-                .with_synthesized_posting(Posting::new("Assets:Cash", Amount::new(dec!(-1), "USD")))
-                .with_synthesized_posting(Posting::new(
-                    "Expenses:Fees",
-                    Amount::new(dec!(1), "USD"),
-                )),
-        )
-    }
-
-    fn wrapper(d: &Directive) -> rustledger_plugin::DirectiveWrapper {
-        rustledger_plugin::directive_to_wrapper_with_location(d, None, None)
-    }
-
-    /// The decision on each kept stock posting after applying `ops` to a
-    /// booked buy and sale.
-    fn after(ops: impl FnOnce(&[Spanned<Directive>]) -> Vec<PluginOp>) -> Vec<BookingDecision> {
-        let mut directives: Vec<Spanned<Directive>> = [
-            txn(dec!(5), BookingDecision::Augment),
-            txn(dec!(-2), BookingDecision::Reduce),
-        ]
-        .into_iter()
-        .map(Spanned::synthesized)
-        .collect();
-        let ops = ops(&directives);
-        let mut errors = Vec::new();
-        apply_plugin_ops(&mut directives, ops, &mut errors, &SourceMap::new(), false).unwrap();
-        assert!(errors.is_empty(), "{errors:?}");
-        directives
-            .iter()
-            .filter_map(|d| match &d.value {
-                Directive::Transaction(t) => t
-                    .postings
-                    .iter()
-                    .find(|p| p.account.as_str() == "Assets:Stock")
-                    .map(|p| p.booking),
-                _ => None,
-            })
-            .collect()
-    }
+    use crate::SourceMap;
+    use rustledger_plugin::{PluginOp, validate_read_only};
 
     #[test]
-    fn decisions_survive_a_plugin_that_moves_no_lots() {
-        use BookingDecision::{Augment, Reduce};
-        assert_eq!(
-            after(|_| vec![PluginOp::Keep(0), PluginOp::Keep(1)]),
-            [Augment, Reduce]
-        );
-        // Adding a transaction without a cost moves no lot.
-        assert_eq!(
-            after(|_| vec![
-                PluginOp::Keep(0),
-                PluginOp::Insert(wrapper(&cash_only())),
-                PluginOp::Keep(1),
-            ]),
-            [Augment, Reduce]
-        );
-    }
-
-    #[test]
-    fn decisions_are_forgotten_when_a_plugin_moves_lots() {
-        use BookingDecision::Undecided;
-        // The buy is gone, so the sale's "reduce" describes lots that are not
-        // in the stream any more.
-        assert_eq!(
-            after(|_| vec![PluginOp::Delete(0), PluginOp::Keep(1)]),
-            [Undecided]
-        );
-        // A new lot, which every later posting is realized against.
-        assert_eq!(
-            after(|_| vec![
-                PluginOp::Insert(wrapper(&txn(dec!(3), BookingDecision::Undecided))),
-                PluginOp::Keep(0),
-                PluginOp::Keep(1),
-            ]),
-            [Undecided, Undecided, Undecided]
-        );
-        // A rewritten cost-bearing transaction, and a reordered stream.
-        assert_eq!(
-            after(|d| vec![PluginOp::Modify(0, wrapper(&d[0].value)), PluginOp::Keep(1)]),
-            [Undecided, Undecided]
-        );
-        assert_eq!(
-            after(|_| vec![PluginOp::Keep(1), PluginOp::Keep(0)]),
-            [Undecided, Undecided]
-        );
-    }
-
-    /// `apply_plugin_ops` says the stream changed for every op set but the
-    /// input kept whole and in order (or one it discards), so booking's
-    /// record (`rustledger_booking::BookingRecord`) reaches the validator
-    /// only for the stream booking produced.
-    #[test]
-    fn test_apply_plugin_ops_reports_whether_the_stream_changed() {
-        let changed = |ops: fn(&[Spanned<Directive>]) -> Vec<PluginOp>| {
-            let mut directives: Vec<Spanned<Directive>> = [
-                txn(dec!(5), BookingDecision::Augment),
-                txn(dec!(-2), BookingDecision::Reduce),
-            ]
-            .into_iter()
-            .map(Spanned::synthesized)
-            .collect();
-            let before = format!("{directives:?}");
-            let ops = ops(&directives);
-            let mut errors = Vec::new();
-            let changed =
-                apply_plugin_ops(&mut directives, ops, &mut errors, &SourceMap::new(), false)
-                    .unwrap();
-            if !changed {
-                assert_eq!(format!("{directives:?}"), before, "unchanged, it said");
-            }
-            changed
-        };
-        assert!(!changed(|_| vec![PluginOp::Keep(0), PluginOp::Keep(1)]));
-        // Discarded (not a cover of the input): left as it was.
-        assert!(!changed(|_| vec![PluginOp::Keep(0)]));
-        let changing: [fn(&[Spanned<Directive>]) -> Vec<PluginOp>; 4] = [
-            |_| vec![PluginOp::Keep(1), PluginOp::Keep(0)],
-            |_| vec![PluginOp::Keep(0), PluginOp::Delete(1)],
-            |_| {
-                vec![
-                    PluginOp::Keep(0),
-                    PluginOp::Insert(wrapper(&cash_only())),
-                    PluginOp::Keep(1),
-                ]
-            },
-            |d| vec![PluginOp::Keep(0), PluginOp::Modify(1, wrapper(&d[1].value))],
-        ];
-        for ops in changing {
-            assert!(changed(ops));
+    fn only_ordered_keeps_are_read_only() {
+        let open = rustledger_core::Open::new("2026-01-01".parse().unwrap(), "Assets:Test");
+        let entry =
+            rustledger_plugin::directive_to_wrapper(&rustledger_core::Directive::Open(open));
+        let keep = || PluginOp::Keep(0);
+        assert!(validate_read_only(1, &[keep()]).is_ok());
+        for ops in [
+            vec![PluginOp::Keep(1), keep()],
+            vec![keep(), keep()],
+            vec![PluginOp::Delete(0), PluginOp::Keep(1)],
+            vec![PluginOp::Modify(0, entry.clone()), PluginOp::Keep(1)],
+            vec![keep(), PluginOp::Keep(1), PluginOp::Insert(entry)],
+            vec![keep()],
+        ] {
+            let error = super::plugin_write_error("test", validate_read_only(2, &ops).unwrap_err());
+            assert!(error.is_plugin_failure() && error.blocks_queries());
         }
-    }
-
-    /// The two sites in `apply_plugin_ops` that discard a plugin's output
-    /// mark the error as a plugin failure: an op set that does not cover the
-    /// input, and an entry that is not valid.
-    #[test]
-    fn test_apply_plugin_ops_discarded_output_is_a_plugin_failure() {
-        let run = |ops: Vec<PluginOp>| {
-            let mut directives: Vec<Spanned<Directive>> = vec![
-                Spanned::synthesized(cash_only()),
-                Spanned::synthesized(cash_only()),
-            ];
-            let mut errors = Vec::new();
-            apply_plugin_ops(&mut directives, ops, &mut errors, &SourceMap::new(), false).unwrap();
-            errors
-        };
-        // Index 1 is neither kept, modified nor deleted.
-        let errors = run(vec![PluginOp::Keep(0)]);
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].is_plugin_failure(), "{errors:?}");
-        let mut bad = wrapper(&cash_only());
-        bad.date = "not-a-date".to_string();
-        let errors = run(vec![
-            PluginOp::Keep(0),
-            PluginOp::Keep(1),
-            PluginOp::Insert(bad),
-        ]);
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].is_plugin_failure(), "{errors:?}");
     }
 
     /// A native plugin's error marked `failed` is a plugin failure; an
@@ -4147,6 +3921,7 @@ mod plugin_decision_tests {
                 rustledger_plugin::PluginError::error("a finding"),
             ],
             &SourceMap::new(),
+            std::convert::identity,
         );
         assert!(errors[0].is_plugin_failure(), "{errors:?}");
         assert!(!errors[1].is_plugin_failure(), "{errors:?}");
@@ -4201,7 +3976,7 @@ mod canonical_sort_key_tests {
             open_at("Assets:Synth", SYNTHESIZED_FILE_ID, 0),
             open_at("Assets:F0Early", 0, 10),
         ];
-        v.sort_by_key(canonical_sort_key);
+        v.sort_by_cached_key(canonical_sort_key);
         let order: Vec<String> = v
             .iter()
             .map(|d| match &d.value {

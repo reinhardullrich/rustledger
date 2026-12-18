@@ -26,7 +26,8 @@
 //!   protocol harness, for a ledger with includes (what it publishes for every
 //!   file of the ledger).
 //!
-//! A legitimate difference is an entry of [`ALLOWED`], which names the
+//! [`access_expectations`] predicts differences due to access limits. Other
+//! legitimate differences have an entry in [`ALLOWED`], which names the
 //! surfaces, the corpus files, the codes it takes out of the comparison and
 //! why. Every entry must still be needed, so a fixed divergence fails here
 //! until its entry goes.
@@ -102,32 +103,16 @@ struct Allowed {
 const ALLOWED: &[Allowed] = &[
     Allowed {
         surfaces: &[&["lsp"]],
-        check: &[
-            (UNKNOWN_PLUGIN, "E8004", 0),
-            (WASM_PLUGIN, "PLUGIN", 0),
-            (GRAMMAR_PLUGIN, "E8004", 0),
-            (PYTHON_PLUGINS, "PLUGIN", 21),
-            (UC_PLUGIN_IMPORT, "E8004", 0),
-            (MISSPELLED_PLUGIN, "E8004", 0),
-            (MISSPELLED_PLUGIN_CONFIG, "E8004", 0),
-        ],
-        surface: &[
-            (UC_PLUGIN_IMPORT, "E8006", 1),
-            (MISSPELLED_PLUGIN, "E8006", 1),
-            (MISSPELLED_PLUGIN_CONFIG, "E8006", 1),
-            (UNKNOWN_PLUGIN, "E8006", 3),
-            (WASM_PLUGIN, "E8006", 2),
-            (GRAMMAR_PLUGIN, "E8006", 2),
-            (PYTHON_PLUGINS, "E8006", 12),
-        ],
+        check: &[(WASM_PLUGIN, "PLUGIN", 2), (PYTHON_PLUGINS, "PLUGIN", 21)],
+        surface: &[(WASM_PLUGIN, "E8006", 2), (PYTHON_PLUGINS, "E8006", 12)],
         reason: "The LSP never runs a WASM or Python plugin (`lsp_load_options`: \
                  `native_plugins_only`, #2486). It says so with an E8006 note at the \
                  `plugin` line, where `check` runs the plugin and reports what it says.",
     },
     Allowed {
         surfaces: &[SINGLE_SOURCE, VFS],
-        check: &[(WASM_PLUGIN, "PLUGIN", 0), (PYTHON_PLUGINS, "PLUGIN", 21)],
-        surface: &[(WASM_PLUGIN, "PLUGIN", 0), (PYTHON_PLUGINS, "E8002", 0)],
+        check: &[(WASM_PLUGIN, "PLUGIN", 2), (PYTHON_PLUGINS, "PLUGIN", 21)],
+        surface: &[(WASM_PLUGIN, "PLUGIN", 2), (PYTHON_PLUGINS, "E8002", 12)],
         reason: "No disk: a plugin named by a relative path (`passthrough.wasm`, \
                  `./error_plugin.py`) is read from the disk, next to the ledger, and a \
                  source string or a file map has no place on it.",
@@ -137,15 +122,9 @@ const ALLOWED: &[Allowed] = &[
         check: &[
             (DOC_DISCOVERY_UNKNOWN, "PLUGIN", 0),
             (UC_DOC_INVALID_DATE, "PLUGIN", 0),
-            (UC_DOC_MISSING_ROOT, "E7006", 1),
-            (OPTION_LIST, "E7006", 1),
-            (OPTION_LIST, "E7006", 2),
-            (OPTION_LIST, "E7006", 3),
         ],
         surface: &[],
-        reason: "No disk: `option \"documents\"` roots are not checked (E7006) nor \
-                 searched (document discovery) from a source string or a file map, \
-                 which read no directory.",
+        reason: "Document discovery needs a directory to search.",
     },
     Allowed {
         surfaces: &[
@@ -186,75 +165,17 @@ const ALLOWED: &[Allowed] = &[
         surfaces: &[&["ffi validate-file"]],
         check: &[
             (PATH_TRAVERSAL, "P0012", ANY_LINE),
-            (INCLUDE_ABSOLUTE, "E0001", 1),
             (INCLUDE_CYCLE_INCLUDED, "E0004", 1),
             (INCLUDE_CYCLE_INCLUDED, "E1001", 1),
             (INCLUDE_CYCLE_INCLUDED, "E1001", 3),
         ],
         surface: &[
             (PATH_TRAVERSAL, "E0003", 5),
-            (INCLUDE_ABSOLUTE, "E0003", 1),
             (INCLUDE_CYCLE_INCLUDED, "E0003", 1),
         ],
         reason: "`validate-file` confines includes to the ledger's directory, the \
                  component's safe default; `check` does not. (`load-file` is run with \
                  `allow-unrestricted-includes`, and agrees.)",
-    },
-    Allowed {
-        surfaces: &[VFS],
-        check: &[
-            (CYCLE_A, "E0002", 2),
-            (CYCLE_B, "E0002", 2),
-            (MISSING_INCLUDE, "E0001", 2),
-            (INCLUDE_ABSOLUTE, "E0001", 1),
-            (INCLUDE_CYCLE, "E0004", 1),
-            (INCLUDE_DUPLICATE, "E0004", 1),
-            (INCLUDE_RELATIVE, "E0001", 1),
-            (UC_DUPLICATE_INCLUDE, "E0004", 1),
-        ],
-        surface: &[
-            (CYCLE_A, "E0002", 2),
-            (CYCLE_B, "E0002", 2),
-            (MISSING_INCLUDE, "E0001", 2),
-            (INCLUDE_ABSOLUTE, "E0001", 1),
-            (INCLUDE_CYCLE, "E0004", 1),
-            (INCLUDE_DUPLICATE, "E0004", 1),
-            (INCLUDE_RELATIVE, "E0001", 1),
-            (UC_DUPLICATE_INCLUDE, "E0004", 1),
-        ],
-        reason: "The same load error, code and line, in the file map's words: its \
-                 files are named by their keys (`cycle_a.beancount`), not their paths \
-                 on disk, and a missing one is `file not found in virtual filesystem`, \
-                 not the operating system's error.",
-    },
-    // A decision, found by the upstream-check case ledgers. A balance
-    // assertion `check_closing` synthesizes has no place in the text: `check`
-    // reports its finding at the plugin's placeholder, `<check_closing>`, line
-    // 0, as bean-check 3.2.3 does, and so do the file-based FFI surfaces
-    // (`load-file`, `validate-file`; not listed here, as they agree). The
-    // surfaces below cannot, by contract:
-    //
-    // - the single-source WASM and FFI calls are given one text and no file,
-    //   so they have no file vocabulary to name a placeholder in: the WIT
-    //   contract documents such a finding's `filename`, `line` and `column` as
-    //   `none` for `load` and `validate` (`record error` in
-    //   `crates/rustledger-ffi-component/wit/world.wit`), and this test
-    //   normalizes a single-source surface's location to the entry file;
-    // - the LSP publishes diagnostics on a document the client has open, and
-    //   `<check_closing>` is none: a diagnostic whose location the source map
-    //   does not name goes on the edited document
-    //   (`ledger_error_file_id` in `rustledger-lsp/src/handlers/diagnostics.rs`).
-    //
-    // So the code, the line and the message agree everywhere; only the file
-    // differs, and it cannot be made to agree without inventing a file.
-    Allowed {
-        surfaces: &[SINGLE_SOURCE, &["lsp"]],
-        check: &[(UC_CHECK_CLOSING, "E2001", 0)],
-        surface: &[(UC_CHECK_CLOSING, "E2001", 0)],
-        reason: "By contract: a plugin-synthesized balance has no place in the text, \
-                 and `check` names the plugin's placeholder (`<check_closing>`) as \
-                 bean-check does, while a single-source call has no file to name \
-                 (its `filename` is none) and the LSP publishes on a real document.",
     },
 ];
 
@@ -263,16 +184,8 @@ const ALLOWED: &[Allowed] = &[
 const ANY_LINE: u32 = u32::MAX;
 
 // The corpus files the allowed differences name.
-const UNKNOWN_PLUGIN: &str = "crates/rustledger-loader/tests/fixtures/unknown_plugin.beancount";
 const WASM_PLUGIN: &str = "crates/rustledger-loader/tests/fixtures/with_wasm_plugin.beancount";
-const GRAMMAR_PLUGIN: &str =
-    "tests/fixtures/lima-tests/LexerAndParserErrors.GrammarExceptionsPlugin.beancount";
 const PYTHON_PLUGINS: &str = "tests/fixtures/python-plugins/with_plugins.beancount";
-// `beancount.plugin.unrealized` (singular `plugin`): no native plugin answers
-// to that path, so it is a Python module reference like any other.
-const MISSPELLED_PLUGIN: &str = "tests/fixtures/lima-tests/ParserPlugin.Plugin.beancount";
-const MISSPELLED_PLUGIN_CONFIG: &str =
-    "tests/fixtures/lima-tests/ParserPlugin.PluginWithConfig.beancount";
 const DOC_DISCOVERY: &str = "crates/rustledger-loader/tests/fixtures/doc_discovery.beancount";
 const DOC_DISCOVERY_UNKNOWN: &str =
     "crates/rustledger-loader/tests/fixtures/doc_discovery_unknown.beancount";
@@ -285,30 +198,12 @@ const VERIFY_STATEMENTS: &str = "crates/rustledger/tests/fixtures/verify/ledger.
 /// `document` names a file inside its `option "documents"` folder.
 const VERIFY_DOCUMENTS_OPTION: &str =
     "crates/rustledger/tests/fixtures/verify-documents-option/ledger.beancount";
-const OPTION_LIST: &str = "tests/fixtures/lima-tests/ParserOptions.OptionListValue.beancount";
 const PATH_TRAVERSAL: &str = "crates/rustledger-loader/tests/fixtures/path_traversal.beancount";
-const CYCLE_A: &str = "crates/rustledger-loader/tests/fixtures/cycle_a.beancount";
-const CYCLE_B: &str = "crates/rustledger-loader/tests/fixtures/cycle_b.beancount";
-const MISSING_INCLUDE: &str = "crates/rustledger-loader/tests/fixtures/missing_include.beancount";
-const INCLUDE_ABSOLUTE: &str = "tests/fixtures/lima-tests/ParserInclude.IncludeAbsolute.beancount";
-const INCLUDE_CYCLE: &str = "tests/fixtures/lima-tests/ParserInclude.IncludeCycle.beancount";
 const INCLUDE_CYCLE_INCLUDED: &str =
     "tests/fixtures/lima-tests/ParserInclude.IncludeCycle/Included1.beancount";
 // The upstream-check case ledgers (`crates/rustledger/tests/upstream_checks_test.rs`).
-const UC_PLUGIN_IMPORT: &str =
-    "crates/rustledger/tests/fixtures/upstream-checks/cases/loader-plugin-import-error.beancount";
 const UC_DOC_INVALID_DATE: &str =
     "crates/rustledger/tests/fixtures/upstream-checks/cases/documents-invalid-date.beancount";
-const UC_DOC_MISSING_ROOT: &str =
-    "crates/rustledger/tests/fixtures/upstream-checks/cases/documents-missing-root.beancount";
-const UC_DUPLICATE_INCLUDE: &str =
-    "crates/rustledger/tests/fixtures/upstream-checks/cases/loader-duplicate-include.beancount";
-const UC_CHECK_CLOSING: &str =
-    "crates/rustledger/tests/fixtures/upstream-checks/cases/plugin-check-closing.beancount";
-const INCLUDE_DUPLICATE: &str =
-    "tests/fixtures/lima-tests/ParserInclude.IncludeDuplicate.beancount";
-const INCLUDE_RELATIVE: &str =
-    "tests/fixtures/lima-tests/ParserInclude.IncludeRelativeFromString.beancount";
 
 /// A legitimate difference in the booked directives: the surfaces book the
 /// corpus files' directives differently from `check`, for the reason given.
@@ -747,15 +642,20 @@ fn wit_fingerprint(d: &rustledger_ffi_component::surface_probe::Directive) -> St
     }
 }
 
-/// The booked directives of the validating load `check` runs.
-fn canonical_directives(path: &Path) -> Vec<String> {
-    let ledger = rustledger_loader::load(path, &rustledger_loader::LoadOptions::default())
-        .expect("canonical load");
-    ledger
+/// The native loader determines which journals can expose financial entries.
+fn canonical_directives(path: &Path) -> (Vec<String>, bool) {
+    // Match check's diagnostic pipeline. A refused lot is a result to
+    // compare across interfaces, including the absence of financial rows.
+    let raw = rustledger_loader::load_raw(path).expect("canonical input");
+    let ledger =
+        rustledger_loader::process_for_diagnostics(raw, &rustledger_loader::LoadOptions::default())
+            .expect("canonical diagnostics");
+    let booked = ledger
         .directives
         .iter()
         .map(|d| core_fingerprint(&d.value))
-        .collect()
+        .collect();
+    (booked, ledger.blocks_queries())
 }
 
 /// The query whose answer every query surface must give: per account and
@@ -817,6 +717,207 @@ fn ffi_query(result: &rustledger_ffi_component::surface_probe::QueryResult) -> V
 // ---------------------------------------------------------------------------
 // The test
 // ---------------------------------------------------------------------------
+
+/// Predict only the specific differences that follow from the input and
+/// permissions. Never filter the actual diagnostics. A wrong message, line,
+/// severity, duplicate or unrelated finding still fails the comparison.
+struct AccessExpectations {
+    no_disk: Vec<Diag>,
+    confined: Vec<Diag>,
+    native_only: Vec<Diag>,
+}
+
+fn access_expectations(
+    reference: &[Diag],
+    source: &str,
+    dir: &Path,
+    entry: &str,
+) -> AccessExpectations {
+    let mut expected = AccessExpectations {
+        no_disk: reference.to_vec(),
+        confined: reference.to_vec(),
+        native_only: reference.to_vec(),
+    };
+    if !reference
+        .iter()
+        .any(|d| matches!(d.2.as_str(), "E7006" | "E0001" | "E8004"))
+    {
+        return expected;
+    }
+    let parsed = rustledger_parser::parse_without_occurrences(source);
+    let lines = rustledger_loader::LineIndex::new(source);
+    let line = |offset| u32::try_from(lines.line_col(offset).0).expect("line fits u32");
+    let error = |line, code: &str, message: String| {
+        (
+            entry.to_string(),
+            line,
+            code.to_string(),
+            message,
+            "error".to_string(),
+        )
+    };
+
+    // Text and file maps have no directory metadata. Remove only the
+    // exact disk finding for an actual missing document root.
+    for (key, value, span) in parsed.options {
+        if key != "documents" {
+            continue;
+        }
+        let root = dir.join(&value);
+        if !root.is_dir() {
+            let missing = error(
+                line(span.start()),
+                "E7006",
+                format!(
+                    "Document root '{value}' does not exist (resolved to '{}')",
+                    root.display()
+                ),
+            );
+            if let Some(i) = expected.no_disk.iter().position(|d| *d == missing) {
+                expected.no_disk.remove(i);
+            }
+        }
+    }
+
+    // validate-file rejects escapes before trying to read the target.
+    // The test does not need to look at the target, either.
+    for (target, span) in parsed.includes {
+        use rustledger_loader::FileSystem as _;
+        let path = rustledger_loader::DiskFileSystem.normalize_lexical(&dir.join(&target));
+        if path.starts_with(dir) {
+            continue;
+        }
+        let at = line(span.start());
+        let missing = error(
+            at,
+            "E0001",
+            format!("failed to read included file {target}: file not found"),
+        );
+        if let Some(d) = expected.confined.iter_mut().find(|d| **d == missing) {
+            *d = error(
+                at,
+                "E0003",
+                format!(
+                    "path traversal not allowed: {target} escapes base directory {}",
+                    dir.display()
+                ),
+            );
+        }
+    }
+
+    // The editor never resolves external modules or starts Python. A dotted
+    // module name rejected by the CLI must have one skip note at its declaration.
+    for (name, _, span) in parsed.plugins {
+        let unsupported = error(
+            line(span.start()),
+            "E8004",
+            format!(
+                "Python plugin \"{name}\" is not supported by module name; \
+             reference the file directly, e.g. plugin \"/path/to/plugin.py\". \
+             The plugin sandbox cannot see the host venv, so the plugin must be \
+             self-contained (stdlib plus the beancount compat shim)."
+            ),
+        );
+        if let Some(d) = expected.native_only.iter_mut().find(|d| **d == unsupported) {
+            *d = (
+                entry.to_string(),
+                line(span.start()),
+                "E8006".into(),
+                format!(
+                    "Plugin \"{name}\" is a Python plugin — skipped in LSP, validation may differ from `rledger check`"
+                ),
+                "information".into(),
+            );
+        }
+    }
+    expected
+}
+
+/// Exercise each permission boundary even in a checkout without the downloaded corpus.
+/// Keep a regular accounting error beside each difference.
+#[test]
+fn restricted_inputs_preserve_other_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap().join("books");
+    std::fs::create_dir(&dir).unwrap();
+    let entry = "main.beancount";
+    let path = dir.join(entry);
+    for (directive, disk_code, expected_code) in [
+        ("option \"documents\" \"missing\"", "E7006", None),
+        ("include \"../missing.beancount\"", "E0001", Some("E0003")),
+        ("plugin \"missing.example_module\"", "E8004", Some("E8006")),
+    ] {
+        let source = format!(
+            "{directive}\n2024-01-01 open Assets:Bank USD\n2024-01-02 balance Assets:Bank 1 USD\n"
+        );
+        std::fs::write(&path, &source).unwrap();
+        let reference = cli(&dir, entry);
+        assert!(reference.iter().any(|d| d.2 == disk_code), "{reference:?}");
+        let expected = access_expectations(&reference, &source, &dir, entry);
+        let (mut got, mut want) = match disk_code {
+            "E7006" => (
+                wasm(
+                    &rustledger_wasm::surface_probe::validate_source(&source),
+                    entry,
+                    &dir,
+                ),
+                expected.no_disk,
+            ),
+            "E0001" => (
+                ffi(
+                    &rustledger_ffi_component::surface_probe::validate_file(path.to_str().unwrap())
+                        .errors,
+                    entry,
+                    &dir,
+                ),
+                expected.confined,
+            ),
+            _ => (lsp(&source, &path, entry), expected.native_only),
+        };
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{directive}");
+        assert!(got.iter().any(|d| d.2 == "E2001" && d.1 == 3), "{got:?}");
+        assert!(!got.iter().any(|d| d.2 == disk_code));
+        if let Some(code) = expected_code {
+            assert!(got.iter().any(|d| d.2 == code && d.1 == 1), "{got:?}");
+        }
+    }
+}
+
+#[test]
+fn timeline_failures_keep_the_entry_and_refuse_partial_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let entry = "main.beancount";
+    let path = dir.join(entry);
+    let source = "2024-01-01 open Assets:A\n2024-01-01 open Assets:B\n2024-01-02 * \"move\"\n  transfer_id: \"m\"\n  Assets:A -1 BTC\n  Assets:B 1 BTC\n";
+    std::fs::write(&path, source).unwrap();
+    let expected = cli(dir, entry);
+    assert_eq!(expected.len(), 1);
+    assert_eq!((&*expected[0].2, expected[0].1), ("BOOK", 3));
+    assert_eq!(lsp(source, &path, entry), expected);
+    assert_eq!(lsp_server(&path, source, dir), expected);
+    use rustledger_wasm::surface_probe as web;
+    assert_eq!(wasm(&web::validate_source(source), entry, dir), expected);
+    assert_eq!(
+        wasm(
+            &web::validate_multi_file(file_map(dir), entry).unwrap(),
+            entry,
+            dir
+        ),
+        expected
+    );
+    for (errors, booked) in web::parsed_ledger(source)
+        .into_iter()
+        .chain(web::ledger(file_map(dir), entry).unwrap())
+    {
+        assert_eq!(wasm(&errors, entry, dir), expected);
+        assert!(booked.is_empty());
+    }
+    let file = rustledger_ffi_component::surface_probe::validate_file(path.to_str().unwrap());
+    assert_eq!(ffi(&file.errors, entry, dir), expected);
+}
 
 /// One surface's output for one corpus file, set beside `check`'s.
 struct Compared<T> {
@@ -988,9 +1089,15 @@ fn every_surface_reports_what_check_reports() {
             got: loaded.entries.iter().map(wit_fingerprint).collect(),
         });
 
-        // Diagnostics: exactly `check`'s, but for an allowed difference.
+        let expected = access_expectations(&reference, &source, &dir, &entry);
         for Compared { surface, got } in diagnostics {
-            let mut want = reference.clone();
+            let mut want = match surface {
+                "ffi validate-file" => &expected.confined,
+                "lsp" => &expected.native_only,
+                s if SINGLE_SOURCE.contains(&s) || VFS.contains(&s) => &expected.no_disk,
+                _ => &reference,
+            }
+            .clone();
             let mut got = got;
             for (i, allowed) in ALLOWED.iter().enumerate() {
                 if !allowed.surfaces.iter().any(|g| g.contains(&surface)) {
@@ -1031,8 +1138,20 @@ fn every_surface_reports_what_check_reports() {
         }
 
         // Booked directives: those of the validating load `check` runs.
-        let canonical = canonical_directives(&path);
+        let (canonical, blocked) = canonical_directives(&path);
         for Compared { surface, got } in booked {
+            // The component exports financial snapshots. Its diagnostics
+            // above must still agree even when it must withhold every entry.
+            // The editor probes also inspect recoverable parser output.
+            if blocked && matches!(surface, "ffi load" | "ffi load-file") {
+                if !got.is_empty() {
+                    failures.push(format!(
+                        "{name}: {surface} exposed {} entries from a blocked ledger",
+                        got.len()
+                    ));
+                }
+                continue;
+            }
             let allowed = ALLOWED_BOOKING
                 .iter()
                 .position(|a| a.files.contains(&name.as_str()) && a.surfaces.contains(&surface));

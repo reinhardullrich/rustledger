@@ -342,19 +342,20 @@ fn test_pad_ranks_accounts_by_line_across_files() {
     assert_eq!(pad_at_cost_messages(&main), [D_FIRST]);
 }
 
-/// A plugin's entry has the line the plugin gives it in beancount's entry
-/// order (#2901): the `open` `auto_accounts` makes for `Assets:A:D` is line
-/// 2 (its account's place in the sorted list), before the written same-date
-/// `open` of `Assets:A:C` on line 8. bean-check 3.2.3 prints
-/// `(1 DDD, 1 CCC, ...)`.
+/// A refused automatic open cannot outrank the real open of Assets:A:C.
 #[test]
-fn test_pad_ranks_a_plugins_open_first() {
+fn pad_keeps_the_written_open_first() {
     let fixture = write_fixture(&format!(
         "plugin \"beancount.plugins.auto_accounts\"\n2024-01-01 open Assets:A\n\
          2024-01-01 open Assets:Cash\n2024-01-01 open Equity:O\n{RANK_TAIL}\
          2024-02-02 open Assets:A:C\n{RANK_END}"
     ));
-    assert_eq!(pad_at_cost_messages(fixture.path()), [D_FIRST]);
+    assert_eq!(
+        pad_at_cost_messages(fixture.path()),
+        [
+            "Attempt to pad an entry with cost for balance: (1 CCC, 1 DDD, 10 STK {10 USD, 2024-02-01})"
+        ]
+    );
 }
 
 /// Write `files` (name, text) into a fresh directory; the main file is the
@@ -596,14 +597,9 @@ fn test_pad_ranks_a_globs_matches_ahead_of_their_includes() {
     );
 }
 
-/// An `open` `auto_accounts` makes has the line the plugin numbers it with,
-/// its account's place among every account the ledger names (#2901), and
-/// comes ahead of a written `open` tied with it: `Assets:A:B1` is 1, ahead
-/// of the written `Assets:A:C` on line 1; `Assets:A:B2` is 2 and
-/// `Assets:A:D` 4. bean-check 3.2.3 prints
-/// `(1 B1X, 1 CCC, 1 B2X, 1 DDD, ...)`.
+/// Account names from a refused automatic open cannot reorder the real postings.
 #[test]
-fn test_pad_ranks_a_plugins_open_by_the_line_the_plugin_gives_it() {
+fn pad_preserves_posting_order_after_rejected_opens() {
     let fixture = write_fixture(&format!(
         "2024-02-02 open Assets:A:C\nplugin \"beancount.plugins.auto_accounts\"\n\
          2024-01-01 open Assets:A\n2024-01-01 open Assets:Cash\n2024-01-01 open Equity:O\n\
@@ -615,6 +611,6 @@ fn test_pad_ranks_a_plugins_open_by_the_line_the_plugin_gives_it() {
     assert_eq!(
         pad_at_cost_messages(fixture.path()),
         ["Attempt to pad an entry with cost for balance: \
-          (1 B1X, 1 CCC, 1 B2X, 1 DDD, 10 STK {10 USD, 2024-02-01})"]
+          (1 CCC, 1 DDD, 1 B1X, 1 B2X, 10 STK {10 USD, 2024-02-01})"]
     );
 }

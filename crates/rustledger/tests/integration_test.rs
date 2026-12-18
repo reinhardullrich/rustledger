@@ -728,7 +728,7 @@ fn test_query_print_outputs_directives() {
         "PRINT should emit directives, got:\n{stdout}"
     );
     // Raw ledger text, as bean-query prints it: no table header, no padding,
-    // no row-count footer, and the interpolated amount (#2426).
+    // no row-count footer. Preserve the interpolated amount and its origin.
     assert_eq!(
         stdout,
         "2020-01-01 open Assets:Cash USD\n\
@@ -736,6 +736,6 @@ fn test_query_print_outputs_directives() {
          \n\
          2020-02-01 * \"p\"\n  \
            Assets:Cash   10.00 USD\n  \
-           Equity:O     -10.00 USD\n"
+           Equity:O     -10.00 USD\n    inferred_units: -10.00 USD\n"
     );
 }

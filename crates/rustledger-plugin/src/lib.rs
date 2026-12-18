@@ -83,3 +83,21 @@ pub use types::{
 pub use untrusted::{
     EscapedSource, escape_untrusted_line, escape_untrusted_source, escape_untrusted_text,
 };
+
+/// A ledger host accepts diagnostics only. A complete list of keeps in
+/// input order is the sole identity operation, including for an empty ledger.
+///
+/// # Errors
+/// Returns an error for any edit, omission, duplication or reordering.
+pub fn validate_read_only(len: usize, ops: &[PluginOp]) -> Result<(), &'static str> {
+    if ops.len() == len
+        && ops
+            .iter()
+            .enumerate()
+            .all(|(index, op)| matches!(op, PluginOp::Keep(i) if *i == index))
+    {
+        Ok(())
+    } else {
+        Err("ledger plugins are read-only. Entries cannot be added, changed, removed or reordered")
+    }
+}

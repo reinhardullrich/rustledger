@@ -75,7 +75,7 @@ struct Report {
 /// A transaction's identity across inputs: its own source location, and for
 /// a padding entry the `balance` it satisfies (one `pad` can pad several
 /// currencies, each its own entry at the pad's location).
-type Key = ((PathBuf, usize), Option<(PathBuf, usize)>);
+type Key = (super::load::TransactionKey, Option<(PathBuf, usize)>);
 
 /// Where a transaction or padding entry is, as the lint reports and
 /// deduplicates it.
@@ -334,7 +334,7 @@ fn padding_site(
         );
         Site {
             key: (
-                (pad_source.path.clone(), pad.span.start()),
+                (pad_source.path.clone(), pad.span.start(), false),
                 Some(balance_key),
             ),
             file: pad_source.path.display().to_string(),
@@ -353,6 +353,7 @@ fn padding_site(
                 (
                     PathBuf::from(format!("<unlocated pad {}>", *unlocated_pads)),
                     0,
+                    false,
                 ),
                 None,
             ),
@@ -776,17 +777,11 @@ mod tests {
                 "include \"child.bean\"\n",
             ),
         );
-        let error = inspect(&args(vec![child.clone(), main]))
+        let err = inspect(&args(vec![child.clone(), main]))
             .err()
             .unwrap()
             .to_string();
-        assert_eq!(
-            error,
-            format!(
-                "{}:3: transaction differs between input ledgers",
-                child.display()
-            )
-        );
+        assert!(err.contains("read-only"), "{err}");
     }
 
     #[test]
@@ -825,7 +820,7 @@ mod tests {
             dir.path(),
             "main.bean",
             concat!(
-                "plugin \"beancount.plugins.auto_accounts\"\n",
+                "plugin \"beancount.plugins.noduplicates\"\n",
                 "2024-01-02 * \"move\"\n",
                 "  Assets:UnitA:Cash -2 USD\n",
                 "  Assets:UnitB:Cash 2 USD\n"
@@ -861,23 +856,16 @@ mod tests {
                 )
             ),
         );
-        let error = inspect(&args(vec![file.clone()]))
+        let err = inspect(&args(vec![file.clone()]))
             .err()
             .unwrap()
             .to_string();
-        assert_eq!(
-            error,
-            format!(
-                "{}:6: cannot audit transactions touching groups A, B: several transactions \
-                 share one source location (a plugin inserted one)",
-                file.display()
-            )
-        );
+        assert!(err.contains("read-only"), "{err}");
     }
 
     /// A `forecast` of transactions touching no group does not stop the run.
     #[test]
-    fn test_cross_group_answers_over_unrelated_forecast() {
+    fn test_cross_group_rejects_unrelated_forecast() {
         let dir = tempfile::tempdir().unwrap();
         let file = write(
             dir.path(),
@@ -894,17 +882,13 @@ mod tests {
                 )
             ),
         );
-        let (status, report, _) = inspect(&args(vec![file])).unwrap();
-        assert_eq!(status, ExitCode::SUCCESS);
-        let findings = report["findings"].as_array().unwrap();
-        assert_eq!(findings.len(), 1, "{report}");
-        assert_eq!(findings[0]["line"], 9);
-        assert_eq!(report["unassigned_accounts"], 2);
+        let err = inspect(&args(vec![file])).err().unwrap().to_string();
+        assert!(err.contains("read-only"), "{err}");
     }
 
     /// A `forecast` within one group touches one group: it cannot cross.
     #[test]
-    fn test_cross_group_answers_over_forecast_within_one_group() {
+    fn test_cross_group_rejects_forecast_within_one_group() {
         let dir = tempfile::tempdir().unwrap();
         let file = write(
             dir.path(),
@@ -918,11 +902,8 @@ mod tests {
                 )
             ),
         );
-        let (_, report, _) = inspect(&args(vec![file])).unwrap();
-        assert!(
-            report["findings"].as_array().unwrap().is_empty(),
-            "{report}"
-        );
+        let err = inspect(&args(vec![file])).err().unwrap().to_string();
+        assert!(err.contains("read-only"), "{err}");
     }
 
     const EFFECTIVE_DATE: &str = concat!(
@@ -956,21 +937,14 @@ mod tests {
         );
         let mut args = args(vec![file.clone()]);
         args.group = vec!["A=Assets:UnitA".into(), "B=Expenses:UnitB".into()];
-        let error = inspect(&args).err().unwrap().to_string();
-        assert_eq!(
-            error,
-            format!(
-                "{}:8: cannot audit transactions touching groups A, B: several transactions \
-                 share one source location (a plugin inserted one)",
-                file.display()
-            )
-        );
+        let err = inspect(&args).err().unwrap().to_string();
+        assert!(err.contains("read-only"), "{err}");
     }
 
     /// An `effective_date` split of a transaction touching no group does not
     /// stop the run.
     #[test]
-    fn test_cross_group_answers_over_unrelated_effective_date() {
+    fn test_cross_group_rejects_unrelated_effective_date() {
         let dir = tempfile::tempdir().unwrap();
         let file = write(
             dir.path(),
@@ -987,12 +961,8 @@ mod tests {
         );
         let mut args = args(vec![file]);
         args.group = vec!["A=Assets:UnitA".into(), "B=Expenses:UnitB".into()];
-        let (status, report, _) = inspect(&args).unwrap();
-        assert_eq!(status, ExitCode::SUCCESS);
-        assert!(
-            report["findings"].as_array().unwrap().is_empty(),
-            "{report}"
-        );
+        let err = inspect(&args).err().unwrap().to_string();
+        assert!(err.contains("read-only"), "{err}");
     }
 
     const PAD_LEDGER: &str = concat!(

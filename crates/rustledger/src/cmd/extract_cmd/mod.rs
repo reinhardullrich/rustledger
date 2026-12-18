@@ -191,7 +191,7 @@ pub struct Args {
     #[arg(long)]
     pub date_column: Option<String>,
 
-    /// Date format, strftime-style (default: %Y-%m-%d)
+    /// Date format (default %Y-%m-%d), or Unix count in %s, unix-ms, unix-us or unix-ns
     #[arg(long)]
     pub date_format: Option<String>,
 
@@ -259,8 +259,9 @@ pub struct Args {
         clippy::doc_markdown,
         reason = "clap prints this doc as `--help` text, where backticks would show"
     )]
+    /// CSV uses an IANA source zone for offset-free times. Without a zone, these stay unresolved.
     /// SimpleFIN: the time zone a timestamp's date is taken in, an IANA name
-    /// (America/New_York) or a UTC offset (-05:00). Default: the system's.
+    /// (America/New_York) or a UTC offset (-05:00). Default: UTC.
     #[arg(long, value_name = "TZ", allow_hyphen_values = true)]
     pub timezone: Option<String>,
 
@@ -518,8 +519,10 @@ fn report_existing_matches(
     }
 
     let (mut by_id, mut amount_only, mut pending_posted, mut near_date) = (0, 0, 0, 0);
+    let mut csv_rows = 0;
     for m in &matches {
         match m.reason {
+            DuplicateReason::CsvRow => csv_rows += 1,
             // A pending charge that posted under its own id updates its
             // entry: counted and listed with those that posted under a new id.
             DuplicateReason::IdLink(_)
@@ -564,14 +567,19 @@ fn report_existing_matches(
     } else {
         format!(
             "Filtered {} duplicate transaction(s) already in the existing ledger \
-         ({}{} by date, amount and text{}{}){}:",
+         ({}{} by date, amount and text{}{}{}){}:",
             listed_total - near_date,
             if options.list_id_links {
                 format!("{by_id} by id link, ")
             } else {
                 String::new()
             },
-            listed_total - near_date - (by_id - counted) - amount_only - pending_posted,
+            listed_total - near_date - (by_id - counted) - amount_only - pending_posted - csv_rows,
+            if csv_rows > 0 {
+                format!(", {csv_rows} by CSV row")
+            } else {
+                String::new()
+            },
             if amount_only > 0 {
                 format!(", {amount_only} by date and amount alone")
             } else {
@@ -636,6 +644,9 @@ fn report_existing_matches(
             continue;
         }
         let check = match &m.reason {
+            _ if new_txn.meta.contains_key("source_time")
+                && new_txn.meta.get("executed_at") != old_txn.meta.get("executed_at") =>
+                Some(" -- check the timezone. The execution time changed. Review the existing entry before correcting it.".to_string()),
             DuplicateReason::IdLink(_) if posted_same_id => Some(format!(
                 " -- the existing entry is still pending, dated by its purchase; it posted on {} \
                  under the same id: the in-place update gives it that date, removes its \
@@ -1323,6 +1334,9 @@ fn overlay_cli_args(entry: &ImporterEntry, args: &Args) -> ImporterEntry {
     }
     if let Some(v) = &args.date_column {
         merged.date_column = Some(text(v));
+    }
+    if let Some(v) = &args.timezone {
+        merged.timezone = Some(v.clone());
     }
     if let Some(v) = &args.date_format {
         merged.date_format = Some(v.clone());
@@ -2501,6 +2515,10 @@ fn run_with_ledgers<W: Write>(
                 .has_header(!args.no_header)
                 .use_merchant_dict(args.use_merchant_dict);
 
+            if let Some(z) = &args.timezone {
+                builder = builder.timezone(z);
+            }
+
             // Column flags accept either a header name or a 0-based index (see
             // `apply_column`), so headerless CSVs can be imported positionally.
             builder = apply_column(
@@ -2728,6 +2746,26 @@ fn run_with_ledgers<W: Write>(
             .zip(found.dropped)
             .filter_map(|(d, gone)| (!gone).then_some(d))
             .collect();
+        // A mapping change can defeat the amount/currency duplicate filter
+        // without changing the source row identity. Never emit an invalid append.
+        fn event_id(d: &Directive) -> Option<&str> {
+            match d.meta().get("event_id") {
+                Some(rustledger_core::MetaValue::String(id)) => Some(id),
+                _ => None,
+            }
+        }
+        let mut ids = ledger
+            .directives
+            .iter()
+            .filter_map(|d| event_id(&d.value))
+            .collect::<std::collections::HashSet<_>>();
+        for id in filtered.iter().filter_map(event_id) {
+            if !ids.insert(id) {
+                anyhow::bail!(
+                    "conflicting event_id {id:?}. Review the currency, sign and amount before importing"
+                );
+            }
+        }
         if args.suggest_categories {
             suggest::apply_ml_suggestions_with_summary(
                 &mut filtered,

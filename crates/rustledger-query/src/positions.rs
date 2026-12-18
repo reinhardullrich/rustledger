@@ -175,13 +175,10 @@ fn cmp_cost(a: &OutputPosition<'_>, b: &OutputPosition<'_>) -> std::cmp::Orderin
             if ca.date != cb.date {
                 return ca.date.cmp(&cb.date);
             }
-            // Label is the last discriminator. It is part of `Cost`'s
-            // `Eq`/`Hash`, so two lots differing only by label are separate
-            // positions; without this they compared equal and their order
-            // fell out of hash iteration, which could differ run to run.
-            // With it the order is total: anything that still ties shares a
-            // key and was already netted.
-            ca.label.cmp(&cb.label)
+            // Independently acquired lots can share the same user label.
+            ca.origin
+                .cmp(&cb.origin)
+                .then_with(|| ca.label.cmp(&cb.label))
         }
         (Some(_), None) => std::cmp::Ordering::Greater,
         (None, Some(_)) => std::cmp::Ordering::Less,
@@ -197,6 +194,7 @@ mod tests {
 
     fn cost(n: Number, ccy: &str, day: i8, label: Option<&str>) -> Option<Cost> {
         Some(Cost {
+            origin: None,
             number: n,
             currency: ccy.into(),
             date: Some(NaiveDate::constant(2024, 1, day)),

@@ -190,22 +190,17 @@ Input File
     │
     ▼
 ┌─────────────────────────────────────┐
-│ 5. PARTITION + REGULAR PLUGINS      │
-│    (rustledger-plugin)              │
-│    - Every declared plugin, auto_   │
-│      accounts included, runs AFTER  │
-│      booking, in declared order, so │
-│      cost-spec-reading plugins see  │
-│      filled-in number_per           │
-│    - Native + WASM + Python         │
+│ 5. READ-ONLY PLUGINS                │
+│    - Inspect booked entries         │
+│    - Report diagnostics             │
+│    - Reject changes and reordering  │
 └─────────────────────────────────────┘
     │
     ▼
 ┌─────────────────────────────────────┐
 │ 6. LATE VALIDATION                  │
 │    (rustledger-validate)            │
-│    - On what the plugins produced,  │
-│      as beancount validates:        │
+│    - On the original booked entries │
 │    - Open/close/pad/note/document,  │
 │      posting presence and dates     │
 │    - Balance assertions             │
@@ -217,9 +212,8 @@ Input File
 ┌─────────────────────────────────────┐
 │ 7. FINALIZE + RE-MERGE              │
 │    (rustledger-loader)              │
-│    - Re-merge plugin-emitted        │
-│      directives back into the       │
-│      sorted stream                  │
+│    - Restore refused entries for    │
+│      diagnostic use                 │
 │    - Build the final LoadedLedger   │
 └─────────────────────────────────────┘
     │

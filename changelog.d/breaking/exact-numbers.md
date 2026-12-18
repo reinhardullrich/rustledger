@@ -9,11 +9,13 @@
   - The unused inventory queries `add_headroom_for` and `is_near_ceiling` and the constant `NEAR_CEILING` have been removed.
   - Inferred gains retain sub-cent amounts. Recurring fractions are written as `(numerator / denominator)`. Rebuild binary caches from journal text.
   - Transactions, lot costs, balance assertions and statement totals require exact equality. Legacy tolerances no longer affect the result. Add a blank posting such as `Expenses:Rounding` to record a confirmed broker difference on that transaction.
-  - The component contract advances to `rustledger:ledger@7.0.0`. Regenerate host bindings. The WASI API is 3.0. Rebuild plugins for ABI 4 and component plugins for 0.4.0. Budget totals and remaining amounts are required. Both `budget-row.used` and `budget-total.used` now carry an optional exact number string in place of a float.
+  - The component contract advances to `rustledger:ledger@9.0.0`. Regenerate host bindings. The WASI API is 3.0. Rebuild plugins for ABI 4 and component plugins for 0.4.0. Budget totals and remaining amounts are required. Both `budget-row.used` and `budget-total.used` now carry an optional exact number string in place of a float.
   - Python plugins receive `fractions.Fraction` for ledger amounts. Use integers or fractions in arithmetic. The bridge rejects floating-point amounts.
   - Merging a short position preserves its direction. Queries and opening balances replay merged lots. Priced sales and covers warn with E3005 if the quote and booked gain disagree, including separate expenses in the settlement currency.
   - Inventory addition, valuation and conversion return directly. A conflicting lot total still fails before mutation. E4004 now reports a zero quantity when a per-unit cost is required.
   - Consolidated queries respect each broker’s lot merges. Holdings keep open long and short positions separate.
-  - JSON costs include known lot dates and labels. Numeric metadata uses `{"number":"(100 / 3)"}`, distinct from a string. Regenerate WebAssembly bindings.
+  - JSON costs include known lot dates and labels. Numeric metadata uses `{"number":"(100 / 3)"}`, distinct from a string. The component now reports API `8.0` to match its WIT package. Regenerate WebAssembly bindings.
   - Written decimal places survive numeric compaction. Rebuild loader v103 and WebAssembly v189 caches from journal text.
   - Use `Number::checked_div` and `CostNumber::compound_per_unit` in place of `py_div` and `py_compound_per_unit`. The parser reports an invalid numeric token as `InvalidLiteral`.
+
+  - Component metadata preserves journal types. Handle errors from filters, clamps and duplicate checks. Financial operations reject prohibited plugin changes and exact balance failures. Rebuilding a booked session with an invalid entry rejects the complete list.
