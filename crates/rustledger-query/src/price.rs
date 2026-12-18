@@ -236,6 +236,7 @@ impl PriceDatabase {
     /// [`Self::best_chain`], which both chained lookups share.
     fn get_chained_price(&self, base: &str, quote: &str, date: NaiveDate) -> Option<Number> {
         self.best_chain(base, quote, |b, q| self.lookup_dated_at(b, q, date))
+            .map(|(_, rate)| rate)
     }
 
     /// Shared body of both chained lookups.
@@ -262,7 +263,12 @@ impl PriceDatabase {
     /// stale DIRECT price is returned without complaint too, so refusing only
     /// the chained case would be an inconsistent rule rather than a stricter
     /// one. Staleness as such is #2152.
-    fn best_chain<F>(&self, base: &str, quote: &str, first_leg: F) -> Option<Number>
+    fn best_chain<'a, F>(
+        &'a self,
+        base: &str,
+        quote: &str,
+        first_leg: F,
+    ) -> Option<(&'a str, Number)>
     where
         F: Fn(&str, &str) -> Option<(NaiveDate, Number)>,
     {
@@ -297,7 +303,48 @@ impl PriceDatabase {
                 best = Some(candidate);
             }
         }
-        best.map(|(_, _, _, rate)| rate)
+        best.map(|(_, _, via, rate)| (via, rate))
+    }
+
+    /// Portfolio valuation ranks paths by their oldest observation.
+    /// Ties prefer one quote. BQL retains its direct-first semantics.
+    pub(crate) fn rate_path<'a>(
+        &'a self,
+        base: &'a str,
+        quote: &'a str,
+        date: NaiveDate,
+        is_cash: impl Fn(&str) -> bool,
+    ) -> Option<Vec<(&'a str, NaiveDate, Number)>> {
+        if base == quote {
+            return Some(Vec::new());
+        }
+        let direct = self.observation_at(base, quote, date);
+        // A security can be written down to zero. Currency rates must be
+        // positive, even as one leg of a cross rate.
+        // Keep the date of an invalid quote as a cutoff. A newer valid
+        // cross can replace it, but an older path must not revive it.
+        if direct.as_ref().is_none_or(|(day, _)| *day < date)
+            && let Some((via, _)) = self.best_chain(base, quote, |b, q| {
+                if (b == base && !is_cash(q)) || (b != base && !is_cash(b)) {
+                    return None;
+                }
+                self.lookup_dated_at(b, q, date)
+                    .filter(|(_, r)| r > &Number::ZERO || !is_cash(b))
+            })
+            && let Some((first, a)) = self.lookup_dated_at(base, via, date)
+            && let Some((second, b)) = self.lookup_dated_at(via, quote, date)
+            && direct
+                .as_ref()
+                .is_none_or(|(day, _)| first.min(second) > *day)
+        {
+            return Some(vec![(via, first, a), (quote, second, b)]);
+        }
+        let (day, rate) = direct?;
+        let rate = rate?;
+        if is_cash(base) && rate <= Number::ZERO {
+            return None;
+        }
+        Some(vec![(quote, day, rate)])
     }
 
     /// Get the latest price of a currency (most recent date).
@@ -326,6 +373,7 @@ impl PriceDatabase {
     /// Latest-rate variant of [`Self::get_chained_price`].
     fn get_chained_latest_price(&self, base: &str, quote: &str) -> Option<Number> {
         self.best_chain(base, quote, |b, q| self.lookup_dated_latest(b, q))
+            .map(|(_, rate)| rate)
     }
 
     /// Convert an amount to a target currency.

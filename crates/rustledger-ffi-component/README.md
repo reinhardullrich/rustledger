@@ -7,11 +7,21 @@ the WASI-p1 → p2 migration ([#1384](https://github.com/rustledger/rustledger/i
 `wit/world.wit` is the single source of truth for the wire shape; `src/lib.rs`
 and `src/convert.rs` implement the `rustledger` world's exports. The contract
 is `rustledger:ledger@9.x`; the `package` line of `world.wit` gives the exact
-version. The component reports `9.0` at runtime. All
+version. The component reports `9.1` at runtime. All
 numeric query cells use `number(string)`, including counts and whole values.
 Budget rows and totals expose usage as an optional exact string. Regenerate
 host bindings and accept decimals and fractions such as `(1 / 3)` for numeric
 strings. The two annualized return estimates still use floating point.
+
+## New in 9.1
+
+Regenerate bindings to use [session.performance](../../docs/commands/report.md#daily-portfolio-performance).
+The operation accepts one JSON request and returns an exact report or an error.
+Omit `currency` to use the journal's first `operating_currency`. The `cash`
+list opts additional symbols such as USDT into cash treatment and FX routing.
+Standard fiat currencies already qualify.
+The session checks booking and validation first. The existing `returns` operation
+keeps its since-inception interface.
 
 ## Migrating to 9.0
 

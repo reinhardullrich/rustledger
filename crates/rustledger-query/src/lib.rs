@@ -31,6 +31,7 @@ pub mod completions;
 pub mod error;
 pub mod executor;
 pub mod parser;
+pub mod performance;
 mod positions;
 pub mod price;
 pub mod returns;

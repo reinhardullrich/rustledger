@@ -3319,6 +3319,7 @@ dependencies = [
 name = "rustledger-query"
 version = "0.25.0"
 dependencies = [
+ "blake3",
  "criterion",
  "insta",
  "jiff",
@@ -3333,6 +3334,7 @@ dependencies = [
  "rustledger-parser",
  "rustledger-proptest",
  "rustledger-returns",
+ "serde",
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",

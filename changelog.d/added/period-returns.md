@@ -1,0 +1,1 @@
+- **Portfolio performance**: Use `report returns --start` or `--period ytd` to measure a selected period with opening positions, daily cash flows and price evidence.

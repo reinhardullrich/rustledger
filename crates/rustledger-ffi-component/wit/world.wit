@@ -15,7 +15,7 @@
 // `importer` (identify / infer / extract). The host provides `host` (decrypt).
 // All exports are implemented in `crates/rustledger-ffi-component`.
 
-package rustledger:ledger@9.0.0;
+package rustledger:ledger@9.1.0;
 
 /// Shared data types, translated 1:1 from `types/output.rs`.
 interface types {
@@ -755,6 +755,10 @@ interface ledger {
     /// price directives and implicit transaction prices. Query failures, failed
     /// balance assertions, missing prices and invalid dates block returns.
     returns: func(investments: list<string>, income: list<string>, currency: string, end-date: string) -> result<returns-result, string>;
+
+    /// Validated period report. Request and result use the exact JSON schema
+    /// documented under investment returns. Amounts and TWR are exact strings.
+    performance: func(request-json: string) -> result<string, string>;
     /// Budgeted vs actual over the held ledger (WIT 3.10.0) — the `rledger
     /// report budget` engine over the boundary, so a host UI can render a
     /// budget view without re-deriving supersession, calendar anchoring or the

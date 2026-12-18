@@ -16,6 +16,9 @@ readme = "README.md"
 bench = false
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
 rustledger-core.workspace = true
 rustledger-booking.workspace = true
 rustledger-parser.workspace = true
@@ -31,7 +34,6 @@ rayon.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 insta.workspace = true
 criterion.workspace = true
 proptest.workspace = true

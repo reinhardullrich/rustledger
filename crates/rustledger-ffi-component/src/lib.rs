@@ -92,7 +92,7 @@ use exports::rustledger::ledger::util::{Guest as UtilGuest, TypesInfo};
 /// encrypted (`.gpg`/`.asc`) ledgers can be decrypted by the host (#1667);
 /// 3.1 added the `diff` field on `balance-dir` (#1663); 3.0 was the breaking
 /// `expand-pads` parameter on `load`/`load-file` (#1628).
-const API_VERSION: &str = "9.0";
+const API_VERSION: &str = "9.1";
 
 struct Component;
 
@@ -202,6 +202,10 @@ impl GuestSession for LedgerSession {
     ) -> Result<ReturnsResult, String> {
         self.state
             .returns(&investments, &income, &currency, &end_date)
+    }
+
+    fn performance(&self, request_json: String) -> Result<String, String> {
+        self.state.performance(&request_json)
     }
 
     fn budget(

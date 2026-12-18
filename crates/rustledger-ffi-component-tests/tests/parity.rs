@@ -752,6 +752,136 @@ fn session_format_honors_display_precision() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn session_daily_performance_uses_validated_history() -> Result<()> {
+    if !component_built() {
+        return Ok(());
+    }
+    let src = r#"option "operating_currency" "EUR"
+2023-01-01 open Assets:Broker
+  returns-group: "Primary"
+2023-01-01 open Assets:Broker:Sub
+  returns-group: "Secondary"
+2023-01-01 open Assets:Cash
+2023-01-01 * "Earlier lot"
+  Assets:Broker 3 ACME {60 EUR}
+  Assets:Cash -180 EUR
+2023-12-31 price ACME 100 EUR
+2024-01-01T22:59:59Z price ACME 110 EUR
+2024-01-01T23:00:00Z price ACME 900 EUR
+"#;
+    let (mut store, inst) = instantiate()?;
+    let session = inst.rustledger_ledger_ledger().session();
+    let handle = session.call_constructor(&mut store, src)?;
+    let req = r#"{"start":"2024-01-01","end":"2024-01-01","investments":["Assets:Broker"],"currency":"EUR","timezone":"Europe/Vienna"}"#;
+    let json = session
+        .call_performance(&mut store, handle, req)?
+        .map_err(anyhow::Error::msg)?;
+    let report: serde_json::Value = serde_json::from_str(&json)?;
+    assert_eq!(report["opening"], "300");
+    assert_eq!(report["closing"], "330");
+    assert_eq!(report["quotes"][0]["source_moment"], "2023-12-31");
+    assert_eq!(report["quotes"][1]["source_moment"], "2024-01-01T22:59:59Z");
+    assert_eq!(report["quotes"][1]["inverse"], false);
+    assert_eq!(report["derived_gains"], "0");
+    assert_eq!(report["twr"], "0.1");
+    let implicit = req.replace(r#""currency":"EUR","#, "");
+    let inferred = session
+        .call_performance(&mut store, handle, &implicit)?
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(inferred, json);
+    let mut group = report["request"].clone();
+    group["group"] = "Primary".into();
+    let grouped = session
+        .call_performance(&mut store, handle, &group.to_string())?
+        .map_err(anyhow::Error::msg)?;
+    let row: serde_json::Value = serde_json::from_str(&grouped)?;
+    assert_eq!(row["group_selection"], report["request"]);
+    assert!(row["warnings"].to_string().contains("overlap by prefix"));
+    assert_ne!(row["report_id"], report["report_id"]);
+    assert_eq!(
+        session
+            .call_performance(&mut store, handle, &row["request"].to_string())?
+            .map_err(anyhow::Error::msg)?,
+        grouped
+    );
+    group["group"] = "Missing".into();
+    assert!(
+        session
+            .call_performance(&mut store, handle, &group.to_string())?
+            .is_err()
+    );
+    assert!(session.call_performance(&mut store, handle, "{}")?.is_err());
+    handle.resource_drop(&mut store)?;
+    let alerted = session.call_constructor(
+        &mut store,
+        &format!(
+            r#"{src}2023-01-01 open Income:Gain
+2024-01-01 * "Sale"
+  Assets:Broker -1 ACME {{60 EUR}} @ 120 EUR
+  Assets:Cash 110 EUR
+  Income:Gain -50 EUR
+"#
+        ),
+    )?;
+    let warned = session
+        .call_performance(&mut store, alerted, req)?
+        .map_err(anyhow::Error::msg)?;
+    let warning_row: serde_json::Value = serde_json::from_str(&warned)?;
+    assert!(
+        warning_row["warnings"].to_string().contains("E3005"),
+        "{warned}"
+    );
+    alerted.resource_drop(&mut store)?;
+    let mixed = session.call_constructor(
+        &mut store,
+        r#"2023-01-01 open Assets:Broker
+2023-01-01 open Assets:Cash
+2023-01-01 open Income:Gain
+2023-12-01 * "Earlier lot"
+  Assets:Broker 1 ACME {100 USD}
+  Assets:Cash -100 USD
+2024-01-01 price USD 0.9 EUR
+2024-01-01 * "Sale"
+  Assets:Broker -1 ACME {100 USD} @ 120 USD
+  Assets:Broker 80 EUR @@ 100 USD
+  Assets:Broker 20 USD
+  Income:Gain -20 USD
+"#,
+    )?;
+    let mut cash = report["request"].clone();
+    cash["securities"] = serde_json::json!(["USD", "EUR"]);
+    cash["gains"] = serde_json::json!(["Income:Gain"]);
+    let saved = session
+        .call_performance(&mut store, mixed, &cash.to_string())?
+        .map_err(anyhow::Error::msg)?;
+    let row: serde_json::Value = serde_json::from_str(&saved)?;
+    assert_eq!(row["deposits"], "98");
+    let legs: Vec<_> = row["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["posting_index"] == 0)
+        .collect();
+    assert_eq!(legs.len(), 2);
+    assert_eq!(legs[0]["related_postings"], serde_json::json!([1]));
+    assert_eq!(legs[1]["related_postings"], serde_json::json!([2]));
+    assert_eq!(
+        session
+            .call_performance(&mut store, mixed, &row["request"].to_string())?
+            .map_err(anyhow::Error::msg)?,
+        saved
+    );
+    mixed.resource_drop(&mut store)?;
+    let bad = session.call_constructor(
+        &mut store,
+        &format!("{src}2024-01-02 balance Assets:Broker 9 ACME\n"),
+    )?;
+    assert!(session.call_performance(&mut store, bad, req)?.is_err());
+    bad.resource_drop(&mut store)?;
+    Ok(())
+}
+
 /// `session.returns` (WIT 3.9.0, #1847): the component's returns over the held
 /// ledger must equal the NATIVE `rustledger_query::scope_returns` over the same
 /// interpolated, pad-expanded stream — the SAME composition the CLI's `report returns`

@@ -2846,6 +2846,28 @@ impl SessionState {
             .map_or_else(|| "unknown".to_string(), |k| k.as_str().to_string())
     }
 
+    /// Report over the same validated snapshot as the other financial methods.
+    pub fn performance(&self, json: &str) -> Result<String, String> {
+        let booked = self.report_state()?;
+        let mut request: rustledger_query::performance::Request =
+            serde_json::from_str(json).map_err(|e| format!("invalid performance request: {e}"))?;
+        request.resolve_currency(&self.options.operating_currency)?;
+        let directives = self
+            .padded
+            .get_or_init(|| rustledger_booking::merge_with_padding(booked, self.padding.clone()));
+        let warnings = self
+            .errors
+            .iter()
+            .map(|e| {
+                rustledger_query::performance::validation_warning(e.code.as_deref(), &e.message)
+            })
+            .collect();
+        let result =
+            rustledger_query::performance::History::new(directives, &request.timezone, &warnings)?
+                .calculate(&request)?;
+        serde_json::to_string(&result).map_err(|e| e.to_string())
+    }
+
     /// Investment returns over the held ledger (WIT 3.9.0, #1847): the
     /// `rledger report returns` engine over the boundary, so a host charts
     /// returns without re-deriving the cash-flow extraction or the XIRR/TWR

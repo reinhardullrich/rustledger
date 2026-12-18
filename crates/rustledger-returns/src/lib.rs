@@ -32,6 +32,7 @@
 
 use rustledger_core::NaiveDate;
 use rustledger_core::Number;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod extract;
 pub use extract::{
@@ -62,11 +63,7 @@ impl CashFlow {
 /// Day-count basis: actual days over a 365-day year, matching the convention
 /// used by spreadsheet `XIRR` and beangrow.
 const DAYS_PER_YEAR: f64 = 365.0;
-/// A rate is accepted as a root when `|NPV|` is within this **fraction of the
-/// gross flow magnitude**. A relative tolerance is essential: a fixed absolute
-/// threshold is unreachable for a million-dollar portfolio (so the solver would
-/// spin) and trivially satisfied for a sub-cent one (so it would accept any
-/// rate as a "root").
+/// Final residual relative to the discounted, rather than nominal, cash flows.
 const NPV_REL_TOLERANCE: f64 = 1e-9;
 /// Lower end of the root-search bracket: just above the `rate = -1` pole, so
 /// near-total-loss IRRs (down to ~-99.99999%) are still reachable.
@@ -138,12 +135,7 @@ pub fn xirr(flows: &[CashFlow]) -> Option<f64> {
 
     // A cancelling pair on the same day must affect neither the equation
     // nor its convergence threshold. Net exactly before conversion to f64.
-    let mut net = std::collections::BTreeMap::new();
-    for f in flows {
-        let entry = net.entry(f.date).or_insert(Number::ZERO);
-        *entry += &f.amount;
-    }
-    net.retain(|_, amount| !amount.is_zero());
+    let net = net_flows(flows);
     let origin = *net.keys().next()?;
     // With only two dates the growth factor is known exactly. Converting
     // both legs first can make a tiny gain and a tiny loss indistinguishable.
@@ -154,42 +146,227 @@ pub fn xirr(flows: &[CashFlow]) -> Option<f64> {
         let days = end_date.since(origin).ok()?.get_days();
         return annualized_rate(&factor, days).filter(|r| *r >= RATE_LOWER_BOUND);
     }
-    // Scaling every term equally preserves the roots. Normalize exactly
-    // before entering the numerical solver, even for very large books.
-    let magnitude = net.values().map(Number::abs).max()?;
-    let series = net
-        .into_iter()
-        .map(|(date, amount)| {
-            let days = date.since(origin).ok()?.get_days();
-            let scaled = (amount / &magnitude).to_f64()?;
-            if scaled == 0.0 {
-                return None;
-            }
-            Some((f64::from(days) / DAYS_PER_YEAR, scaled))
-        })
-        .collect::<Option<Vec<_>>>()?;
+    // Conventional investments have exactly one root. Use the same estimate
+    // as selected periods, including when a tiny profit would round away.
+    if net.values().next()?.is_sign_negative()
+        && net.values().next_back()? > &Number::ZERO
+        && net
+            .values()
+            .skip_while(|v| v.is_sign_negative())
+            .all(|v| v > &Number::ZERO)
+    {
+        let years = f64::from((*net.keys().next_back()? - origin).get_days()) / DAYS_PER_YEAR;
+        return solve_growth(&net, years)?.0;
+    }
+    let series = scaled_series(&net)?;
     if !series.iter().any(|&(_, a)| a > 0.0) || !series.iter().any(|&(_, a)| a < 0.0) {
         return None;
     }
 
-    let gross: f64 = series.iter().map(|&(_, a)| a.abs()).sum();
-    let tol = gross * NPV_REL_TOLERANCE;
+    // The first dated outlay never discounts. A large terminal payment
+    // must not let Newton stop before it has resolved that outlay.
+    let tol = series.first()?.1.abs() * 1e-12;
+    let verified = |rate: f64| {
+        if !rate.is_finite() || rate <= -1.0 {
+            return false;
+        }
+        relative_npv(&series, rate.ln_1p()).abs() <= NPV_REL_TOLERANCE
+    };
+    newton(&series, tol)
+        .filter(|r| verified(*r))
+        .or_else(|| brent(&series, tol).filter(|r| verified(*r)))
+}
 
-    // Both solvers self-verify: `newton` returns only a genuine root (its
-    // stall branch re-checks NPV) or `None`; `brent` returns only a root proven
-    // by a converged, finite, sign-changing bracket (IVT) or `None`. So a
-    // non-root can never reach here — no NPV re-check on the result. Crucially
-    // we do NOT re-verify `|NPV| <= tol`: near the rate=-1 pole the NPV
-    // derivative is enormous, so a rate pinned to full f64 precision can still
-    // have `|NPV|` a little above `tol`; that is a *genuine* root (the rate is
-    // correct), and an NPV re-check would wrongly reject it.
-    let candidate = newton(&series, tol).or_else(|| brent(&series, tol))?;
-    candidate.is_finite().then_some(candidate)
+fn net_flows(flows: &[CashFlow]) -> BTreeMap<NaiveDate, Number> {
+    let mut net = BTreeMap::<NaiveDate, Number>::new();
+    for f in flows {
+        *net.entry(f.date).or_default() += &f.amount;
+    }
+    net.retain(|_, a| !a.is_zero());
+    net
+}
+
+/// Annual XIRR and period return for a portfolio with a demonstrably unique
+/// rate. Report either estimate independently when the other is out of range.
+pub fn money_weighted(
+    flows: &[CashFlow],
+    warnings: &mut BTreeSet<String>,
+) -> (Option<f64>, Option<f64>) {
+    let net = net_flows(flows);
+    let mut signs = net.values().map(|n| n > &Number::ZERO).collect::<Vec<_>>();
+    signs.dedup();
+    // For alternating flows, a second sufficient uniqueness test is that
+    // cumulative investor cash stays nonpositive until the final payout.
+    // Summation by parts gives a strictly increasing discounted value after
+    // dividing by the last discount factor on (0,1], and no root above 1.
+    // Reverse time and negate all amounts to prove the loss case.
+    let mut cumulative = Number::ZERO;
+    let one_crossing = net.values().take(net.len().saturating_sub(1)).all(|v| {
+        cumulative += v;
+        cumulative <= Number::ZERO
+    }) && net.values().sum::<Number>() >= Number::ZERO;
+    let mut remaining = Number::ZERO;
+    let reverse = net
+        .values()
+        .rev()
+        .take(net.len().saturating_sub(1))
+        .all(|v| {
+            remaining += v;
+            remaining >= Number::ZERO
+        })
+        && net.values().sum::<Number>() <= Number::ZERO;
+    if signs != [false, true]
+        && !(signs.first() == Some(&false)
+            && signs.last() == Some(&true)
+            && (one_crossing || reverse))
+    {
+        warnings.insert(
+            if signs.len() > 2 {
+                "XIRR unavailable: multiple sign changes, uniqueness not established"
+            } else {
+                "XIRR unavailable: need dated investment and proceeds"
+            }
+            .into(),
+        );
+        return (None, None);
+    }
+    let (Some((first, initial)), Some((last, terminal))) =
+        (net.first_key_value(), net.last_key_value())
+    else {
+        return (None, None);
+    };
+    if net.len() == 2 {
+        let factor = -terminal / initial;
+        // A one-year span leaves the factor unchanged while checking that
+        // the estimated rate reconstructs the terminal payment.
+        let period = annualized_rate(&factor, 365);
+        let annual = annualized_rate(&factor, (*last - *first).get_days()).filter(|r| *r > -1.0);
+        if annual.is_none() {
+            warnings.insert("XIRR unavailable: annualization outside numerical range".into());
+        }
+        if period.is_none() {
+            warnings.insert("Period MWR outside numerical range".into());
+        }
+        return (annual, period);
+    }
+    let years = f64::from((*last - *first).get_days()) / DAYS_PER_YEAR;
+    let Some((annual, period)) = solve_growth(&net, years) else {
+        warnings.insert("XIRR unavailable: no reliable numerical solution".into());
+        return (None, None);
+    };
+    if annual.is_none() {
+        warnings.insert("XIRR unavailable: annualization outside numerical range".into());
+    }
+    if period.is_none() {
+        warnings.insert("Period MWR outside numerical range".into());
+    }
+    (annual, period)
+}
+
+// Solve for log growth before converting to a rate. Over short intervals a
+// finite period loss can have an annual estimate indistinguishable from -1.
+// The first and last signs and uniqueness have already been checked.
+fn solve_growth(
+    net: &BTreeMap<NaiveDate, Number>,
+    years: f64,
+) -> Option<(Option<f64>, Option<f64>)> {
+    let total = net.values().sum::<Number>();
+    if total.is_zero() {
+        return Some((Some(0.0), Some(0.0)));
+    }
+    let series = scaled_series(net)?;
+    // Near zero, subtracting rounded principal and proceeds can erase the
+    // entire profit. Start with the exact net and add only discount changes.
+    let profit = (total / net.values().map(Number::abs).max()?).to_f64()?;
+    if profit == 0.0 {
+        return None;
+    }
+    let balance = |log: f64| {
+        if (log * years).abs() <= 0.5 {
+            profit
+                + series
+                    .iter()
+                    .map(|(t, a)| a * (-log * t).exp_m1())
+                    .sum::<f64>()
+        } else {
+            relative_npv(&series, log)
+        }
+    };
+    let mut lo = -1.0;
+    let mut hi = 1.0;
+    for _ in 0..40 {
+        if balance(lo) >= 0.0 && balance(hi) <= 0.0 {
+            break;
+        }
+        lo *= 2.0;
+        hi *= 2.0;
+    }
+    // Stop at adjacent representable values, including subnormal rates.
+    loop {
+        let mid = lo.midpoint(hi);
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        let residual = balance(mid);
+        if residual == 0.0 {
+            lo = mid;
+            hi = mid;
+            break;
+        }
+        if residual > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let log = lo.midpoint(hi);
+    if log == 0.0 || relative_npv(&series, log).abs() > NPV_REL_TOLERANCE {
+        return None;
+    }
+    let estimate = |span: f64| {
+        let rate = (log * span).exp_m1();
+        (rate.is_finite()
+            && rate > -1.0
+            && relative_npv(&series, rate.ln_1p() / span).abs() <= NPV_REL_TOLERANCE)
+            .then_some(rate)
+    };
+    Some((estimate(1.0), estimate(years)))
+}
+
+// Scale uniformly before crossing the numerical boundary.
+fn scaled_series(net: &BTreeMap<NaiveDate, Number>) -> Option<Vec<(f64, f64)>> {
+    let origin = *net.keys().next()?;
+    let magnitude = net.values().map(Number::abs).max()?;
+    net.iter()
+        .map(|(date, amount)| {
+            let days = date.since(origin).ok()?.get_days();
+            let scaled = (amount / &magnitude).to_f64()?;
+            (scaled != 0.0).then_some((f64::from(days) / DAYS_PER_YEAR, scaled))
+        })
+        .collect()
+}
+
+// Compare discounted flows on a common scale, even over long horizons.
+fn relative_npv(series: &[(f64, f64)], log: f64) -> f64 {
+    let log_value = |(t, a): &(f64, f64)| a.abs().ln() - t * log;
+    let largest = series
+        .iter()
+        .map(log_value)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut balance = 0.0;
+    let mut scale = 0.0;
+    for term in series {
+        let value = (log_value(term) - largest).exp();
+        balance += value.copysign(term.1);
+        scale += value;
+    }
+    balance / scale
 }
 
 /// Convert the exact holding-period result only for the final annualized
 /// estimate. A one-year window needs no logarithm or numerical solver.
-fn annualized_rate(factor: &Number, days: i32) -> Option<f64> {
+#[must_use]
+pub fn annualized_rate(factor: &Number, days: i32) -> Option<f64> {
     if days <= 0 || factor <= &Number::ZERO {
         return None;
     }
@@ -198,16 +375,25 @@ fn annualized_rate(factor: &Number, days: i32) -> Option<f64> {
     if rate == 0.0 && !change.is_zero() {
         return None;
     }
-    if days == 365 {
-        return Some(rate);
-    }
     let years = f64::from(days) / DAYS_PER_YEAR;
-    if rate > -0.5 {
-        finite((rate.ln_1p() / years).exp_m1())
+    let log_growth = if rate > -0.5 {
+        rate.ln_1p()
     } else {
-        let growth = factor.to_f64().filter(|x| *x > 0.0)?;
-        finite(growth.powf(1.0 / years) - 1.0)
-    }
+        factor.to_f64().filter(|x| *x > 0.0)?.ln()
+    };
+    let annual = if days == 365 {
+        rate
+    } else {
+        (log_growth / years).exp_m1()
+    };
+    // Close to -1, even a finite estimate can imply very different proceeds.
+    // Compare the two discounted legs relative to their combined magnitude.
+    let error = ((annual.ln_1p() * years - log_growth) * 0.5).tanh().abs();
+    (annual.is_finite()
+        && annual > -1.0
+        && error <= NPV_REL_TOLERANCE
+        && (annual != 0.0 || change.is_zero()))
+    .then_some(annual)
 }
 
 /// Net present value of the series at `rate`.
@@ -447,6 +633,23 @@ mod tests {
             })
             .collect();
         npv(&series, rate)
+    }
+
+    #[test]
+    fn tiny_profit_after_a_second_deposit_keeps_its_sign() {
+        for delta in [-1_i32, 1] {
+            let flows = [
+                CashFlow::new(d(2022, 1, 1), dec!(-100)),
+                CashFlow::new(d(2023, 1, 1), dec!(-10)),
+                CashFlow::new(d(2024, 1, 1), dec!(110) + Number::new(i64::from(delta), 17)),
+            ];
+            // 100(1+r)^2 + 10(1+r) = 110 +/- 1e-17.
+            let expected = f64::from(delta) * 1e-17 / 210.0;
+            let (annual, period) = money_weighted(&flows, &mut BTreeSet::new());
+            assert_eq!(annual, xirr(&flows));
+            assert!(approx(annual.unwrap(), expected, 1e-32));
+            assert!(approx(period.unwrap(), 2.0 * expected, 1e-32));
+        }
     }
 
     #[test]

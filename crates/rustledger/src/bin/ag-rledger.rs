@@ -1779,6 +1779,19 @@ fn build_report(
                 .exit_code(agcli::ExitCode::USAGE));
             }
             Ok(Report::Returns {
+                period_options: Box::new(rustledger::cmd::report_cmd::PeriodOptions {
+                    start: string_flag(req, "start", None),
+                    period: string_flag(req, "period", None),
+                    security: flag_values(req, "security", None),
+                    cash: flag_values(req, "cash", None),
+                    dividend: flag_values(req, "dividend", None),
+                    gain: flag_values(req, "gain", None),
+                    interest: flag_values(req, "interest", None),
+                    fee: flag_values(req, "fee", None),
+                    tax: flag_values(req, "tax", None),
+                    treatment: string_flag(req, "treatment", None),
+                    max_age_days: optional_parse_flag(req, "max-age-days", None)?,
+                }),
                 investments,
                 income: flag_values(req, "income", Some("n")),
                 currency: string_flag(req, "currency", Some("c")),
@@ -2883,6 +2896,13 @@ const MULTI_VALUE_SHORTS: &[(&[&str], char, &str)] = &[
 /// single account; `lint linked-transit --account` is repeated, one transit
 /// account each).
 const MULTI_VALUE_COMMAND_FLAGS: &[(&[&str], &str)] = &[
+    (&["report", "r"], "security"),
+    (&["report", "r"], "cash"),
+    (&["report", "r"], "dividend"),
+    (&["report", "r"], "interest"),
+    (&["report", "r"], "fee"),
+    (&["report", "r"], "tax"),
+    (&["report", "r"], "gain"),
     (&["lint"], "account"),
     (&["lint"], "group"),
     (&["lint"], "fail-on"),
@@ -3369,6 +3389,7 @@ mod tests {
             built
         };
         let Ok(Report::Returns {
+            period_options,
             investments,
             income,
             currency,
@@ -3383,6 +3404,7 @@ mod tests {
             "-n",
             "Income:Div",
             "--currency=EUR",
+            "--period=ytd",
             "--end",
             "2024-12-31",
             "--by-group",
@@ -3391,6 +3413,7 @@ mod tests {
             panic!("returns did not build");
         };
         assert_eq!(investments, ["Assets:Broker", "Assets:Ira"]);
+        assert_eq!(period_options.period.as_deref(), Some("ytd"));
         assert_eq!(income, ["Income:Div"]);
         assert_eq!(currency.as_deref(), Some("EUR"));
         assert_eq!(end.as_deref(), Some("2024-12-31"));

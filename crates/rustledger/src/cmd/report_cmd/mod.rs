@@ -33,8 +33,10 @@ mod holdings;
 mod income;
 mod journal;
 mod networth;
+mod performance;
 mod prices;
 mod returns;
+pub use performance::PeriodOptions;
 mod stats;
 pub mod window;
 
@@ -246,6 +248,9 @@ pub enum Report {
     },
     /// Investment returns (money-weighted / XIRR) for an account scope
     Returns {
+        /// Select an inclusive period and the portfolio accounting rules.
+        #[command(flatten)]
+        period_options: Box<PeriodOptions>,
         /// Account prefix(es) holding the investment (repeatable). Required;
         /// defines the portfolio boundary, e.g. `Assets:Investments`.
         #[arg(short, long, required = true)]
@@ -777,6 +782,7 @@ pub fn run_with_writer<W: io::Write>(
 /// and surface any load error — BEFORE it creates the pager, so an
 /// existing-but-invalid ledger never flashes the alternate screen.
 struct LoadedReport {
+    validation_warnings: std::collections::BTreeSet<String>,
     today: jiff::civil::Date,
     /// Source-faithful directive stream (pads remain `Pad`). Used by
     /// reports that count/list source directive kinds.
@@ -882,7 +888,15 @@ fn load(
         .map(jiff::tz::TimeZone::get)
         .transpose()
         .context("invalid reporting timezone")?;
-    let ledger = rustledger_loader::process_for_report(raw, &options, zone.as_ref())
+    // Period returns fingerprint the original booked snapshot and project it
+    // in the shared history index, just as a component session does.
+    let projected_zone = if matches!(report,Report::Returns{period_options,..} if period_options.is_set())
+    {
+        None
+    } else {
+        zone.as_ref()
+    };
+    let ledger = rustledger_loader::process_for_report(raw, &options, projected_zone)
         .with_context(|| format!("failed to load {}", file.display()))?;
 
     // To the caller's sink, like every other diagnostic. These are the ones an
@@ -992,6 +1006,11 @@ fn load(
     let directives: Vec<_> = ledger.directives.into_iter().map(|s| s.value).collect();
 
     Ok(LoadedReport {
+        validation_warnings: ledger
+            .errors
+            .iter()
+            .map(|e| rustledger_query::performance::validation_warning(Some(&e.code), &e.message))
+            .collect(),
         today: zone
             .unwrap_or(jiff::tz::TimeZone::UTC)
             .to_datetime(jiff::Timestamp::now())
@@ -1206,26 +1225,46 @@ fn render<W: io::Write>(
             )?;
         }
         Report::Returns {
+            period_options,
             investments,
             income,
             currency,
             end,
             by_group,
         } => {
-            let outcome = returns::report_returns(
-                balance_input,
-                &loaded.operating_currency,
-                investments,
-                income,
-                currency.as_deref(),
-                end.as_deref(),
-                loaded.today,
-                *by_group,
-                &display_context,
-                format,
-                writer,
-                warnings,
-            )?;
+            let outcome = if period_options.is_set() {
+                performance::report(
+                    balance_input,
+                    &loaded.validation_warnings,
+                    &loaded.operating_currency,
+                    investments,
+                    income,
+                    currency.as_deref(),
+                    end.as_deref(),
+                    loaded.today,
+                    *by_group,
+                    period_options,
+                    &display_context,
+                    format,
+                    writer,
+                    warnings,
+                )?
+            } else {
+                returns::report_returns(
+                    balance_input,
+                    &loaded.operating_currency,
+                    investments,
+                    income,
+                    currency.as_deref(),
+                    end.as_deref(),
+                    loaded.today,
+                    *by_group,
+                    &display_context,
+                    format,
+                    writer,
+                    warnings,
+                )?
+            };
             // The report is already written. A partial `--by-group` report exits
             // non-zero so a pipeline gating on exit status does not treat an
             // incomplete report as a success. The exit-code policy lives here, at

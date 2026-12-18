@@ -170,6 +170,18 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// Consume a declared group, returning its investment and income prefixes.
+    #[must_use]
+    pub fn into_prefixes(self) -> (Vec<String>, Vec<String>) {
+        (self.investment, self.income)
+    }
+
+    /// Classify a booked leg including the endpoints of a linked transfer.
+    #[must_use]
+    pub fn posting_role(&self, tx: &Transaction, account: &Account) -> AccountRole {
+        classify(self, account, transit_route(tx, account).as_ref())
+    }
+
     /// Build a scope from investment and income account prefixes.
     #[must_use]
     pub const fn new(investment: Vec<String>, income: Vec<String>) -> Self {
@@ -256,13 +268,16 @@ fn transit_route(tx: &Transaction, account: &Account) -> Option<Route> {
 }
 
 fn classify(scope: &Scope, account: &Account, route: Option<&Route>) -> AccountRole {
-    if let Some((a, b)) = route
-        && scope.classify(a.as_str()) == AccountRole::Investment
+    let Some((a, b)) = route else {
+        return scope.classify(account.as_str());
+    };
+    // A broad prefix such as Assets must not pull unrelated transit legs in.
+    if scope.classify(a.as_str()) == AccountRole::Investment
         && scope.classify(b.as_str()) == AccountRole::Investment
     {
         AccountRole::Investment
     } else {
-        scope.classify(account.as_str())
+        AccountRole::External
     }
 }
 

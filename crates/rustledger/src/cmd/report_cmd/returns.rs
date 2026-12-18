@@ -46,11 +46,12 @@
 
 use super::{OutputFormat, csv_escape, json_escape, sanitize_display};
 use anyhow::{Context, Result};
+#[cfg(test)]
+use rustledger_core::MetaValue;
 use rustledger_core::Number;
-use rustledger_core::{Directive, DisplayContext, MetaValue, NaiveDate, is_subaccount_or_equal};
+use rustledger_core::{Directive, DisplayContext, NaiveDate};
 use rustledger_query::{scope_returns, scopes_returns};
 use rustledger_returns::{AccountRole, Scope};
-use std::collections::BTreeMap;
 use std::io::Write;
 
 /// The computed return figures for one scope (a group, or the whole portfolio).
@@ -140,74 +141,18 @@ fn compute_group(
 /// An empty result means no in-scope account carried a usable tag; the caller
 /// still emits the grouped output shape (an empty group list plus the
 /// whole-portfolio total), just with no group rows.
-fn build_groups(
+pub(super) fn build_groups(
     directives: &[Directive],
     whole_scope: &Scope,
     end_date: NaiveDate,
     warn: &mut dyn FnMut(String),
 ) -> Vec<(String, Scope)> {
-    // group name -> (investment accounts, income accounts)
-    let mut groups: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
-    // (account, group) for every tagged in-scope account, for the overlap check.
-    let mut tagged: Vec<(String, String)> = Vec::new();
-
-    for directive in directives {
-        let Directive::Open(open) = directive else {
-            continue;
-        };
-        // Bound grouping by the report horizon, exactly as flow extraction and
-        // valuation are: an account opened after `--end` does not exist yet in
-        // the reported period, so it must not form a (spurious, all-zero) group.
-        if open.date > end_date {
-            continue;
-        }
-        let account = open.account.to_string();
-        let name = match open.meta.get("returns-group") {
-            Some(MetaValue::String(name)) => name.clone(),
-            Some(_) => {
-                warn(format!(
-                    "returns-group on {account} ignored: value must be a quoted string"
-                ));
-                continue;
-            }
-            None => continue,
-        };
-        let role = whole_scope.classify(&account);
-        if role == AccountRole::External {
-            warn(format!(
-                "returns-group on {account} ignored: not under --investments or --income"
-            ));
-            continue;
-        }
-        let bucket = groups.entry(name.clone()).or_default();
-        if role == AccountRole::Income {
-            bucket.1.push(account.clone());
-        } else {
-            bucket.0.push(account.clone());
-        }
-        tagged.push((account, name));
-    }
-
-    // Cross-group prefix overlap: `Scope` classifies by prefix, so a tagged
-    // account that is an ancestor of (or identical to) another group's tagged
-    // account silently values the same holding in both groups.
-    for (i, (a, group_a)) in tagged.iter().enumerate() {
-        for (b, group_b) in &tagged[i + 1..] {
-            if group_a != group_b && (is_subaccount_or_equal(a, b) || is_subaccount_or_equal(b, a))
-            {
-                let (group_a, group_b) = (sanitize_display(group_a), sanitize_display(group_b));
-                warn(format!(
-                    "accounts {a} (group {group_a}) and {b} (group {group_b}) overlap by prefix; \
-                     the shared holding is counted in both groups"
-                ));
-            }
-        }
-    }
-
-    let rows: Vec<(String, Scope)> = groups
-        .into_iter()
-        .map(|(name, (investment, income))| (name, Scope::new(investment, income)))
-        .collect();
+    let rows = rustledger_query::performance::tagged_groups(
+        directives,
+        whole_scope,
+        end_date,
+        &mut |message| warn(sanitize_display(&message)),
+    );
 
     // Self-containment: a group that shares an in-scope account with the rest of
     // the portfolio (typically a pooled cash account) counts intra-portfolio
@@ -217,15 +162,6 @@ fn build_groups(
     // re-walking the stream per group).
     let shared = shared_inscope_accounts(directives, &rows, whole_scope, end_date);
     for (index, (name, _)) in rows.iter().enumerate() {
-        // `TOTAL` is the label of the whole-portfolio row; a group of the same
-        // name is indistinguishable from it in the text and CSV output (JSON
-        // keeps them structurally separate).
-        if name == "TOTAL" {
-            warn(
-                "group named \"TOTAL\" collides with the whole-portfolio total row in text/CSV output"
-                    .to_string(),
-            );
-        }
         if let Some(account) = &shared[index] {
             let name = sanitize_display(name);
             warn(format!(
@@ -276,10 +212,10 @@ fn shared_inscope_accounts(
             let mut shared_account: Option<&str> = None;
             for posting in &txn.postings {
                 let account = posting.account.as_str();
-                if scope.classify(account) != AccountRole::External {
+                if scope.posting_role(txn, &posting.account) != AccountRole::External {
                     touches_group = true;
                 } else if shared_account.is_none()
-                    && whole_scope.classify(account) != AccountRole::External
+                    && whole_scope.posting_role(txn, &posting.account) != AccountRole::External
                 {
                     shared_account = Some(account);
                 }

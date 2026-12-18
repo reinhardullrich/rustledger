@@ -306,6 +306,9 @@ The report lists units and cost basis. Units keep the decimal places they have (
 
 ### Investment Returns
 
+For year to date, a quarter or any interval, see [daily portfolio performance](#daily-portfolio-performance).
+The following end-only command keeps the original since-inception calculation.
+
 `returns` reports the annualized return of a portfolio, both:
 
 - **Money-weighted return (MWR / XIRR)** — the internal rate of return on *your*
@@ -354,9 +357,7 @@ Time-weighted return    6.24%
 > boundary cash flow to the reporting currency. (A missing price at an
 > *intermediate* cash-flow date is less fatal: it degrades the time-weighted
 > return to `n/a` while the rest of the summary is still reported.) Provide
-> `price` directives to cover your holdings at the report date, or declare
-> `plugin "beancount.plugins.implicit_prices"` to make each priced posting's
-> `@` price (or cost) a price.
+> explicit `price` directives. The fork rejects ledger modifications by plugins.
 
 #### What the report computes over
 
@@ -457,6 +458,288 @@ Notes on grouping:
 
 See [`returns-group:` metadata](../reference/syntax.md#returns-group-metadata) for
 the tagging syntax.
+
+### Daily portfolio performance
+
+Use inclusive dates in the reporting timezone. The timezone defaults to UTC.
+Calendar dates stay fixed. For timed events the report starts at local midnight
+and stops just before the midnight after the end date. A day can span 23 or 25 hours.
+
+Set the base currency once near the top of the journal.
+
+```beancount
+option "operating_currency" "EUR"
+```
+
+The daily CLI and component session use the first operating currency. Override
+it with `--currency` or the JSON `currency` field. Supply one of these if the
+journal has no operating currency.
+
+```bash
+rledger report book.bean returns --period ytd \
+  -i Assets:IBKR -i Assets:LYNX --dividend Income:Dividends \
+  --gain Income:Gains --fee Expenses:Broker --tax Expenses:Withholding
+
+rledger report book.bean returns --start 2025-03-17 --end 2025-08-23 \
+  --timezone Asia/Nicosia -i Assets:Broker --security BTC --currency EUR --format json
+```
+
+Choose `--start YYYY-MM-DD` or `--period`. Use `ytd`, `qtd`, `mtd`, a rolling
+day count such as `365d`, a year such as `2025`, or `inception`. The latter
+starts on the first nonzero selected holding posting. An earlier fee alone
+does not start the period. The end defaults to today in
+the reporting zone. A calendar year specifies both dates. A current day may
+still receive transactions and quotes. Save its inputs when issuing a report.
+
+**Define the portfolio explicitly.** Repeat `-i` to combine accounts. Selecting
+a broker includes its cash. Repeat `--security` to limit the holdings to a
+list of symbols. Each investment prefix must match an account. Each selected
+symbol must be held or declared in the selected accounts at some point in the
+book. A linked transfer within the portfolio stays invested in transit.
+Selecting one endpoint makes the departure a withdrawal or the receipt a deposit.
+An in-kind movement uses its market value on that day. Matching quantity and
+unit cost across accounts carry the same basis even if a posting includes an
+indicative price. A purchase against
+external cash uses the actual cash paid. A transit account counts only when
+both endpoints are selected, even under a broad prefix such as `Assets`.
+A transfer fee belongs to the account that paid it. A recipient-only report
+excludes the sender's fee even if the request names that fee account.
+For an ordinary transfer, a combined debit and separate debits give the
+same result when the paying account is clear. The recipient can also pay a
+charge. Keep each payer's debit explicit in that case. Distinct charges
+can be matched to the corresponding debits at both ends. If equal charges
+leave the payer uncertain, the combined portfolio can still report totals.
+A selection that needs the unresolved split returns an error. A pending
+receipt does not create a deposit for the recipient. An explicit
+conversion on external funding uses the amount that enters or leaves the
+selected cash account. This applies whichever side carries `@` or `@@`.
+For example, converting €80 outside the portfolio into $100 inside it
+contributes $100. The report converts that amount at the reporting day's
+market rate. Changing the reporting unit cannot change which amount crossed
+the boundary. An exchange rate between cash currencies must be positive.
+
+The engine determines transfers, sales, exchange fills and cost funding
+before applying the investment, group and security filters. Multiple fills
+use their exact combined amounts. A partial selection retains the actual
+fills received by each account. For example, when two brokers receive €80
+and €85, their deposits sum to €165 regardless of the day's USD price.
+One payment can fund several currencies. A partial exchange retains the
+original currency on the unconverted balance. If a $120 sale settles as
+€80 for $100 and $20 in cash, at €0.90 per dollar the cash portfolio
+receives €98. Its profit on receipt is zero. Splitting the €80 receipt
+into €30 and €50 in the same account has the same effect. A break-even
+sale can omit the zero gain. A sale and repurchase in one account release
+the old currency exposure even if both lots have the same unit cost.
+
+A linked fee or tax paid
+separately by the outside account retains its own denomination, including
+when the statement combines it with the debit. A fee included in the conversion
+that settles a security trade uses the trade's exchange rate in the whole
+portfolio and in the cash and security views. Separate payments for fees
+and taxes can appear on one or several lines of the same paying account.
+A withheld commission uses the execution rate even when a separate tax
+payment uses the market rate in the same transaction. Charges taken
+from an unconverted balance keep that balance's currency. For mixed
+payments the engine checks combinations of charge rows. If the split is
+ambiguous or requires more than 16,384 distinct subtotals, separate the
+payments in the journal. When the principal cannot
+be reconciled, the report returns a settlement error. For a cash-only
+selection, an outside purchase or sale counts at its cash settlement.
+A later share quote cannot change that cash flow. Equal and opposite external amounts
+in the same denomination cancel before market valuation. The external legs
+of each transaction give one net contribution or withdrawal, so change
+returned to the payer does not inflate flows. Use separate transactions for
+independent movements, even on the same day.
+
+Add `--by-group` for named groups
+and a separately calculated total. Grouped JSON contains rows with `group`
+and either `report` or `error`. A group warns when a flow crosses its boundary
+but remains internal to the combined portfolio. A group inherits all more
+specific account rules under each tagged account. The same account can be
+inside a tagged portfolio, below an expense category and explicitly selected
+as an investment.
+
+Use `--dividend`, `--interest`, `--gain`, `--fee`, `--tax` and `--income`
+for associated account prefixes. The longest prefix wins within each group
+and in the total. Use each prefix once. Each linked prefix must match an
+account in its stated role. Include only income and expenses for the selected portfolio. A shared
+dividend account cannot identify which security earned a dividend. Split
+such accounts or select the combined portfolio. When a sale spans selected
+and excluded holdings, the engine uses each sale price and booked basis to
+reconcile the linked gain postings in each currency. With a configured
+gain account, offsetting gains still count for the individual securities
+when the total is zero. An omitted or explicit zero posting has the same
+effect. When a shared gain account is part of the parent request,
+each group keeps the gain attributable to its own sales. If two
+accounts book equal gains, matching `returns-group` tags
+can identify their respective sales. The engine rejects an unresolved
+split only when the selection requires it. Other currencies and whole
+sets of sales remain reportable.
+
+JSON `realized_gains` includes the calculated portion `derived_gains`.
+The text and CSV reports show the booked and derived portions separately.
+Each computed gain has a `derived_from` posting index within its source
+transaction, including an excluded sale shown as an external flow.
+A selected computed gain has kind `derived-gain`. A €1 combined gain split into €20 and −€19 produces two calculated amounts. Only amounts matched to individual booked gain rows count as booked.
+It leaves the journal unchanged. If it cannot establish the allocation, split the
+sales or supply their execution prices. Unlinked counterparties are
+external. The report does not infer a tax liability or guess account roles.
+
+Each saved daily report includes nonblocking engine diagnostics in
+`warnings`. For example, `E3005` flags a difference between the gain at
+the stated price and the gain booked in the journal. These warnings
+participate in the report ID. Blocking diagnostics still prevent a report.
+
+**Valuation and profit.** The previous close values the full opening inventory.
+The engine reconstructs the opening quantities from booked postings. It
+does not require a separate allocation of earlier exchange fills or gains.
+Historical costs and acquisition dates stay unchanged. Profit equals closing
+value minus opening value minus deposits plus withdrawals. A sale for €110
+of a lot bought for €60 and worth €100 at the opening gives a €50 booked gain
+and a €40 fall in unrealized gains. Only €10 was earned during the period.
+`market_change` is the residual after recorded income, expenses, gains and
+identified FX. It also contains any unclassified investment result.
+
+The default `--treatment net` includes recorded costs. `pre-tax` adds back
+taxes. `gross` adds back fees and taxes. These adjustments count as end-of-day
+distributions for rates. The actual cash flows, net profit and closing holdings
+stay visible in every view.
+
+**Prices and FX.** Supply explicit daily or timed price directives. Each
+valuation uses observations on or before that reporting day. Within one local
+day, the latest timed quote for a pair takes precedence over a date-only quote.
+Exact ties retain ledger order. Compare direct
+and inverse quotes with paths through one intermediate currency. The path
+with the most recent oldest observation wins. At equal dates a single quote
+takes priority. An invalid currency quote blocks older alternatives. A cross
+rate is usable again when both legs have newer valid quotes.
+
+For example, a USD share price and a USD/EUR quote suffice for a EUR report.
+Standard fiat codes are automatic. Ordinary shares never become currency
+bridges just because two prices exist. Use `--cash USDT` (JSON
+`"cash": ["USDT"]`) to treat another symbol as cash and allow it as a bridge.
+Give a share a distinct symbol if its ticker matches a currency code.
+
+An observation at least 30 days old produces a warning. Set `--max-age-days N`
+to reject older observations, including either leg of a cross rate. A missing
+opening, closing or external-flow price blocks the affected scope. If only a
+TWR mark is missing, profit and XIRR can still be available. Zero is a valid
+direct market price for a security. An FX rate must be positive.
+A historical cost never replaces a missing market quote.
+
+For an asset priced in USD and converted to EUR, local gains are measured
+in USD. Opening positions start at their opening market value. Purchases add
+their booked cost to the exposure. An indicative price on a costed
+purchase cannot override that cost. The report applies exchange rate
+changes to the average native basis of each quantity sold until the sale.
+Only the remaining units use closing FX. This calculation leaves tax lots
+unchanged. For a sale without a stated execution price, the report can
+recover proceeds from the booked basis and linked gain or loss for one
+security, including a sale spanning multiple lots. A single matching receipt
+also establishes a break-even sale. A sale and repurchase of the same
+quantity at a different basis closes the old exposure first, regardless of
+the order of the postings. Use separate transactions for distinct executions. Ambiguous proceeds leave attribution
+unavailable.
+Direct security quotes in EUR already express the combined result. If the
+native denomination changes or evidence is missing, the report warns and
+leaves the attribution unavailable. To measure returns in a different currency,
+rerun with that `--currency`.
+
+**Rates.** Deposits are available at the start of the day. Withdrawals leave
+at the end. Each daily factor is `(close + withdrawals) / (open + deposits)`.
+Multiplying the exact factors and subtracting one gives period TWR. Stretches
+without changes in selected holdings, flows or applicable quotes need no
+extra valuations. A price change alone can still require an intermediate close. Empty stretches
+contribute no factor. The calculation links invested periods across a full exit
+and re-entry. A negative portfolio or undefined denominator can make TWR
+unavailable. The annualized estimate uses the selected calendar span.
+
+XIRR uses actual investor dates and a 365-day year. The opening amount is an
+outlay on the preceding close. The closing value is a receipt on the final
+day. The MWR estimate covers the span between the first and last nonzero
+dated net flows. A short period can have a meaningful return even if the
+annualized value is outside the numerical range. The engine checks that an
+annualized rate reproduces the underlying result, even for two dates.
+Period MWR must pass the same check. If a rounded estimate would imply
+unreliable proceeds, the exact period TWR remains available. With
+multiple dated flows it verifies the estimates against the discounted payments.
+If uniqueness cannot be established or a numerical solution
+is unreliable, the report gives a reason. The ledger never stores these estimates.
+
+**API and evidence.** The 9.1 component method `session.performance` accepts
+a JSON string. Use the same fields as the Rust `performance::Request`.
+
+```json
+{
+  "start": "2025-03-17", "end": "2025-08-23", "timezone": "Asia/Nicosia",
+  "currency": "EUR", "investments": ["Assets:IBKR", "Assets:LYNX"],
+  "income": [], "dividends": ["Income:Dividends"], "interest": [],
+  "gains": ["Income:Gains"], "fees": ["Expenses:Broker"], "taxes": [],
+  "securities": [], "cash": ["USD"], "treatment": "net", "max_age_days": 30
+}
+```
+
+To replay a group, pass its complete `request` back to the session. This
+contains the parent portfolio and the `group` name. The engine resolves
+the tags from the ledger. The total row also saves `"grouped": true` so it
+can reproduce group warnings. Overlapping group prefixes, invalid tags,
+out-of-scope tags and label collisions appear in the report warnings and
+affect the report ID. The returned `group_selection` shows the narrower
+account rules. Passing that selection alone requests a standalone report.
+
+The session checks validation and booking before calculating. It returns
+the same JSON report as the single-scope CLI. Rate fields use ratios, so
+`"0.21"` means 21%. Amounts and period TWR are exact strings, including
+fractions. CSV rounds at display precision. The report includes resolved
+settings, UTC bounds, the calculation version, quantities, dated conversion
+legs, posting details, daily links and warnings. Daily method 10 can split
+one posting into separate entries for its principal and fee or for selected
+and excluded gains. The parts retain the source transaction index.
+`posting_index` identifies the original posting within that transaction.
+`related_postings` lists the indices used to allocate payments and gains
+when applicable. These indices and `derived_from` are zero-based. A
+calculated gain with no booked gain row refers to the sale itself.
+
+The `payments` list on an entry traces each allocation. `source_posting`
+and `destination_posting` are zero-based indices in the booked transaction.
+`purpose` identifies the fee, tax, transfer or exchange. `paid` and
+`received` give exact amounts in their respective currencies. The `rate`
+is received units per paid unit. For example, a $2 fee funded by €1.60
+has a rate of 1.25. Payment details explain the entry. Do not add them
+to the reported cash flows a second time.
+
+The daily-v10 method allocates each charge once before selecting accounts.
+It reserves transfer principal, matches separately paid costs and records
+commissions withheld from proceeds. A single expense can have several
+payers. Its parts retain the same original posting index. Group and
+individual reports use the same assignments.
+
+Each payment has an `evidence` field. An `explicit` link comes from a
+booked transfer. A `unique` link follows from the accounts and amounts.
+A `proportional` link splits a pool by weight. The entry field
+`payment_evidence` identifies the allocation method, including
+`unresolved` when only the total is known. A report spanning all possible
+payers can show that total with a warning. A selection that would require
+guessing which payer covered a charge fails. Use separate transactions
+to identify the payers in this case.
+
+Generic income alone cannot establish unquoted sale proceeds. Supply the
+execution price or classify the realized gain with `--gain`. If proceeds
+remain ambiguous, the report warns and omits FX and native attribution.
+
+Each quote identifies its original directive by `source_index` in the
+booked snapshot. `source_moment` preserves the supplied date or timestamp,
+including fractional digits. `observed` is the reporting day.
+`inverse` marks a reversed rate. `source` preserves the price's quoted
+source metadata when present. These fields participate in report identity.
+
+The BLAKE3 `snapshot`
+identifies the booked input before projection into the reporting timezone.
+The `report_id` also covers the request, group context, resolved selection,
+method, UTC bounds, entries, quotes, links and warnings. It excludes approximate numerical estimates.
+Save the original journal revision, included files, price data,
+software and timezone rules with issued reports. A fingerprint identifies an
+input and cannot restore a file that has been overwritten.
 
 ### Realized Capital Gains
 
